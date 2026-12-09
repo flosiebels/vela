@@ -133,6 +133,7 @@ pub fn state(setting: Setting) -> bool {
         Setting::MenuIcon => config.menu_icon,
         Setting::Commands => config.commands,
         Setting::History => config.history,
+        Setting::Drag => config.drag,
         Setting::Login => LOGIN.load(Ordering::Relaxed) == 2,
     }
 }
@@ -157,6 +158,7 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
         Setting::MenuIcon => config::update(|config| config.menu_icon = on),
         Setting::Commands => config::update(|config| config.commands = on),
         Setting::History => config::update(|config| config.history = on),
+        Setting::Drag => config::update(|config| config.drag = on),
         Setting::Clipboard => {
             config::update(|config| config.clipboard = on);
             // Switched off, nothing is kept: what was recorded goes too.
@@ -176,9 +178,6 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
             });
             refresh();
         }
-    }
-    if setting == Setting::Files && on {
-        std::thread::spawn(access::check); // has macOS ask about the folders it guards, if it never did
     }
     match setting {
         Setting::Compact => ui::redraw(cx),
@@ -415,6 +414,15 @@ impl Settings {
         let language = lang::LANGUAGES.iter().position(|language| language.0 == config.language).map_or(0, |language| language + 1);
         let language =
             self.dropdown(Menu::Language, languages, language, |this, language, window, cx| this.set_language(if language == 0 { "" } else { lang::LANGUAGES[language - 1].0 }, window, cx), colors, cx);
+        // Only something that was moved can be put back.
+        let reset = self.button("reset", t("Reset position"), colors);
+        let reset = match config.position == config::PLACE {
+            true => reset.opacity(0.4),
+            false => reset.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                ui::center(cx);
+                cx.notify();
+            })),
+        };
         page()
             .child(div().h(px(12.0)))
             .child(card(vec![row(t("Hotkey"), self.recorder(hotkey::LAUNCHER, colors, cx))], colors))
@@ -424,6 +432,10 @@ impl Settings {
             .child(hint(t("Shows results only once you type."), colors))
             .child(caption(t("System"), colors))
             .child(card(vec![row(t("Open at login"), self.switch("login", Setting::Login, cx)), row(t("Show icon in the menu bar"), self.switch("menu icon", Setting::MenuIcon, cx))], colors))
+            .child(caption(t("Position"), colors))
+            .child(card(vec![row(t("Move by dragging"), self.switch("drag", Setting::Drag, cx))], colors))
+            .child(remark(t("Drag the search field to move Vela. It locks in at the edges and in the middle of the screen."), colors))
+            .child(div().mt(px(12.0)).child(reset))
     }
 
     /// What is searched, and what is remembered about it.
@@ -477,13 +489,9 @@ impl Settings {
             true => row(title, div().text_size(px(12.0)).text_color(colors.secondary).child(t("Allowed"))),
             false => row(title, self.button(id, t("Allow…"), colors).on_click(move |_, _, _| access::open_settings(what))),
         };
-        // Only the file search looks into the folders macOS guards, and only pasting presses keys.
-        let config = config::get().clone();
+        // Only pasting presses keys.
         let mut rows = vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK)];
-        if config.files {
-            rows.push(access(t("Desktop, Documents and Downloads"), "ask folders", access::FOLDERS));
-        }
-        if config.clipboard {
+        if config::get().clipboard {
             rows.push(access(t("Accessibility"), "ask keys", access::KEYS));
         }
         let does = [

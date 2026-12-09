@@ -17,11 +17,17 @@ Press the hotkey, type a few letters, press Return.
   If a slip of the finger (`mial`) led you to the right thing, the slip works from then on.
   ↑ in the empty field brings back your last searches.
 - **System Settings**: every pane, such as Wi-Fi, Bluetooth, Displays or Battery, opens directly.
-- **Files and folders**: anything Spotlight knows on this Mac, by name, most recently used first.
+- **Files and folders**: anything Spotlight knows on this Mac, by name, the likeliest first:
+  documents (PDF, Word, Excel, Pages, text…) and folders before pictures and archives, those
+  before everything else; what you opened lately or often, in any app, before what you did not;
+  and the kinds of files you open through Vela before other kinds.
   Files that programs keep for themselves (in a Library, a hidden folder, `node_modules`, inside an app) come last.
 - **Clipboard history**: the last 200 texts you copied. Search them, press Return to paste one
   into the app you are using (or to copy it, if Vela may not press keys there).
 - **Commands**: Sleep, Turn Display Off, Restart, Shut Down, Log Out, Empty Trash, Toggle Dark Mode.
+- **Where you want it**: drag the search field (anywhere but on the text) to move Vela. It locks
+  in at the edges and in the middle of the screen, with a tick on a trackpad, and stays there.
+  `reset position` in the launcher, or the button in Settings, puts it back.
 - **Vela's own settings**, from the launcher: type `compact`, `dark`, `menu bar`, `login`… and press
   Return to switch. The row shows whether the setting is on.
 - **Calculator**: `(12+30)*2`, `120 + 19%`, `20% of 80`, `2^10`, `sqrt(2)`, `sin(30°)`, `5!`, `2pi`,
@@ -38,8 +44,7 @@ Press the hotkey, type a few letters, press Return.
 ## Install
 
 ```sh
-./bundle.sh            # builds Vela.app (needs Rust: https://rustup.rs)
-mv Vela.app /Applications/
+./bundle.sh /Applications   # builds Vela.app there (needs Rust: https://rustup.rs); run it again to update
 open /Applications/Vela.app
 ```
 
@@ -83,7 +88,9 @@ compact = yes             # show results only once something is typed
 files = yes               # search files and folders, not only apps
 clipboard = yes           # keep a history of copied text
 clipboard_hotkey = ctrl+alt+v
-asked = yes               # the Privacy tab was shown once
+asked_disk = yes          # Vela asked for Full Disk Access once
+drag = yes                # the search field can be dragged to move Vela
+position = 0.5000,0.8000  # the middle of its top edge, as parts of the screen's width and height from the bottom left
 ```
 
 ## Privacy
@@ -101,7 +108,8 @@ All it writes is in `~/Library/Application Support/Vela`:
 
 - `settings`, the file above.
 - `learned`, readable by you only: what you opened through Vela (apps, panes, commands, files), how
-  much and how lately, what you had typed to find each, and your last 30 searches. It is plain
+  much and how lately, of which kinds the files were (`pdf`), what you had typed to find each,
+  and your last 30 searches. It is plain
   text; have a look. Turn learning off, or clear all of it, in Settings under Search.
 - `clipboard`: the clipboard history, readable by you only. Text that a password manager marks as
   secret is never recorded. Turning the history off in Settings deletes the file.
@@ -113,18 +121,22 @@ and what Spotlight is told to leave out is not found.
 
 ![The Privacy tab](docs/privacy.png)
 
-Vela works without any, and asks for three so that it finds and does more. The Privacy tab in
-Settings, which opens once by itself, shows which it has and says what it does with them.
+Vela works without any, and asks for two so that it finds and does more. The Privacy tab in
+Settings, which opens once by itself to ask for Full Disk Access, shows which it has and says
+what it does with them.
 
 | Permission | What for | How it is given |
 |---|---|---|
-| Desktop, Documents and Downloads | finding files there | macOS asks at the first launch, when Vela lists those folders |
-| Full Disk Access | finding files everywhere else macOS guards | only by you, in System Settings; the Privacy tab leads there |
+| Full Disk Access | finding files wherever macOS guards them | only by you, in System Settings; the Privacy tab leads there. Vela has to be reopened afterwards |
 | Accessibility | pressing ⌘V for you, to paste a clipboard entry | macOS asks at the first launch; without it the entry is copied |
 
-macOS ties these to the app's signature. `./bundle.sh` signs for this Mac only, so every new
-build has to be allowed again; `VELA_SIGN="<your certificate>" ./bundle.sh` signs with a
-certificate of yours, and the permissions stay.
+Vela never looks into Desktop, Documents or Downloads itself, so macOS does not ask about each
+of those folders: one permission, given once, instead of three questions.
+
+macOS ties these to the app's signature. `./bundle.sh` signs with the first "Apple Development"
+certificate in your keychain (or the one named in `VELA_SIGN`), so that a new build is the same
+app to macOS and keeps its permissions. Without a certificate it signs for this Mac only, and
+every new build has to be allowed again.
 
 ## Speed
 
@@ -139,6 +151,9 @@ now drawn by [GPUI](https://www.gpui.rs), which costs some of them.
 | Search over 10,000 entries | p99 < 1 ms | p99 0.4–0.5 ms |
 | Keystroke → frame handed to the window server | p99 < 2 ms | p50 1.7–2.2 ms, **p99 3.1 ms** (missed) |
 | …the keystroke that makes the compact window grow | | **about 6 ms** |
+| …a keystroke right after a file answer was drawn | | **up to 9 ms** |
+| Files you opened in the last year, after a keystroke | | 7–10 ms, up to 50 ms for two letters |
+| Other files whose name has a word starting like this | | 5–10 ms for letters asked about lately, 20–120 ms otherwise |
 | Hotkey → window on screen | p99 < 5 ms | p50 0.7–1.0 ms, p99 1.2–3.3 ms |
 | Launch → hotkey ready | < 50 ms | **117–140 ms** (missed) |
 | Idle | no timers, < 30 MB | 0.0 % CPU, **2 wakeups a second** for the clipboard history, **34–41 MB** (missed) |
@@ -156,7 +171,11 @@ How it gets there:
 - App icons are drawn once, on another thread, and kept; so are the icons for each type of file.
 - The names of apps and panes in each language are read once, at launch, on two threads; what
   only macOS knows (permissions, "Open at login") is asked in the background after the window hides.
-- Spotlight is asked on another thread, 60 ms after the last key, and for everything it needs in one go.
+- Spotlight answers the sooner the fewer names it has to look at, so it is asked up to three
+  times for one text, on other threads, and each answer is shown as it comes. At every key: the
+  files opened in the last year (9 ms, whatever the letters), and a screenful of the names with
+  a word that starts like this. 60 ms after the last key: the names that have it in the middle
+  of a word, or, for letters too common for that, what was changed in the last month.
 - The scroll animation asks for frames only while the list moves. The one timer at rest is the
   clipboard history looking for something new twice a second; macOS does not announce copies.
 
@@ -182,10 +201,10 @@ How it gets there:
 | `src/bench.rs` | `--bench`, `--icon file.png`, and `--shot file.png [query\|clipboard:query\|settings] [language] [theme]` for screenshots |
 
 `--shot` and `VELA_UNSEEN=1 vela --bench` show their windows where no screen is, so nothing flashes
-while you work. `vela --files text` prints what the file search finds and how long it took,
+while you work. `vela --files text [list]` prints how many files each of Spotlight's answers has and how long it took,
 `vela --apps text [language]` the same for apps, panes, commands and the calculator.
 
-About 4,800 lines on top of GPUI and the `objc2` crates. GPUI is built with its `runtime_shaders`
+About 5,200 lines on top of GPUI and the `objc2` crates. GPUI is built with its `runtime_shaders`
 feature, so Xcode's Metal toolchain is not needed; the shaders are compiled at launch instead, which
 is part of the launch time above. `cargo test` checks, among other things, that every text in the
 code has a translation in every language.

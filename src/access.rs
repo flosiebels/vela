@@ -1,8 +1,9 @@
-//! What macOS lets Vela do, and asking for more. Three things are behind a permission:
-//! files in Desktop, Documents and Downloads (macOS asks by itself when Vela first looks
-//! there), every other protected file (Full Disk Access, which only the user can switch
-//! on in System Settings), and pressing keys in other apps (Accessibility), which pasting
-//! a clipboard entry needs.
+//! What macOS lets Vela do, and asking for more. Two things are behind a permission: the
+//! files macOS guards (Full Disk Access, which only the user can switch on, in System
+//! Settings) and pressing keys in other apps (Accessibility), which pasting a clipboard
+//! entry needs. Vela asks for Full Disk Access once, in its own Privacy tab, and never
+//! looks into Desktop, Documents or Downloads itself, so macOS has no reason to ask about
+//! each of those folders in turn.
 
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
@@ -21,7 +22,6 @@ unsafe extern "C" {
 }
 
 pub const FULL_DISK: u8 = 1;
-pub const FOLDERS: u8 = 2;
 pub const KEYS: u8 = 4;
 
 /// What was allowed when `check` last looked.
@@ -47,15 +47,30 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
-/// Finds out what Vela may do. Looking into Desktop, Documents and Downloads is also what
-/// makes macOS ask the user about them, once, and wait for the answer: not for the main thread.
-pub fn check() {
-    // The list of permissions itself is among the files only Full Disk Access opens. It is not read.
+/// Finds out whether Vela has Full Disk Access. The list of permissions itself is among the
+/// files only that opens; it is not read. Trying is also what puts Vela on the list in System
+/// Settings where the user can switch it on. No question from macOS comes of it.
+pub fn look_for_disk() -> bool {
     let full = std::fs::File::open(home().join("Library/Application Support/com.apple.TCC/TCC.db")).is_ok();
-    // Without the file search there is nothing to look for in those folders, and so nothing to ask.
-    let folders = full || crate::config::get().files && ["Desktop", "Documents", "Downloads"].iter().all(|folder| std::fs::read_dir(home().join(folder)).is_ok());
-    ALLOWED.fetch_and(KEYS, Ordering::Relaxed);
-    ALLOWED.fetch_or(full as u8 * FULL_DISK | folders as u8 * FOLDERS, Ordering::Relaxed);
+    if full {
+        ALLOWED.fetch_or(FULL_DISK, Ordering::Relaxed);
+    } else {
+        ALLOWED.fetch_and(!FULL_DISK, Ordering::Relaxed);
+    }
+    full
+}
+
+/// Whether the file at `path` is in one of the folders macOS asks the user about, one question
+/// per folder, when an app without Full Disk Access first touches something in them. Vela does
+/// not touch those: what it shows of such a file, it knows from Spotlight or from its name.
+pub fn guarded(path: &str) -> bool {
+    let home = home();
+    !allowed(FULL_DISK) && ["Desktop", "Documents", "Downloads"].iter().any(|folder| std::path::Path::new(path).starts_with(home.join(folder)))
+}
+
+/// Finds out what Vela may do. Takes milliseconds: not for the main thread while the launcher is wanted.
+pub fn check() {
+    look_for_disk();
     look_for_keys();
 }
 
@@ -71,11 +86,7 @@ pub fn ask_for_keys() {
 
 /// Opens the page of System Settings where a permission is given.
 pub fn open_settings(what: u8) {
-    let page = match what {
-        KEYS => "Privacy_Accessibility",
-        FOLDERS => "Privacy_FilesAndFolders",
-        _ => "Privacy_AllFiles",
-    };
+    let page = if what == KEYS { "Privacy_Accessibility" } else { "Privacy_AllFiles" };
     let url = NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:com.apple.preference.security?{page}")));
     url.map(|url| NSWorkspace::sharedWorkspace().openURL(&url));
 }

@@ -1,9 +1,13 @@
 //! Files and folders, found through Spotlight: the index macOS keeps of this
 //! Mac. Nothing is read from disk here and no file is opened, so no permission
 //! is needed; what Spotlight is told not to index is not found.
+//!
+//! What is found is put in order by how likely it is wanted (see `points`): by how well
+//! the name fits, what kind of file it is, and how much and how lately it was used.
 
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSString};
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 #[link(name = "CoreServices", kind = "framework")]
@@ -21,20 +25,35 @@ unsafe extern "C" {
     fn MDQueryGetResultCount(query: *mut c_void) -> isize;
     fn MDQueryGetAttributeValueOfResultAtIndex(query: *mut c_void, name: *const c_void, index: isize) -> *const c_void;
     fn CFDateGetAbsoluteTime(date: *const c_void) -> f64;
+    fn CFAbsoluteTimeGetCurrent() -> f64;
+    fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut f64) -> u8;
     fn CFRelease(object: *mut c_void);
 }
 
-/// How many files Spotlight may gather for one query, and how many of them are shown.
-const GATHERED: isize = 1500;
+/// How many files are shown, and how many of the best candidates are asked where they are.
 const SHOWN: usize = 30;
-/// How many of the gathered files are looked at more closely, at a tenth of a millisecond each.
-const WEIGHED: usize = 300;
+const QUICK: isize = 40;
+const WEIGHED: usize = 600;
+
+/// How Spotlight is asked. Its answers come the sooner the fewer names it has to look at, so
+/// it is asked up to three times for one text, and each answer is shown as it comes:
+/// `Used` and `Quick` at every key, then `Full` or `Recent` once the typing pauses.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pass {
+    Used,   // a word of the name starts like this, and it was opened in the last year: 9 ms, whatever the letters
+    Quick,  // a word of the name starts like this, a screenful of them: 5 ms for letters asked about lately, 25 to 800 ms otherwise
+    Full,   // the name has it anywhere: 25 ms and more
+    Recent, // as `Used`, or changed in the last month: for letters that more names start with than `Quick` looked at
+}
 
 pub struct Found {
     pub name: String,   // the file's name
     pub path: String,
     pub folder: String, // where it is, with the home folder as `~`
     pub kind: String,   // its content type, such as "com.adobe.pdf": picks the icon
+    points: f32,        // how likely it is the one that is wanted, see `points`
+    used: f64,          // when it was last opened, or else changed
+    buried: bool,       // in a folder that programs keep for themselves
 }
 
 /// A string the query gathered for its result number `index`.
@@ -51,6 +70,43 @@ fn date(search: *mut c_void, name: *const c_void, index: isize) -> Option<f64> {
         let value = MDQueryGetAttributeValueOfResultAtIndex(search, name, index);
         (!value.is_null()).then(|| CFDateGetAbsoluteTime(value))
     }
+}
+
+/// A number the query gathered for its result number `index`.
+fn number(search: *mut c_void, name: *const c_void, index: isize) -> Option<f64> {
+    let mut number = 0.0;
+    // SAFETY: the attribute asked for is a number or missing; 13 is the type of a double.
+    unsafe {
+        let value = MDQueryGetAttributeValueOfResultAtIndex(search, name, index);
+        (!value.is_null() && CFNumberGetValue(value, 13, &mut number) != 0).then_some(number)
+    }
+}
+
+/// What people keep, and look for by its name.
+const DOCUMENTS: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "txt", "md", "rtf", "csv", "odt", "ods", "odp"];
+/// What they look at, listen to and pass on.
+const MEDIA: &[&str] = &["png", "jpg", "jpeg", "heic", "gif", "webp", "svg", "tiff", "psd", "ai", "fig", "sketch", "mov", "mp4", "mp3", "m4a", "wav", "zip", "dmg", "epub", "html"];
+
+/// What is known about a file before it is asked where it is.
+struct Facts<'a> {
+    name: &'a str,       // in lowercase
+    folder: bool,
+    fit: u8,             // 0: the name starts with what was typed, 1: has it as typed, 2: has it Spotlight's way
+    opened: Option<f64>, // days since it was last opened, by whatever app
+    changed: f64,        // days since it was last changed
+    times: f64,          // how often it was opened, as far as macOS counted
+}
+
+/// How likely a file is the one that is wanted, in points. Up to 50 for how its name fits,
+/// 40 for a kind of file people look for by name (25 for pictures and the like), up to 40 for
+/// a kind this user opens through Vela (`taste`), up to 30 for having been opened lately (15
+/// for having been changed), which halves every month, and up to 40 for being opened often.
+fn points(file: &Facts, taste: &HashMap<String, f32>) -> f32 {
+    let kind = crate::learn::extension(file.name);
+    let common = if file.folder || DOCUMENTS.contains(&kind.as_str()) { 40.0 } else if MEDIA.contains(&kind.as_str()) { 25.0 } else { 0.0 };
+    let lately = |days: f64, most: f64| (most * 0.5f64.powf(days.max(0.0) / 30.0)) as f32;
+    let often = (10.0 * (1.0 + file.times.max(0.0)).log2()).min(40.0) as f32;
+    [50.0, 25.0, 0.0][file.fit.min(2) as usize] + common + taste.get(&kind).copied().unwrap_or(0.0) + file.opened.map_or(lately(file.changed, 15.0), |days| lately(days, 30.0)) + often
 }
 
 /// Whether a file is one of the many that programs keep for themselves: inside a hidden
@@ -71,68 +127,117 @@ pub fn folder(path: &str) -> String {
     }
 }
 
-/// The files and folders whose names contain every word of `text`: names that start
-/// with `text` before the others, then those that contain it just as typed (Spotlight
-/// also finds "far-birch" for "farb"), the most recently used first, and those buried in a
-/// program's own folders after those in plain sight. Asks Spotlight and waits for its
-/// answer, which takes from tens to hundreds of milliseconds: not for the main thread.
-pub fn search(text: &str) -> Vec<Found> {
+/// The files and folders whose names match every word of `text` the way `pass` says, and
+/// whether Spotlight knows more of them than it was allowed to gather. The likeliest come
+/// first (see `points`; `taste` is what the user's own choices add to that), and those buried
+/// in a program's own folders after those in plain sight. Waits for Spotlight: not for the main thread.
+pub fn search(text: &str, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Found>, bool) {
     let words: Vec<String> = text.split_whitespace().map(|word| word.replace(['\\', '"', '\'', '*'], "")).filter(|word| !word.is_empty()).collect();
     if words.iter().map(String::len).sum::<usize>() < 2 {
-        return Vec::new(); // one letter matches half the disk
+        return (Vec::new(), false); // one letter matches half the disk
     }
-    // Names that contain each word, whatever the case and the accents. Apps are listed
-    // already; what the system files away for itself is of no interest.
-    let mut query: String = words.iter().map(|word| format!("kMDItemDisplayName == \"*{word}*\"cd && ")).collect();
+    // Whatever the case and the accents. Apps are listed already; what the system files away
+    // for itself is of no interest.
+    let mut query: String = match pass {
+        Pass::Full => words.iter().map(|word| format!("kMDItemDisplayName == \"*{word}*\"cd && ")).collect(),
+        _ => words.iter().map(|word| format!("kMDItemDisplayName == \"{word}*\"cdw && ")).collect(),
+    };
+    query.push_str(match pass {
+        Pass::Used => "kMDItemLastUsedDate >= $time.today(-365) && ",
+        Pass::Recent => "(kMDItemFSContentChangeDate >= $time.today(-30) || kMDItemLastUsedDate >= $time.today(-365)) && ",
+        _ => "",
+    });
     query.push_str("kMDItemSupportFileType != \"MDSystemFile\" && kMDItemContentType != \"com.apple.application-bundle\"");
+    // The fewer files Spotlight gathers, the sooner it answers.
+    let most = if pass == Pass::Quick { QUICK } else { 1500 };
     let home = std::env::var("HOME").unwrap_or_default();
     let lower = text.trim().to_lowercase();
-    let mut found = Vec::new();
+    let (mut found, mut more) = (Vec::new(), false);
     // SAFETY: Spotlight's C interface, used as documented: strings and arrays are passed as their
     // Core Foundation twins, and the query is released once, after the last look at what it found.
     unsafe {
-        // Asked for along with the search, these come in one go. Anything else costs a round trip per file.
-        let wanted = NSArray::from_slice(&[kMDItemFSName, kMDItemContentType, kMDItemLastUsedDate, kMDItemFSContentChangeDate].map(|name| &*name.cast::<NSString>()));
+        // Asked for along with the search, these come in one go.
+        let count = NSString::from_str("kMDItemUseCount"); // how often a file was opened: kept by macOS, named in no header
+        let count: *const c_void = Retained::as_ptr(&count).cast();
+        let wanted = NSArray::from_slice(&[kMDItemFSName, kMDItemContentType, kMDItemLastUsedDate, kMDItemFSContentChangeDate, count].map(|name| &*name.cast::<NSString>()));
+        let (now, day) = (CFAbsoluteTimeGetCurrent(), 86400.0);
         let search = MDQueryCreate(std::ptr::null(), Retained::as_ptr(&NSString::from_str(&query)).cast(), Retained::as_ptr(&wanted).cast(), std::ptr::null());
         if search.is_null() {
-            return Vec::new();
+            return (found, more);
         }
-        MDQuerySetMaxCount(search, GATHERED);
-        let (mut plain, mut hidden) = (Vec::new(), Vec::new());
+        MDQuerySetMaxCount(search, most);
         if MDQueryExecute(search, 1) != 0 {
-            for index in 0..MDQueryGetResultCount(search) {
+            let gathered = MDQueryGetResultCount(search);
+            more = gathered >= most;
+            let mut candidates = Vec::with_capacity(gathered as usize);
+            for index in 0..gathered {
                 let name = string(search, kMDItemFSName, index).unwrap_or_default().to_lowercase();
-                let later = if name.starts_with(&lower) { 0 } else if words.iter().all(|word| name.contains(&word.to_lowercase())) { 1 } else { 2 };
-                // A file never opened counts from when it was last changed.
-                let used = date(search, kMDItemLastUsedDate, index).or_else(|| date(search, kMDItemFSContentChangeDate, index)).unwrap_or(0.0);
-                found.push((later, used, index));
+                let fit = if name.starts_with(&lower) { 0 } else if words.iter().all(|word| name.contains(&word.to_lowercase())) { 1 } else { 2 };
+                let (opened, changed) = (date(search, kMDItemLastUsedDate, index), date(search, kMDItemFSContentChangeDate, index).unwrap_or(0.0));
+                let folder = string(search, kMDItemContentType, index).is_some_and(|kind| kind == "public.folder");
+                let facts = Facts { name: &name, folder, fit, opened: opened.map(|at| (now - at) / day), changed: (now - changed) / day, times: number(search, count, index).unwrap_or(0.0) };
+                candidates.push((points(&facts, taste), opened.unwrap_or(changed), index));
             }
-            found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
-            // Where a file is, Spotlight only tells one file at a time: the best ones are asked about.
-            for (_, _, index) in found.into_iter().take(WEIGHED) {
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
+            // Where a file is, Spotlight tells one file at a time: the best ones are asked about,
+            // until enough of them are in plain sight.
+            for (points, used, index) in candidates.into_iter().take(WEIGHED) {
                 let Some(path) = Retained::from_raw(MDItemCopyAttribute(MDQueryGetResultAtIndex(search, index), kMDItemPath).cast::<NSString>()) else { continue };
                 let path = path.to_string();
-                let name = path.rsplit_once('/').map_or(path.as_str(), |split| split.1);
-                let file = Found { name: name.to_string(), folder: folder(&path), kind: string(search, kMDItemContentType, index).unwrap_or_default(), path: path.clone() };
-                if !buried(&path, &home) {
-                    plain.push(file);
-                } else if hidden.len() < SHOWN {
-                    hidden.push(file);
-                }
-                if plain.len() == SHOWN {
+                let name = path.rsplit_once('/').map_or(path.as_str(), |split| split.1).to_string();
+                let buried = buried(&path, &home);
+                found.push(Found { name, folder: folder(&path), kind: string(search, kMDItemContentType, index).unwrap_or_default(), points, used, buried, path });
+                if found.iter().filter(|file| !file.buried).count() == SHOWN {
                     break;
                 }
             }
         }
         CFRelease(search);
-        plain.extend(hidden);
-        plain.truncate(SHOWN);
-        plain
     }
+    (merge(found, Vec::new()), more)
+}
+
+/// Asks Spotlight something for the first time, which takes 30 ms longer than any time after.
+pub fn warm() {
+    search("warm up", Pass::Used, &HashMap::new());
+}
+
+/// Two answers to the same question as one: each file once, the best first.
+pub fn merge(mut files: Vec<Found>, more: Vec<Found>) -> Vec<Found> {
+    for file in more {
+        if files.iter().all(|known| known.path != file.path) {
+            files.push(file);
+        }
+    }
+    files.sort_by(|a, b| a.buried.cmp(&b.buried).then(b.points.total_cmp(&a.points)).then(b.used.total_cmp(&a.used)));
+    files.truncate(SHOWN);
+    files
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn likely() {
+        let file = |name, fit, opened, changed, times| Facts { name, folder: false, fit, opened, changed, times };
+        let (plain, mut taste) = (HashMap::new(), HashMap::new());
+        let points = |file: &Facts| super::points(file, &plain);
+        // A document comes before a file of some program's, even one whose name fits better.
+        assert!(points(&file("invoice 12.pdf", 1, None, 400.0, 0.0)) > points(&file("invoice.plist", 0, None, 400.0, 0.0)));
+        assert!(points(&file("holiday.jpg", 0, None, 400.0, 0.0)) > points(&file("holiday.o", 0, None, 400.0, 0.0)));
+        assert!(points(&Facts { folder: true, ..file("invoices", 0, None, 400.0, 0.0) }) > points(&file("invoices.log", 0, None, 400.0, 0.0)));
+        // Of two alike, the one opened lately, or often, comes first; having been opened is worth more than having been changed.
+        assert!(points(&file("a.pdf", 0, Some(2.0), 300.0, 1.0)) > points(&file("a.pdf", 0, Some(200.0), 300.0, 1.0)));
+        assert!(points(&file("a.pdf", 0, Some(90.0), 300.0, 12.0)) > points(&file("a.pdf", 0, Some(90.0), 300.0, 1.0)));
+        assert!(points(&file("a.pdf", 0, Some(1.0), 1.0, 1.0)) > points(&file("a.pdf", 0, None, 1.0, 0.0)));
+        // A file in daily use beats a document nobody opened in a year.
+        assert!(points(&file("notes.json", 0, Some(0.5), 0.5, 30.0)) > points(&file("notes.pdf", 0, None, 400.0, 0.0)));
+        // What the user opens through Vela counts for its kind.
+        taste.insert("rs".to_string(), 36.0);
+        assert!(super::points(&file("main.rs", 1, None, 400.0, 0.0), &taste) > super::points(&file("main.txt", 1, None, 400.0, 0.0), &taste) - 5.0);
+        assert!(super::points(&file("main.rs", 0, None, 400.0, 0.0), &taste) > super::points(&file("main.c", 0, None, 400.0, 0.0), &taste));
+    }
     #[test]
     fn buried() {
         let buried = |path| super::buried(path, "/Users/me");
@@ -146,3 +251,4 @@ mod tests {
         assert!(buried("/usr/share/man/man1/ls.1"));
     }
 }
+

@@ -59,7 +59,6 @@ Battery = Batteri
 Paste = Indsæt
 Access = Adgang
 Full Disk Access = Fuld diskadgang
-Desktop, Documents and Downloads = Skrivebord, Dokumenter og Overførsler
 Accessibility = Tilgængelighed
 Allowed = Tilladt
 Full Disk Access lets Vela find every file on this Mac. macOS grants it only in System Settings; Vela has to be reopened afterwards. = Med fuld diskadgang finder Vela alle arkiver på denne Mac. macOS giver den kun i Systemindstillinger; derefter skal Vela åbnes igen.
@@ -70,3 +69,7 @@ Asks Spotlight for files whose names match what you type. It opens a file only w
 Looks at the clipboard twice a second while the clipboard history is on. = Ser på udklipsholderen to gange i sekundet, mens historikken er slået til.
 Show Vela's files in Finder = Vis Velas arkiver i Finder
 Allow… = Tillad…
+Position = Position
+Move by dragging = Flyt ved at trække
+Reset position = Nulstil position
+Drag the search field to move Vela. It locks in at the edges and in the middle of the screen. = Træk søgefeltet for at flytte Vela. Det klikker på plads ved skærmens kanter og midte.

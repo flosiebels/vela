@@ -59,7 +59,6 @@ Battery = Batteria
 Paste = Incolla
 Access = Accesso
 Full Disk Access = Accesso completo al disco
-Desktop, Documents and Downloads = Scrivania, Documenti e Download
 Accessibility = Accessibilità
 Allowed = Consentito
 Full Disk Access lets Vela find every file on this Mac. macOS grants it only in System Settings; Vela has to be reopened afterwards. = L’accesso completo al disco permette a Vela di trovare ogni file su questo Mac. macOS lo concede solo in Impostazioni di Sistema; dopo, Vela va riaperto.
@@ -70,3 +69,7 @@ Asks Spotlight for files whose names match what you type. It opens a file only w
 Looks at the clipboard twice a second while the clipboard history is on. = Controlla gli appunti due volte al secondo finché la cronologia è attiva.
 Show Vela's files in Finder = Mostra i file di Vela nel Finder
 Allow… = Consenti…
+Position = Posizione
+Move by dragging = Sposta trascinando
+Reset position = Ripristina posizione
+Drag the search field to move Vela. It locks in at the edges and in the middle of the screen. = Trascina il campo di ricerca per spostare Vela. Si aggancia ai bordi e al centro dello schermo.

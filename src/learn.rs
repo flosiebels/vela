@@ -45,6 +45,7 @@ pub struct Learned {
     pub off: bool,                         // the user wants nothing remembered
     pub used: HashMap<String, f64>,        // app path, command name or pane id -> heat
     pub files: HashMap<String, f64>,       // path of a file opened through Vela -> heat
+    pub kinds: HashMap<String, f64>,       // extension of such a file, in lowercase -> heat
     pub picks: Vec<(String, String, f64)>, // typed text (as it is matched), what was opened for it, heat
     pub queries: Vec<String>,              // what was searched for, the latest last
 }
@@ -81,6 +82,7 @@ impl Learned {
             match (fields.as_slice(), heat) {
                 (["use", _, id], Some(heat)) => _ = learned.used.insert(id.to_string(), heat),
                 (["file", _, path], Some(heat)) => _ = learned.files.insert(path.to_string(), heat),
+                (["kind", _, extension], Some(heat)) => _ = learned.kinds.insert(extension.to_string(), heat),
                 (["pick", _, query, id], Some(heat)) => learned.picks.push((query.to_string(), id.to_string(), heat)),
                 (["query", text], _) => learned.queries.push(text.to_string()),
                 _ => {}
@@ -91,7 +93,7 @@ impl Learned {
 
     fn text(&self) -> String {
         let mut text = String::new();
-        for (kind, heats) in [("use", &self.used), ("file", &self.files)] {
+        for (kind, heats) in [("use", &self.used), ("file", &self.files), ("kind", &self.kinds)] {
             heats.iter().for_each(|(id, heat)| text += &format!("{kind}\t{heat:.4}\t{id}\n"));
         }
         self.picks.iter().for_each(|(query, id, heat)| text += &format!("pick\t{heat:.4}\t{query}\t{id}\n"));
@@ -109,6 +111,11 @@ impl Learned {
         let now = now();
         let heat = if file { &mut self.files } else { &mut self.used }.entry(id.to_string()).or_insert(f64::NEG_INFINITY);
         *heat = add(*heat, now);
+        // What kind of file it was is learned too: more of that kind are likely to be wanted.
+        if let Some(kind) = Some(extension(id)).filter(|kind| file && !kind.is_empty()) {
+            let heat = self.kinds.entry(kind).or_insert(f64::NEG_INFINITY);
+            *heat = add(*heat, now);
+        }
         if self.files.len() > FILES {
             // The file that was opened least and longest ago makes room.
             let coldest = self.files.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(path, _)| path.clone());
@@ -143,6 +150,12 @@ impl Learned {
             let _ = fs::remove_file(old_file());
         }
     }
+}
+
+/// What comes after the last dot of a file's name, in lowercase: "pdf". Nothing for a name without one.
+pub fn extension(name: &str) -> String {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    name.rsplit_once('.').map(|split| split.1.to_lowercase()).filter(|end| !end.is_empty() && end.len() <= 12 && end.chars().all(char::is_alphanumeric)).unwrap_or_default()
 }
 
 fn file() -> PathBuf {
@@ -185,11 +198,13 @@ mod tests {
         learned.note("Sleep", false, "", "");
         learned.note("bad\tid", false, "x", "x");
         assert_eq!((learned.used.len(), learned.files.len(), learned.picks.len()), (2, 1, 2));
+        assert_eq!(learned.kinds.keys().collect::<Vec<_>>(), ["txt"]);
+        assert_eq!((extension("/a.b/Notes"), extension("x/Taxes 2025.PDF"), extension(".zshrc")), (String::new(), "pdf".into(), "zshrc".into()));
         assert_eq!(learned.queries, ["saf", "12"]);
         assert!(worth(learned.picks[0].2, now()) > 1.9);
 
         let read = Learned::parse(&learned.text());
-        assert_eq!((read.used.len(), read.files.len(), read.picks.len()), (2, 1, 2));
+        assert_eq!((read.used.len(), read.files.len(), read.picks.len(), read.kinds.len()), (2, 1, 2, 1));
         assert_eq!(read.queries, ["saf", "12"]);
         assert_eq!(read.picks[1].1, "/Users/me/Notes 12.txt");
         assert!(Learned::parse("use\tx\tSleep\npick\t1.0\tonly\nnonsense\n").used.is_empty());

@@ -16,8 +16,13 @@ pub struct Config {
     pub files: bool,      // find files and folders through Spotlight
     pub clipboard: bool,  // keep what is copied, see `clipboard`
     pub clipboard_hotkey: String, // opens the clipboard history; empty: none
-    pub asked: bool,      // the user was shown once what Vela may do and what it would like to
+    pub asked: bool,      // the user was asked once for Full Disk Access, and shown what Vela does with it
+    pub drag: bool,       // the launcher can be moved by dragging its search field
+    pub position: (f64, f64), // where its top edge's middle is, as parts of the screen's width and height from the bottom left
 }
+
+/// Where the launcher is unless it was moved: in the middle, in the upper third.
+pub const PLACE: (f64, f64) = (0.5, 0.8);
 
 static CONFIG: RwLock<Config> = RwLock::new(Config {
     hotkey: String::new(),
@@ -31,6 +36,8 @@ static CONFIG: RwLock<Config> = RwLock::new(Config {
     clipboard: true,
     clipboard_hotkey: String::new(),
     asked: false,
+    drag: true,
+    position: PLACE,
 });
 
 /// The folder for settings, launch counts, the clipboard history and the single-instance lock.
@@ -61,7 +68,12 @@ pub fn load() {
             "files" => config.files = on,
             "clipboard" => config.clipboard = on,
             "clipboard_hotkey" => config.clipboard_hotkey = value.into(),
-            "asked" => config.asked = on,
+            "asked_disk" => config.asked = on, // "asked", before this, was about folders one by one
+            "drag" => config.drag = on,
+            "position" => {
+                let part = |text: &str| text.trim().parse::<f64>().ok().filter(|part| (0.0..=1.0).contains(part));
+                config.position = value.split_once(',').and_then(|(across, up)| Some((part(across)?, part(up)?))).unwrap_or(PLACE);
+            }
             _ => {}
         }
     }
@@ -79,7 +91,7 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     let config = get().clone();
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\n",
         config.hotkey,
         ["system", "light", "dark"][config.theme.min(2) as usize],
         config.language,
@@ -91,6 +103,9 @@ pub fn update(change: impl FnOnce(&mut Config)) {
         yes_no(config.clipboard),
         config.clipboard_hotkey,
         yes_no(config.asked),
+        yes_no(config.drag),
+        config.position.0,
+        config.position.1,
     );
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(dir().join("settings"), text);

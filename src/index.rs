@@ -12,7 +12,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSFileManager, NSString};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// Most results a search returns.
@@ -20,7 +20,8 @@ const LIMIT: usize = 50;
 
 pub struct Command {
     pub name: &'static str, // in English: shown translated, matched in every language
-    pub symbol: &'static str, // SF Symbol shown as the icon
+    pub symbol: &'static str, // SF Symbol shown as the icon, in white
+    pub color: u32,         // of the rounded square behind it
     pub action: Action,
 }
 
@@ -31,6 +32,7 @@ pub enum Action {
     Clipboard,       // shows the clipboard history
     Toggle(Setting), // switches one of Vela's settings on or off
     Theme(u8),       // 0 follows the system, 1 light, 2 dark
+    Center,          // puts the launcher back where it is by default
 }
 
 /// The settings that are either on or off.
@@ -43,39 +45,55 @@ pub enum Setting {
     Login,
     Commands,
     History,
+    Drag,
+}
+
+/// The colors macOS gives its own icons of this kind.
+const GRAY: u32 = 0x8e8e93;
+const GRAPHITE: u32 = 0x48484a;
+const BLUE: u32 = 0x0a84ff;
+const INDIGO: u32 = 0x5e5ce6;
+const PURPLE: u32 = 0xaf52de;
+const TEAL: u32 = 0x30b0c7;
+const GREEN: u32 = 0x34c759;
+const YELLOW: u32 = 0xffb30f;
+const ORANGE: u32 = 0xff9500;
+const RED: u32 = 0xff3b30;
+
+const fn command(name: &'static str, symbol: &'static str, color: u32, action: Action) -> Command {
+    Command { name, symbol, color, action }
 }
 
 /// Restart, shut down and log out go through loginwindow, which shows the
 /// system's own confirmation dialog first.
 pub static COMMANDS: &[Command] = &[
-    Command { name: "Settings", symbol: "gearshape", action: Action::Settings },
-    Command { name: "Quit", symbol: "", action: Action::Quit }, // shown with Vela's own mark, which says what quits
-    Command { name: "Clipboard History", symbol: "doc.on.clipboard", action: Action::Clipboard },
-    Command { name: "Compact mode", symbol: "rectangle.compress.vertical", action: Action::Toggle(Setting::Compact) },
-    Command { name: "Search files and folders", symbol: "doc.text.magnifyingglass", action: Action::Toggle(Setting::Files) },
-    Command { name: "Keep clipboard history", symbol: "list.clipboard", action: Action::Toggle(Setting::Clipboard) },
-    Command { name: "Show icon in the menu bar", symbol: "menubar.rectangle", action: Action::Toggle(Setting::MenuIcon) },
-    Command { name: "Open at login", symbol: "arrow.right.to.line", action: Action::Toggle(Setting::Login) },
-    Command { name: "Show system commands", symbol: "command", action: Action::Toggle(Setting::Commands) },
-    Command { name: "Learn from what I open", symbol: "chart.bar", action: Action::Toggle(Setting::History) },
-    Command { name: "Automatic", symbol: "circle.lefthalf.filled", action: Action::Theme(0) },
-    Command { name: "Light", symbol: "sun.max", action: Action::Theme(1) },
-    Command { name: "Dark", symbol: "moon.stars", action: Action::Theme(2) },
-    Command { name: "Sleep", symbol: "moon", action: Action::Shell(&["pmset", "sleepnow"]) },
-    Command { name: "Turn Display Off", symbol: "display", action: Action::Shell(&["pmset", "displaysleepnow"]) },
-    Command { name: "Restart", symbol: "restart", action: Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrrst»"]) },
-    Command { name: "Shut Down", symbol: "power", action: Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrsdn»"]) },
-    Command {
-        name: "Log Out",
-        symbol: "rectangle.portrait.and.arrow.right",
-        action: Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtlogo»"]),
-    },
-    Command { name: "Empty Trash", symbol: "trash", action: Action::Shell(&["osascript", "-e", "tell app \"Finder\" to empty trash"]) },
-    Command {
-        name: "Toggle Dark Mode",
-        symbol: "circle.lefthalf.filled",
-        action: Action::Shell(&["osascript", "-e", "tell app \"System Events\" to tell appearance preferences to set dark mode to not dark mode"]),
-    },
+    command("Settings", "gearshape.fill", GRAY, Action::Settings),
+    command("Quit", "", 0, Action::Quit), // shown with Vela's own icon, which says what quits
+    command("Clipboard History", "doc.on.clipboard.fill", ORANGE, Action::Clipboard),
+    command("Compact mode", "rectangle.compress.vertical", INDIGO, Action::Toggle(Setting::Compact)),
+    command("Search files and folders", "doc.text.magnifyingglass", BLUE, Action::Toggle(Setting::Files)),
+    command("Keep clipboard history", "list.clipboard.fill", ORANGE, Action::Toggle(Setting::Clipboard)),
+    command("Show icon in the menu bar", "menubar.rectangle", GRAY, Action::Toggle(Setting::MenuIcon)),
+    command("Open at login", "arrow.right.to.line", GREEN, Action::Toggle(Setting::Login)),
+    command("Show system commands", "command", GRAPHITE, Action::Toggle(Setting::Commands)),
+    command("Learn from what I open", "sparkles", PURPLE, Action::Toggle(Setting::History)),
+    command("Move by dragging", "arrow.up.and.down.and.arrow.left.and.right", TEAL, Action::Toggle(Setting::Drag)),
+    command("Reset position", "scope", TEAL, Action::Center),
+    command("Automatic", "circle.lefthalf.filled", GRAY, Action::Theme(0)),
+    command("Light", "sun.max.fill", YELLOW, Action::Theme(1)),
+    command("Dark", "moon.fill", INDIGO, Action::Theme(2)),
+    command("Sleep", "moon.zzz.fill", INDIGO, Action::Shell(&["pmset", "sleepnow"])),
+    command("Turn Display Off", "display", BLUE, Action::Shell(&["pmset", "displaysleepnow"])),
+    command("Restart", "restart", ORANGE, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrrst»"])),
+    command("Shut Down", "power", RED, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrsdn»"])),
+    command("Log Out", "rectangle.portrait.and.arrow.right.fill", GRAY, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtlogo»"])),
+    command("Empty Trash", "trash.fill", GRAY, Action::Shell(&["osascript", "-e", "tell app \"Finder\" to empty trash"])),
+    command(
+        "Toggle Dark Mode",
+        "circle.lefthalf.filled",
+        GRAPHITE,
+        Action::Shell(&["osascript", "-e", "tell app \"System Events\" to tell appearance preferences to set dark mode to not dark mode"]),
+    ),
 ];
 
 pub enum Kind {
@@ -307,13 +325,14 @@ pub struct Index {
     pub system: String, // what System Settings is called here
     dirs: Vec<(PathBuf, Option<SystemTime>)>, // every scanned folder and its mtime
     learned: Learned,                         // what past use taught
+    pub taste: Arc<HashMap<String, f32>>,     // kinds of files the user opens, by extension: points for more of the kind
     picks: Vec<(Box<[u8]>, u32, f32)>,        // typed text, the entry opened for it, how many times that still counts for
 }
 
 impl Index {
     pub fn with(mut entries: Vec<Entry>) -> Index {
         entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
-        Index { entries, system: String::new(), dirs: Vec::new(), learned: Learned::default(), picks: Vec::new() }
+        Index { entries, system: String::new(), dirs: Vec::new(), learned: Learned::default(), taste: Arc::default(), picks: Vec::new() }
     }
 
     /// Scans the application folders and merges in what was learned.
@@ -375,7 +394,9 @@ impl Index {
         // A file opened through Vela before is found like an app from then on: at once, by a
         // few of its letters, and first for what was typed to find it.
         let learned = Learned::load();
-        for path in learned.files.keys().filter(|path| Path::new(path).exists()) {
+        // Files that are gone are left out; of those Vela may not look at, that cannot be known.
+        crate::access::look_for_disk();
+        for path in learned.files.keys().filter(|path| crate::access::guarded(path) || Path::new(path).exists()) {
             if let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) {
                 entries.push(Entry::new(name.to_string(), &[], Kind::File(path.clone())));
             }
@@ -395,6 +416,8 @@ impl Index {
             // 8 points for the first use, 8 more for each doubling.
             entry.warm = (8.0 * (1.0 + learn::worth(entry.heat, now)).log2()) as i32;
         }
+        // 12 points for a kind of file opened once, 12 more for each doubling, up to 40.
+        self.taste = Arc::new(self.learned.kinds.iter().map(|(kind, heat)| (kind.clone(), (12.0 * (1.0 + learn::worth(*heat, now)).log2()).min(40.0) as f32)).collect());
         let at: HashMap<&str, u32> = self.entries.iter().enumerate().map(|(i, entry)| (entry.id(), i as u32)).collect();
         self.picks = self.learned.picks.iter().filter_map(|(query, id, heat)| Some((query.as_bytes().into(), *at.get(id.as_str())?, learn::worth(*heat, now) as f32))).collect();
     }

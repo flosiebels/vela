@@ -59,7 +59,6 @@ Battery = Batterij
 Paste = Plak
 Access = Toegang
 Full Disk Access = Volledige schijftoegang
-Desktop, Documents and Downloads = Bureaublad, Documenten en Downloads
 Accessibility = Toegankelijkheid
 Allowed = Toegestaan
 Full Disk Access lets Vela find every file on this Mac. macOS grants it only in System Settings; Vela has to be reopened afterwards. = Met volledige schijftoegang vindt Vela elk bestand op deze Mac. macOS verleent die alleen in Systeeminstellingen; daarna moet Vela opnieuw worden geopend.
@@ -70,3 +69,7 @@ Asks Spotlight for files whose names match what you type. It opens a file only w
 Looks at the clipboard twice a second while the clipboard history is on. = Kijkt twee keer per seconde naar het klembord zolang de geschiedenis aan staat.
 Show Vela's files in Finder = Toon Vela’s bestanden in Finder
 Allow… = Sta toe…
+Position = Positie
+Move by dragging = Verplaatsen door te slepen
+Reset position = Positie herstellen
+Drag the search field to move Vela. It locks in at the edges and in the middle of the screen. = Sleep het zoekveld om Vela te verplaatsen. Het klikt vast aan de randen en in het midden van het scherm.

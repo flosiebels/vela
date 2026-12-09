@@ -6,7 +6,7 @@ use gpui::RenderImage;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSColor, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSLineCapStyle, NSLineJoinStyle};
+use objc2_app_kit::{NSBezierPath, NSColor, NSFontWeightMedium, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSLineCapStyle, NSLineJoinStyle};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage, kCGColorSpaceSRGB};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -78,8 +78,18 @@ fn centered(image: &NSImage, side: f64) -> Option<Sprite> {
     sprite(side, side, || image.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size)))
 }
 
-/// The icon of the file at `path`, as the Finder shows it.
+/// The icon of the file at `path`, as the Finder shows it. A file Vela may not touch
+/// (see `access::guarded`) gets the icon of its kind, which its name tells.
 pub fn file_icon(path: &str, side: f64) -> Option<Sprite> {
+    if crate::access::guarded(path) {
+        let kind = crate::learn::extension(path);
+        // SAFETY: a class method that takes a string and returns a type or nil, and an instance method that takes that type.
+        let icon: Retained<NSImage> = unsafe {
+            let named: Option<Retained<AnyObject>> = if kind.is_empty() { msg_send![class!(UTType), typeWithIdentifier: &*NSString::from_str("public.folder")] } else { msg_send![class!(UTType), typeWithFilenameExtension: &*NSString::from_str(&kind)] };
+            msg_send![&objc2_app_kit::NSWorkspace::sharedWorkspace(), iconForContentType: &*named?]
+        };
+        return centered(&icon, side);
+    }
     // A symlinked app (Safari is one) would get an alias badge on its icon.
     let real = std::fs::canonicalize(path).ok().and_then(|real| real.to_str().map(String::from)).unwrap_or_else(|| path.into());
     centered(&objc2_app_kit::NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&real)), side)
@@ -123,28 +133,47 @@ fn mark(origin: NSPoint, side: f64) {
     path.stroke();
 }
 
-/// The mark alone, in white or black of the given `opacity`.
-pub fn mark_sprite(side: f64, white: bool, opacity: f64) -> Option<Sprite> {
+/// Fills the shape of a macOS icon, a rounded square in a square of `side` points, with a
+/// gradient from `deep` at the bottom to `bright` at the top. Returns where the shape is.
+fn plate(side: f64, deep: &NSColor, bright: &NSColor) -> NSRect {
+    let margin = side * 0.1; // macOS icons leave this much room around their shape
+    let body = NSRect::new(NSPoint::new(margin, margin), NSSize::new(side - 2.0 * margin, side - 2.0 * margin));
+    let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, body.size.width * 0.225, body.size.width * 0.225);
+    // SAFETY: NSGradient's initializer and drawing method, with two colors, a path and an angle in degrees.
+    unsafe {
+        let gradient: Allocated<AnyObject> = msg_send![class!(NSGradient), alloc];
+        let gradient: Option<Retained<AnyObject>> = msg_send![gradient, initWithStartingColor: deep, endingColor: bright];
+        if let Some(gradient) = gradient {
+            let _: () = msg_send![&gradient, drawInBezierPath: &*shape, angle: 90.0f64];
+        }
+    }
+    body
+}
+
+/// An SF Symbol in white on a rounded square of `color` (0xRRGGBB): an icon of the kind
+/// System Settings gives its pages, which sits well next to the icons of apps.
+pub fn tile(name: &str, color: u32, side: f64) -> Option<Sprite> {
+    // SAFETY: the font weight constant is valid for the process lifetime.
+    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(side * 0.44, unsafe { NSFontWeightMedium })
+        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::whiteColor()));
+    let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)?;
+    let shade = |by: f64| {
+        let channel = |shift: u32| ((color >> shift & 0xff) as f64 / 255.0 * by).min(1.0);
+        NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
+    };
     sprite(side, side, || {
-        NSColor::colorWithWhite_alpha(white as u8 as f64, opacity).setStroke();
-        mark(NSPoint::ZERO, side);
+        let (body, size) = (plate(side, &shade(0.86), &shade(1.1)), symbol.size());
+        // A wide symbol is made smaller rather than let out of the square.
+        let scale = (body.size.width * 0.72 / size.width.max(size.height)).min(1.0);
+        let size = NSSize::new(size.width * scale, size.height * scale);
+        symbol.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size));
     })
 }
 
 /// Vela's icon: the mark in white on a rounded square of graphite.
 fn draw_icon(side: f64) {
-    let margin = side * 0.1; // macOS icons leave this much room around their shape
-    let body = NSRect::new(NSPoint::new(margin, margin), NSSize::new(side - 2.0 * margin, side - 2.0 * margin));
-    let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, body.size.width * 0.225, body.size.width * 0.225);
     let (deep, bright) = (NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.07, 0.09, 1.0), NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.23, 0.27, 1.0));
-    // SAFETY: NSGradient's initializer and drawing method, with two colors, a path and an angle in degrees.
-    unsafe {
-        let gradient: Allocated<AnyObject> = msg_send![class!(NSGradient), alloc];
-        let gradient: Option<Retained<AnyObject>> = msg_send![gradient, initWithStartingColor: &*deep, endingColor: &*bright];
-        if let Some(gradient) = gradient {
-            let _: () = msg_send![&gradient, drawInBezierPath: &*shape, angle: 90.0f64];
-        }
-    }
+    let (body, margin) = (plate(side, &deep, &bright), side * 0.1);
     NSColor::whiteColor().setStroke();
     let mark_side = body.size.width * 0.66;
     mark(NSPoint::new(margin + (body.size.width - mark_side) / 2.0, margin + (body.size.width - mark_side) / 2.0 - body.size.width * 0.01), mark_side);

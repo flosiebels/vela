@@ -4,7 +4,7 @@
 //! shows, hides and resizes it, so pressing the hotkey builds nothing.
 
 use crate::art::{self, Sprite};
-use crate::files::{self, Found};
+use crate::files::{self, Found, Pass};
 use crate::index::{Action, Index, Kind};
 use crate::lang::t;
 use crate::native::{self, Native, later};
@@ -17,6 +17,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, black, canvas, div, fill, img, point, px, rgb, size, white,
 };
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPopUpMenuWindowLevel, NSScreen, NSWindowAnimationBehavior, NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace};
 use objc2_foundation::{NSArray, NSPoint, NSString, NSURL};
@@ -93,6 +94,7 @@ pub struct Launcher {
     caret: Bounds<Pixels>,        // where the caret was drawn, for input methods
     shift: f32,                   // how far a query too long for the field is moved to the left
     dragging: bool,               // the pointer is selecting text
+    moving: Option<(NSPoint, NSPoint)>, // the pointer is moving the window: where it took hold, and where the window's top left corner was then
     recalled: usize,              // how many searches back ↑ has gone
     hits: Vec<(i32, u32)>,        // (score, entry index), best first
     good: usize,                  // how many of them match well: those are listed before the files, the others after
@@ -202,6 +204,7 @@ impl Launcher {
             caret: Bounds::default(),
             shift: 0.0,
             dragging: false,
+            moving: None,
             recalled: 0,
             hits: Vec::new(),
             good: 0,
@@ -379,34 +382,62 @@ impl Launcher {
 
     /// Asks Spotlight for files that match the query. The answer comes later, from another thread.
     fn look(&mut self, cx: &mut Context<Self>) {
-        let (asked, text) = (self.asked, self.query.clone());
+        let (asked, text, taste) = (self.asked, self.query.clone(), self.index.taste.clone());
         self.pending = config::get().files && text.trim().len() >= 2;
         if !self.pending {
             return self.files.clear();
         }
         cx.spawn(async move |this, cx| {
-            // Not for every letter of a word typed quickly: only once the typing pauses.
-            cx.background_executor().timer(Duration::from_millis(60)).await;
+            let threads = cx.background_executor().clone();
+            let ask = |pass| {
+                let (text, taste) = (text.clone(), taste.clone());
+                threads.spawn(async move { files::search(&text, pass, &taste) })
+            };
+            // At once, side by side: what was opened in the last year, which Spotlight has in 9 ms,
+            // and a screenful of the names with a word that starts like this.
+            let (used, quick) = (ask(Pass::Used), ask(Pass::Quick));
+            let (found, _) = used.await;
+            if !this.update(cx, |this, cx| this.found(asked, found, 0, cx)).unwrap_or(false) {
+                return;
+            }
+            let (found, more) = quick.await;
+            if !this.update(cx, |this, cx| this.found(asked, found, 1, cx)).unwrap_or(false) {
+                return;
+            }
+            // Once the typing pauses, the slower question: names that have it in the middle of a word.
+            // If more names start like this than Spotlight looked at, more such names are of no use;
+            // then it is asked for the ones the user touched lately.
+            threads.timer(Duration::from_millis(60)).await;
             if this.update(cx, |this, _| this.asked != asked).unwrap_or(true) {
                 return;
             }
-            let found = cx.background_executor().spawn(async move { files::search(&text) }).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.asked == asked {
-                    let found = this.fresh(found);
-                    // A selection further down stays on its row while the files above it change.
-                    let above = this.calc.is_some() as usize + this.good;
-                    if this.sel >= above + this.files.len() {
-                        this.sel = this.sel - this.files.len() + found.len();
-                    }
-                    (this.files, this.pending) = (found, false);
-                    this.sel = this.sel.min(this.rows().saturating_sub(1));
-                    cx.notify();
-                    later(cx, settle);
-                }
-            });
+            let (found, _) = ask(if more { Pass::Recent } else { Pass::Full }).await;
+            let _ = this.update(cx, |this, cx| this.found(asked, found, 2, cx));
         })
         .detach();
+    }
+
+    /// Takes Spotlight's answer number `round` (0, 1, 2) to the query numbered `asked`, unless
+    /// another was typed since: the first as it is, a later one together with what is there.
+    fn found(&mut self, asked: u64, found: Vec<Found>, round: u8, cx: &mut Context<Self>) -> bool {
+        if self.asked != asked {
+            return false;
+        }
+        let (above, before) = (self.calc.is_some() as usize + self.good, self.files.len());
+        let chosen = self.sel.checked_sub(above).and_then(|at| self.files.get(at)).map(|file| file.path.clone());
+        let found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
+        let found = self.fresh(found);
+        if self.sel >= above + before {
+            self.sel = self.sel - before + found.len(); // a selection further down stays on its row
+        } else if let Some(at) = chosen.and_then(|path| found.iter().position(|file| file.path == path)) {
+            self.sel = above + at; // a selected file stays selected, wherever it is now
+        }
+        // Nothing yet is not the last word while an answer is still to come.
+        (self.pending, self.files) = (round < 2 && found.is_empty(), found);
+        self.sel = self.sel.min(self.rows().saturating_sub(1));
+        cx.notify();
+        later(cx, settle);
+        true
     }
 
     /// Switches between searching and the clipboard history, with an empty query.
@@ -478,7 +509,7 @@ impl Launcher {
         if self.index.stale() {
             self.load(Index::load(), cx); // an app was installed or removed
         }
-        (self.hover, self.dragging) = (None, false);
+        (self.hover, self.dragging, self.moving) = (None, false, None);
     }
 
     /// After the window was hidden: back to an empty search, so the next show has nothing to do.
@@ -537,6 +568,7 @@ impl Launcher {
                         Action::Settings => settings::open(cx),
                         Action::Quit => cx.quit(),
                         Action::Clipboard => return self.enter(Mode::Clipboard, cx), // stays open, showing the history
+                        Action::Center => return center(cx),                         // stays open, and is seen to go back
                     },
                 }
             }
@@ -636,6 +668,12 @@ impl Launcher {
     /// The pointer selects the row it moves onto. Resting on a row does
     /// nothing, so the keyboard keeps control while the pointer just lies there.
     fn pointer(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hold) = self.moving {
+            if event.pressed_button == Some(MouseButton::Left) {
+                return later(cx, move || drag(hold));
+            }
+            self.let_go(cx); // the button came up where the window did not see it
+        }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
         }
@@ -660,13 +698,25 @@ impl Launcher {
                 2 => (self.anchor, self.cursor) = (self.word_before(self.after(at).min(self.query.len())), self.word_after(at)),
                 _ => (self.anchor, self.cursor) = (0, self.query.len()),
             }
-            self.dragging = event.click_count == 1;
+            // A press on the text takes hold of the text, one beside it of the window.
+            let x = event.position.x - self.field.left() - px(ROOM - self.shift);
+            let beside = self.line.as_ref().is_none_or(|line| x < px(-8.0) || x > line.width + px(12.0));
+            self.moving = if event.click_count == 1 && beside && config::get().drag { hold() } else { None };
+            self.dragging = event.click_count == 1 && self.moving.is_none();
             cx.notify();
         }
     }
 
-    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dragging = false;
+        self.let_go(cx);
+    }
+
+    /// Ends moving the window: where it is now is where it will be from now on.
+    fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.moving.take().is_some() {
+            later(cx, keep);
+        }
     }
 
     fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -736,7 +786,7 @@ impl Launcher {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
                 if let (Kind::Command(command), None) = (&entry.kind, &self.icons[i]) {
-                    self.icons[i] = if command.symbol.is_empty() { art::mark_sprite(ICON as f64 * 0.7, dark, 0.85) } else { glyph(command.symbol) };
+                    self.icons[i] = if command.symbol.is_empty() { art::icon_sprite(ICON as f64) } else { art::tile(command.symbol, command.color, ICON as f64) };
                 }
                 let detail: SharedString = match &entry.kind {
                     Kind::App(_) => t("Application").into(),
@@ -761,7 +811,7 @@ impl Launcher {
                 let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
                 (line.into(), stamp, self.art("clip", || glyph("doc.on.clipboard")))
             }
-            _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || glyph("equal.circle"))),
+            _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
         };
         div()
             .absolute()
@@ -1082,26 +1132,111 @@ pub fn show() {
 pub fn present() {
     update(|this, _, cx| this.prepare(cx));
     flush(); // whatever changed while it was hidden
+    place();
     with_stage(|stage| {
-        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
-        let window = &stage.native.window;
-        // Appear on the screen the pointer is on, in its upper third.
-        let mouse = NSEvent::mouseLocation();
-        let inside = |s: &Retained<NSScreen>| {
-            let f = s.frame();
-            mouse.x >= f.origin.x && mouse.x < f.origin.x + f.size.width && mouse.y >= f.origin.y && mouse.y < f.origin.y + f.size.height
-        };
-        if native::UNSEEN.load(Ordering::Relaxed) {
-            window.setFrameOrigin(FAR);
-        } else if let Some(screen) = NSScreen::screens(mtm).to_vec().into_iter().find(inside).or_else(|| NSScreen::mainScreen(mtm)) {
-            // The top edge is what stays put when the window grows to show results.
-            let f = screen.frame();
-            window.setFrameOrigin(NSPoint::new(f.origin.x + (f.size.width - W as f64) / 2.0, f.origin.y + f.size.height * 0.8 - window.frame().size.height));
-        }
-        window.orderFrontRegardless();
+        stage.native.window.orderFrontRegardless();
         // SAFETY: a class method without arguments.
         let _: () = unsafe { msg_send![class!(CATransaction), flush] };
     });
+}
+
+/// The screen the pointer is on.
+fn screen_at(point: NSPoint) -> Option<Retained<NSScreen>> {
+    let mtm = objc2::MainThreadMarker::new()?;
+    let inside = |screen: &Retained<NSScreen>| {
+        let f = screen.frame();
+        point.x >= f.origin.x && point.x < f.origin.x + f.size.width && point.y >= f.origin.y && point.y < f.origin.y + f.size.height
+    };
+    NSScreen::screens(mtm).to_vec().into_iter().find(inside).or_else(|| NSScreen::mainScreen(mtm))
+}
+
+/// A rectangle of AppKit's as left, bottom, width and height.
+fn edges(rect: objc2_foundation::NSRect) -> [f64; 4] {
+    [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height]
+}
+
+/// Puts the window where the settings have it, on the screen the pointer is on: by default
+/// in the middle of its upper third. The top edge is what is placed, and what stays put
+/// when the window grows to show results.
+pub fn place() {
+    with_stage(|stage| {
+        let window = &stage.native.window;
+        if native::UNSEEN.load(Ordering::Relaxed) {
+            return window.setFrameOrigin(FAR);
+        }
+        let Some(screen) = screen_at(NSEvent::mouseLocation()) else { return };
+        let (f, (across, up)) = (screen.frame(), config::get().position);
+        let (x, top, _) = snap(f.origin.x + f.size.width * across - W as f64 / 2.0, f.origin.y + f.size.height * up, edges(screen.visibleFrame()), edges(f), 0.0);
+        window.setFrameOrigin(NSPoint::new(x, top - window.frame().size.height));
+    });
+}
+
+/// How close to one of its fixed places the window has to be dragged to lock in there,
+/// and how far those are from the edges of the screen, in points.
+const PULL: f64 = 14.0;
+const EDGE: f64 = 16.0;
+
+/// Where a window ends up whose top left corner was dragged to `x`, `top`, on a screen with
+/// the `frame` of which `visible` is not taken by the menu bar and the Dock. Within `pull`
+/// points of one of its fixed places it locks in there: at the left edge, in the middle or
+/// at the right edge, and at the top, where it is by default, in the middle or at the bottom.
+/// Which of the two directions locked in comes back as well (1 across, 2 up and down).
+/// Wherever it is, all of it stays on the screen, also when it is showing results.
+fn snap(x: f64, top: f64, visible: [f64; 4], frame: [f64; 4], pull: f64) -> (f64, f64, u8) {
+    let lock = |at: f64, places: &[f64]| places.iter().copied().filter(|place| (place - at).abs() <= pull).min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
+    let (left, right) = (visible[0], visible[0] + visible[2] - W as f64);
+    let (low, high) = (visible[1] + H as f64, visible[1] + visible[3]);
+    let across = lock(x, &[left + EDGE, frame[0] + (frame[2] - W as f64) / 2.0, right - EDGE]);
+    let up = lock(top, &[high - EDGE, frame[1] + frame[3] * config::PLACE.1, visible[1] + (visible[3] + H as f64) / 2.0, low + EDGE]);
+    let within = |at: f64, least: f64, most: f64| at.min(most).max(least).round(); // a screen smaller than the window keeps its top left corner
+    (within(across.unwrap_or(x), left, right), within(up.unwrap_or(top), low, high.max(low)), across.is_some() as u8 | (up.is_some() as u8) << 1)
+}
+
+/// Where the pointer is and where the window's top left corner is: what moving the window starts from.
+fn hold() -> Option<(NSPoint, NSPoint)> {
+    with_stage(|stage| {
+        let frame = stage.native.window.frame();
+        (NSEvent::mouseLocation(), NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height))
+    })
+}
+
+/// Moves the window along with the pointer that took `hold` of it, locking in at its fixed places.
+fn drag((from, corner): (NSPoint, NSPoint)) {
+    thread_local!(static LOCKED: std::cell::Cell<u8> = const { std::cell::Cell::new(0) });
+    with_stage(|stage| {
+        let (pointer, window) = (NSEvent::mouseLocation(), &stage.native.window);
+        let Some(screen) = screen_at(pointer) else { return };
+        let (x, top, locked) = snap(corner.x + pointer.x - from.x, corner.y + pointer.y - from.y, edges(screen.visibleFrame()), edges(screen.frame()), PULL);
+        if locked & !LOCKED.replace(locked) != 0 {
+            // Locking in can be felt on a trackpad: the tick of two things lining up (1), now (1).
+            // SAFETY: a class method that returns an object, and a method of it that takes two enumerations.
+            unsafe {
+                let trackpad: Option<Retained<AnyObject>> = msg_send![class!(NSHapticFeedbackManager), defaultPerformer];
+                if let Some(trackpad) = trackpad {
+                    let _: () = msg_send![&trackpad, performFeedbackPattern: 1isize, performanceTime: 1usize];
+                }
+            }
+        }
+        window.setFrameOrigin(NSPoint::new(x, top - window.frame().size.height));
+    });
+}
+
+/// Writes down where the window is, as parts of its screen, if that is not where it was.
+fn keep() {
+    let at = with_stage(|stage| {
+        let (frame, f) = (stage.native.window.frame(), stage.native.window.screen()?.frame());
+        Some(((frame.origin.x + W as f64 / 2.0 - f.origin.x) / f.size.width, (frame.origin.y + frame.size.height - f.origin.y) / f.size.height))
+    });
+    let was = config::get().position;
+    if let Some(at) = at.flatten().filter(|at| (at.0 - was.0).abs() > 0.0005 || (at.1 - was.1).abs() > 0.0005) {
+        config::update(|config| config.position = (at.0.clamp(0.0, 1.0), at.1.clamp(0.0, 1.0)));
+    }
+}
+
+/// Puts the launcher back where it is by default.
+pub fn center(cx: &mut App) {
+    config::update(|config| config.position = config::PLACE);
+    later(cx, place);
 }
 
 /// Directs the keyboard to the window.
@@ -1174,4 +1309,27 @@ pub fn clear() -> String {
 /// Applies the appearance chosen in the settings.
 pub fn theme() {
     native::theme(config::get().theme);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locking_in() {
+        // A screen of 1440 by 900 points with a menu bar of 25 and a Dock of 70.
+        let (visible, frame, w, h) = ([0.0, 70.0, 1440.0, 805.0], [0.0, 0.0, 1440.0, 900.0], W as f64, H as f64);
+        let at = |x, top| snap(x, top, visible, frame, PULL);
+        assert_eq!(at(300.0, 600.0), (300.0, 600.0, 0)); // free
+        assert_eq!(at((1440.0 - w) / 2.0 + 9.0, 600.0), ((1440.0 - w) / 2.0, 600.0, 1)); // the middle
+        assert_eq!(at(300.0, 728.0), (300.0, 720.0, 2)); // where it is by default
+        assert_eq!(at(20.0, 868.0), (16.0, 859.0, 3)); // top left
+        assert_eq!(at(1440.0 - w - 3.0, 75.0 + h), (1440.0 - w - 16.0, 70.0 + h + 16.0, 3)); // bottom right
+        assert_eq!(at(-200.0, 2000.0), (0.0, 875.0, 0)); // not off the screen
+        assert_eq!(at(5000.0, -50.0), (1440.0 - w, 70.0 + h, 0)); // and not under the Dock when it shows results
+        // Put where the settings say, nothing pulls.
+        assert_eq!(snap(371.0, 715.0, visible, frame, 0.0), (371.0, 715.0, 0));
+        // A screen too small for the window keeps its top left corner in sight.
+        assert_eq!(snap(100.0, 100.0, [0.0, 0.0, 600.0, 400.0], [0.0, 0.0, 600.0, 400.0], PULL).0, 0.0);
+    }
 }

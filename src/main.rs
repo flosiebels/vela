@@ -84,10 +84,29 @@ fn main() {
         return;
     }
     if mode == "--files" {
-        // vela --files text: what Spotlight finds for it, and how long that took.
-        let (asked, found) = (Instant::now(), files::search(arguments.get(1).map_or("", String::as_str)));
-        found.iter().for_each(|file| println!("{:<40} {:<50} {}", file.name, file.folder, file.kind));
-        return println!("{} files in {:.1?}", found.len(), asked.elapsed());
+        // vela --files text [list]: what Spotlight finds for it in each way of asking, as the launcher
+        // asks (the first two side by side), and how long each answer took.
+        use files::Pass;
+        let text = arguments.get(1).map_or("", String::as_str);
+        files::warm();
+        let taste = std::collections::HashMap::new();
+        let began = Instant::now();
+        let (quick, more, took) = std::thread::scope(|scope| {
+            let quick = scope.spawn(|| (files::search(text, Pass::Quick, &taste), began.elapsed()));
+            let used = files::search(text, Pass::Used, &taste).0;
+            println!("opened lately   {:>2} files after {:>8.1?}", used.len(), began.elapsed());
+            let ((quick, more), took) = quick.join().unwrap();
+            (files::merge(used, quick), more, took)
+        });
+        println!("starting so     {:>2} files after {took:>8.1?}{}", quick.len(), if more { ", of more than Spotlight looked at" } else { "" });
+        let (began, again) = (Instant::now(), files::search(text, Pass::Quick, &taste).0.len());
+        println!("  asked again   {again:>2} files in    {:>8.1?}", began.elapsed());
+        let (began, rest) = (Instant::now(), files::search(text, if more { Pass::Recent } else { Pass::Full }, &taste).0);
+        println!("{} {:>2} files in    {:>8.1?}", if more { "changed lately " } else { "anywhere in it " }, rest.len(), began.elapsed());
+        if arguments.len() > 2 {
+            files::merge(quick, rest).iter().for_each(|file| println!("    {:<40} {:<50} {}", file.name, file.folder, file.kind));
+        }
+        return;
     }
     if config::get().clipboard {
         clipboard::load();
@@ -129,13 +148,15 @@ fn main() {
             }
             ui::warm();
             settings::status_item();
-            // Looking for what Vela may do also has macOS ask about the folders it guards, the first
-            // time, and wait for the answer: all of this happens beside the launcher, not before it.
+            // What only macOS knows takes it a moment to say: asked beside the launcher, not before it.
             std::thread::spawn(|| {
                 if config::get().clipboard {
                     access::ask_for_keys();
                 }
                 settings::refresh();
+                if config::get().files {
+                    files::warm();
+                }
                 access::check();
             });
             let _ = cx.update(|cx| {
@@ -144,9 +165,12 @@ fn main() {
                     config::update(|_| ());
                     settings::open(cx);
                 } else if !config::get().asked {
-                    // Once: what Vela may do on this Mac, what else it would like to, and what it does with it.
+                    // Once: Vela asks for Full Disk Access, which macOS lets only the user switch on,
+                    // and says what it does with it. With it already on, there is nothing to ask.
                     config::update(|config| config.asked = true);
-                    settings::open_privacy(cx);
+                    if !access::look_for_disk() {
+                        settings::open_privacy(cx);
+                    }
                 }
                 if !listening {
                     // Another app holds the hotkey: let the user pick a different one right away.
