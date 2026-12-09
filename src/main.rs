@@ -18,6 +18,7 @@ mod learn;
 mod native;
 mod settings;
 mod ui;
+mod windows;
 
 use lang::t;
 use std::os::fd::AsRawFd;
@@ -108,6 +109,10 @@ fn main() {
         }
         return;
     }
+    if mode == "--window" {
+        // vela --window [control [pid]]: where the window in front is and where each control would put it, or one of them done to it.
+        return windows::try_out(arguments.get(1).map(String::as_str), arguments.get(2).and_then(|pid| pid.parse().ok()));
+    }
     if config::get().clipboard {
         clipboard::load();
     }
@@ -144,15 +149,16 @@ fn main() {
             // SAFETY: SIGCHLD (20) set to SIG_IGN (1), so that commands Vela starts are reaped.
             unsafe { signal(20, 1) };
             if config::get().clipboard {
-                hotkey::set(hotkey::CLIPBOARD, &config::get().clipboard_hotkey); // doing without it if another app has it
+                hotkey::listen(hotkey::CLIPBOARD); // doing without it if another app has it
+            }
+            if config::get().windows {
+                hotkey::windows(true);
             }
             ui::warm();
             settings::status_item();
             // What only macOS knows takes it a moment to say: asked beside the launcher, not before it.
             std::thread::spawn(|| {
-                if config::get().clipboard {
-                    access::ask_for_keys();
-                }
+                access::ask_for_keys(); // if the clipboard history or the window controls have use for them
                 settings::refresh();
                 if config::get().files {
                     files::warm();

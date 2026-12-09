@@ -1,6 +1,7 @@
 //! Settings, kept as `key = value` lines in one small text file. Everything
 //! Vela ever writes lives in the same folder, `~/Library/Application Support/Vela`.
 
+use crate::windows::CONTROLS;
 use std::path::PathBuf;
 use std::sync::{RwLock, RwLockReadGuard};
 
@@ -19,6 +20,8 @@ pub struct Config {
     pub asked: bool,      // the user was asked once for Full Disk Access, and shown what Vela does with it
     pub drag: bool,       // the launcher can be moved by dragging its search field
     pub position: (f64, f64), // where its top edge's middle is, as parts of the screen's width and height from the bottom left
+    pub windows: bool,    // the window controls, see `windows`
+    pub window_hotkeys: [String; CONTROLS.len()], // one for each of `windows::CONTROLS`; empty: none
 }
 
 /// Where the launcher is unless it was moved: in the middle, in the upper third.
@@ -38,6 +41,8 @@ static CONFIG: RwLock<Config> = RwLock::new(Config {
     asked: false,
     drag: true,
     position: PLACE,
+    windows: true,
+    window_hotkeys: [const { String::new() }; CONTROLS.len()],
 });
 
 /// The folder for settings, launch counts, the clipboard history and the single-instance lock.
@@ -54,6 +59,7 @@ pub fn load() {
     let mut config = get().clone();
     config.hotkey = "alt+space".into();
     config.clipboard_hotkey = "ctrl+alt+v".into();
+    config.window_hotkeys = CONTROLS.map(|control| control.hotkey.into());
     for line in std::fs::read_to_string(dir().join("settings")).unwrap_or_default().lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         let (value, on) = (value.trim(), value.trim() == "yes");
@@ -74,7 +80,13 @@ pub fn load() {
                 let part = |text: &str| text.trim().parse::<f64>().ok().filter(|part| (0.0..=1.0).contains(part));
                 config.position = value.split_once(',').and_then(|(across, up)| Some((part(across)?, part(up)?))).unwrap_or(PLACE);
             }
-            _ => {}
+            "windows" => config.windows = on,
+            key => {
+                // "window_left" and so on, a hotkey each.
+                if let Some(at) = key.strip_prefix("window_").and_then(|id| CONTROLS.iter().position(|control| control.id == id)) {
+                    config.window_hotkeys[at] = value.into();
+                }
+            }
         }
     }
     adjust(|current| *current = config);
@@ -90,8 +102,8 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     adjust(change);
     let config = get().clone();
     let yes_no = |on: bool| if on { "yes" } else { "no" };
-    let text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\n",
+    let mut text = format!(
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\n",
         config.hotkey,
         ["system", "light", "dark"][config.theme.min(2) as usize],
         config.language,
@@ -106,7 +118,11 @@ pub fn update(change: impl FnOnce(&mut Config)) {
         yes_no(config.drag),
         config.position.0,
         config.position.1,
+        yes_no(config.windows),
     );
+    for (control, hotkey) in CONTROLS.iter().zip(&config.window_hotkeys) {
+        text.push_str(&format!("window_{} = {hotkey}\n", control.id));
+    }
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(dir().join("settings"), text);
 }
