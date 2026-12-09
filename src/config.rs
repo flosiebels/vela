@@ -17,7 +17,7 @@ pub struct Config {
     pub files: bool,      // find files and folders through Spotlight
     pub clipboard: bool,  // keep what is copied, see `clipboard`
     pub clipboard_hotkey: String, // opens the clipboard history; empty: none
-    pub asked: bool,      // the user was asked once for Full Disk Access, and shown what Vela does with it
+    pub asked: bool,      // the user was asked for Full Disk Access, which happens once: the first time Vela starts
     pub drag: bool,       // the launcher can be moved by dragging its search field
     pub position: (f64, f64), // where its top edge's middle is, as parts of the screen's width and height from the bottom left
     pub windows: bool,    // the window controls, see `windows`

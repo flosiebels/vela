@@ -9,8 +9,8 @@ use crate::index::Setting;
 use crate::{access, clipboard, config, hotkey, index, windows};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions, canvas, deferred, div, img, px, size, white,
+    App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions, canvas, deferred, div, img, px, size, white,
 };
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
@@ -86,6 +86,9 @@ const TABS: [Tab; 5] = [Tab::General, Tab::Search, Tab::Clipboard, Tab::Windows,
 
 /// Set while the settings are to open on their Privacy tab.
 static PRIVACY_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set while the settings are to open with the question for Full Disk Access on them.
+static ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub struct Settings {
     focus: FocusHandle,
@@ -256,6 +259,21 @@ impl Settings {
             dark: is_dark(window),
             accent: native::accent(),
         }
+    }
+
+    /// Asks for Full Disk Access, on a sheet of this window. macOS has no question of its own for
+    /// it: a yes leads to the switch in System Settings, and to the tab here that shows how it stands.
+    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let detail = t("Without it, Vela does not work properly: it cannot find all of your files. macOS grants it only in System Settings.");
+        let answers = [PromptButton::ok(t("Open System Settings")), PromptButton::cancel(t("Not Now"))];
+        let answer = window.prompt(PromptLevel::Info, t("Vela needs Full Disk Access"), Some(detail), &answers, cx);
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                access::open_settings(access::FULL_DISK);
+                let _ = this.update(cx, |this, cx| (this.tab = Tab::Privacy, cx.notify()));
+            }
+        })
+        .detach();
     }
 
     /// Ends recording with the hotkey from the settings in force.
@@ -671,6 +689,13 @@ impl Render for Settings {
     }
 }
 
+/// Opens the settings and asks, on them, for Full Disk Access.
+pub fn ask(cx: &mut App) {
+    let asked = STATE.with_borrow(|state| state.window).and_then(|window| window.update(cx, |this, window, cx| this.ask(window, cx)).ok());
+    ASK.store(asked.is_none(), Ordering::Relaxed); // a window still to be opened asks once it is there
+    open(cx);
+}
+
 /// Opens the settings on the tab that says what Vela may do and does.
 pub fn open_privacy(cx: &mut App) {
     PRIVACY_FIRST.store(true, Ordering::Relaxed);
@@ -711,6 +736,9 @@ pub fn open(cx: &mut App) {
         }
         native.window.center();
         raise();
+        if ASK.swap(false, Ordering::Relaxed) {
+            let _ = window.update(cx, |this, window, cx| this.ask(window, cx));
+        }
     })
     .detach();
 }
