@@ -1,7 +1,8 @@
 //! The window controls: what the three buttons in a window's corner do (close, minimize,
 //! full screen), and putting the window where it is wanted: on one half of the screen,
 //! all over it, or in its middle. They act on the window in front, whichever app it
-//! belongs to, from a global shortcut or from the launcher.
+//! belongs to, from a global shortcut or from the launcher. Where a window was before it
+//! was put somewhere is remembered for as long as Vela runs, so that it can go back.
 //!
 //! Other apps' windows are reached through the Accessibility API, which needs the
 //! Accessibility permission. Vela asks a window where it is and tells it where to go;
@@ -12,6 +13,7 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_foundation::{NSRect, NSString};
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -24,6 +26,7 @@ unsafe extern "C" {
     fn AXValueGetValue(value: *mut c_void, kind: u32, out: *mut c_void) -> bool;
     static kCFBooleanTrue: *const c_void;
     static kCFBooleanFalse: *const c_void;
+    fn CFEqual(one: *const c_void, other: *const c_void) -> bool;
     fn CFRelease(object: *mut c_void);
 }
 
@@ -39,6 +42,7 @@ pub enum Kind {
     Bottom,
     Maximize,
     Center,
+    Back,
     FullScreen,
     Minimize,
     Close,
@@ -60,13 +64,14 @@ const fn control(kind: Kind, name: &'static str, id: &'static str, symbol: &'sta
 /// Every control, in the order the settings list them. The last three are the buttons in a
 /// window's corner, in their colors; macOS has shortcuts of its own for those, so Vela
 /// gives them none until the user does.
-pub const CONTROLS: [Control; 9] = [
+pub const CONTROLS: [Control; 10] = [
     control(Kind::Left, "Left Half", "left", "rectangle.lefthalf.filled", 0x0a84ff, "ctrl+alt+left"),
     control(Kind::Right, "Right Half", "right", "rectangle.righthalf.filled", 0x0a84ff, "ctrl+alt+right"),
     control(Kind::Top, "Top Half", "top", "rectangle.tophalf.filled", 0x0a84ff, "ctrl+alt+up"),
     control(Kind::Bottom, "Bottom Half", "bottom", "rectangle.bottomhalf.filled", 0x0a84ff, "ctrl+alt+down"),
     control(Kind::Maximize, "Maximize Window", "maximize", "rectangle.inset.filled", 0x0a84ff, "ctrl+alt+return"),
     control(Kind::Center, "Center Window", "center", "rectangle.center.inset.filled", 0x0a84ff, "ctrl+alt+c"),
+    control(Kind::Back, "Previous Position", "back", "arrow.uturn.backward", 0x0a84ff, "ctrl+alt+delete"),
     control(Kind::FullScreen, "Full Screen", "fullscreen", "arrow.up.left.and.arrow.down.right", 0x34c759, ""),
     control(Kind::Minimize, "Minimize Window", "minimize", "minus", 0xffb30f, ""),
     control(Kind::Close, "Close Window", "close", "xmark", 0xff3b30, ""),
@@ -74,6 +79,9 @@ pub const CONTROLS: [Control; 9] = [
 
 /// Something the Accessibility API handed out, given back when it is no longer needed.
 struct Element(*mut c_void);
+
+// SAFETY: what the Accessibility API hands out may be used, kept and given back on any thread.
+unsafe impl Send for Element {}
 
 impl Drop for Element {
     fn drop(&mut self) {
@@ -119,6 +127,54 @@ impl Element {
         // SAFETY: the constants are valid for the process lifetime.
         unsafe { AXUIElementSetAttributeValue(self.0, &NSString::from_str(attribute), if on { kCFBooleanTrue } else { kCFBooleanFalse }) };
     }
+}
+
+/// A window Vela moved, and where it was each time before that, the latest place last.
+struct Moved {
+    pid: i32,
+    window: Element,
+    places: Vec<[f64; 4]>,
+}
+
+/// The windows Vela moved, the one moved last at the end. Kept in memory only, and not
+/// forever: of the windows the latest forty, of the places of each the latest twenty.
+static MOVED: Mutex<Vec<Moved>> = Mutex::new(Vec::new());
+const WINDOWS_KEPT: usize = 40;
+const PLACES_KEPT: usize = 20;
+
+/// Where in `moved` the `window` of the app with `pid` is.
+fn known(moved: &[Moved], pid: i32, window: &Element) -> Option<usize> {
+    // SAFETY: compares two valid elements, which are equal if they stand for the same window.
+    moved.iter().position(|known| known.pid == pid && unsafe { CFEqual(known.window.0, window.0) })
+}
+
+/// Notes that `window` was at `place` before it was put somewhere else.
+fn remember(pid: i32, window: Element, place: [f64; 4]) {
+    let mut moved = MOVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut entry = match known(&moved, pid, &window) {
+        Some(at) => moved.remove(at),
+        None => Moved { pid, window, places: Vec::new() },
+    };
+    if entry.places.last() != Some(&place) {
+        entry.places.push(place);
+    }
+    let surplus = entry.places.len().saturating_sub(PLACES_KEPT);
+    entry.places.drain(..surplus);
+    moved.push(entry);
+    let surplus = moved.len().saturating_sub(WINDOWS_KEPT);
+    moved.drain(..surplus);
+}
+
+/// Where `window` was before it was last put somewhere, which is then no longer remembered:
+/// asked again, the answer is the place before that.
+fn recall(pid: i32, window: &Element) -> Option<[f64; 4]> {
+    let mut moved = MOVED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let at = known(&moved, pid, window)?;
+    let place = moved[at].places.pop();
+    if moved[at].places.is_empty() {
+        moved.remove(at);
+    }
+    place
 }
 
 /// A screen as [left, top, width, height], counted from the top left corner of the first
@@ -198,6 +254,11 @@ fn apply(kind: Kind, pid: i32, screens: &[Screen]) -> Option<()> {
         Kind::Close => drop(unsafe { AXUIElementPerformAction(window.copy("AXCloseButton")?.0, &NSString::from_str("AXPress")) }),
         Kind::Minimize => window.turn("AXMinimized", true),
         Kind::FullScreen => window.turn("AXFullScreen", !window.is("AXFullScreen")),
+        Kind::Back => {
+            let [left, top, width, height] = recall(pid, &window)?;
+            window.put("AXPosition", POINT, [left, top]);
+            window.put("AXSize", SIZE, [width, height]);
+        }
         _ => {
             let now = frame(&window)?;
             let free = screen_of(now, screens)?;
@@ -208,6 +269,10 @@ fn apply(kind: Kind, pid: i32, screens: &[Screen]) -> Option<()> {
             let given = window.pair("AXSize", SIZE).unwrap_or(wanted);
             if given != wanted {
                 window.put("AXPosition", POINT, origin(kind, given, free));
+            }
+            // Where it was is worth going back to if it is somewhere else now.
+            if frame(&window).is_none_or(|after| after != now) {
+                remember(pid, window, now);
             }
         }
     }
@@ -313,7 +378,38 @@ mod tests {
     }
 
     #[test]
+    fn going_back() {
+        // Two apps that do not exist stand for two windows: equal to themselves, not to each other.
+        // SAFETY: creates an element for any process id.
+        let window = |pid: i32| Element::of(unsafe { AXUIElementCreateApplication(pid) }).unwrap();
+        let (first, second) = ([10.0, 20.0, 800.0, 600.0], [0.0, 25.0, 720.0, 805.0]);
+        assert_eq!(recall(-7, &window(-7)), None);
+        remember(-7, window(-7), first);
+        remember(-7, window(-7), second);
+        remember(-7, window(-7), second); // put where it is already: nothing new to go back to
+        remember(-8, window(-8), [1.0, 2.0, 3.0, 4.0]);
+        // The latest place first, then the one before, then nothing; the other window keeps its own.
+        assert_eq!(recall(-7, &window(-7)), Some(second));
+        assert_eq!(recall(-7, &window(-7)), Some(first));
+        assert_eq!(recall(-7, &window(-7)), None);
+        assert_eq!(recall(-8, &window(-8)), Some([1.0, 2.0, 3.0, 4.0]));
+        // Only so many places are kept, the oldest forgotten first.
+        for step in 0..PLACES_KEPT + 5 {
+            remember(-9, window(-9), [step as f64, 0.0, 100.0, 100.0]);
+        }
+        assert_eq!(recall(-9, &window(-9)), Some([PLACES_KEPT as f64 + 4.0, 0.0, 100.0, 100.0]));
+        assert_eq!((1..PLACES_KEPT).filter_map(|_| recall(-9, &window(-9))).last(), Some([5.0, 0.0, 100.0, 100.0]));
+        assert_eq!(recall(-9, &window(-9)), None);
+    }
+
+    #[test]
     fn controls() {
+        // Each has its command in the launcher.
+        let commands = crate::index::COMMANDS.iter().filter_map(|command| match command.action {
+            crate::index::Action::Window(at) => Some(at),
+            _ => None,
+        });
+        assert!(commands.eq(0..CONTROLS.len()));
         for (at, control) in CONTROLS.iter().enumerate() {
             // Each shortcut can be one, and no two controls share a name or a shortcut.
             assert!(control.hotkey.is_empty() || crate::hotkey::parse(control.hotkey).is_some(), "{}", control.id);

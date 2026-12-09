@@ -97,6 +97,7 @@ pub static COMMANDS: &[Command] = &[
     window(6),
     window(7),
     window(8),
+    window(9),
     command("Automatic", "circle.lefthalf.filled", GRAY, Action::Theme(0)),
     command("Light", "sun.max.fill", YELLOW, Action::Theme(1)),
     command("Dark", "moon.fill", INDIGO, Action::Theme(2)),
