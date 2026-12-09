@@ -1,7 +1,9 @@
 //! What can be launched: installed apps plus a few system commands, ranked by
 //! fuzzy score and by how often each one was launched before.
 
+use crate::config;
 use crate::fuzzy::{self, MAX_KEY};
+use crate::lang::t;
 use objc2_foundation::{NSFileManager, NSString};
 use std::collections::HashMap;
 use std::fs;
@@ -12,22 +14,37 @@ use std::time::SystemTime;
 const LIMIT: usize = 50;
 
 pub struct Command {
-    pub name: &'static str,
+    pub name: &'static str, // in English: shown translated, matched in both languages
     pub symbol: &'static str, // SF Symbol shown as the icon
-    pub argv: &'static [&'static str], // empty: quit Vela
+    pub action: Action,
+}
+
+pub enum Action {
+    Shell(&'static [&'static str]),
+    Settings,
+    Quit,
 }
 
 /// Restart, shut down and log out go through loginwindow, which shows the
 /// system's own confirmation dialog first.
 pub static COMMANDS: &[Command] = &[
-    Command { name: "Sleep", symbol: "moon", argv: &["pmset", "sleepnow"] },
-    Command { name: "Sleep Display", symbol: "display", argv: &["pmset", "displaysleepnow"] },
-    Command { name: "Restart", symbol: "restart", argv: &["osascript", "-e", "tell app \"loginwindow\" to «event aevtrrst»"] },
-    Command { name: "Shut Down", symbol: "power", argv: &["osascript", "-e", "tell app \"loginwindow\" to «event aevtrsdn»"] },
-    Command { name: "Log Out", symbol: "rectangle.portrait.and.arrow.right", argv: &["osascript", "-e", "tell app \"loginwindow\" to «event aevtlogo»"] },
-    Command { name: "Empty Trash", symbol: "trash", argv: &["osascript", "-e", "tell app \"Finder\" to empty trash"] },
-    Command { name: "Toggle Dark Mode", symbol: "circle.lefthalf.filled", argv: &["osascript", "-e", "tell app \"System Events\" to tell appearance preferences to set dark mode to not dark mode"] },
-    Command { name: "Quit Vela", symbol: "xmark.circle", argv: &[] },
+    Command { name: "Vela Settings", symbol: "gearshape", action: Action::Settings },
+    Command { name: "Quit Vela", symbol: "xmark.circle", action: Action::Quit },
+    Command { name: "Sleep", symbol: "moon", action: Action::Shell(&["pmset", "sleepnow"]) },
+    Command { name: "Turn Display Off", symbol: "display", action: Action::Shell(&["pmset", "displaysleepnow"]) },
+    Command { name: "Restart", symbol: "restart", action: Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrrst»"]) },
+    Command { name: "Shut Down", symbol: "power", action: Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrsdn»"]) },
+    Command {
+        name: "Log Out",
+        symbol: "rectangle.portrait.and.arrow.right",
+        action: Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtlogo»"]),
+    },
+    Command { name: "Empty Trash", symbol: "trash", action: Action::Shell(&["osascript", "-e", "tell app \"Finder\" to empty trash"]) },
+    Command {
+        name: "Toggle Dark Mode",
+        symbol: "circle.lefthalf.filled",
+        action: Action::Shell(&["osascript", "-e", "tell app \"System Events\" to tell appearance preferences to set dark mode to not dark mode"]),
+    },
 ];
 
 pub enum Kind {
@@ -45,7 +62,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// `alias` is matched too but not shown (the on-disk name of a localized app).
+    /// `alias` is matched too but not shown: the on-disk name of an app whose
+    /// name is localized, the English name of a translated command.
     pub fn new(name: String, alias: &str, kind: Kind) -> Entry {
         let (key, bounds) = if alias.is_empty() || alias == name { key(&name) } else { key(&format!("{name} {alias}")) };
         Entry { mask: fuzzy::mask(&key), key, bounds, name, kind, uses: 0 }
@@ -96,17 +114,18 @@ fn scan(dir: PathBuf, depth: u8, apps: &mut Vec<PathBuf>, dirs: &mut Vec<(PathBu
 pub struct Index {
     pub entries: Vec<Entry>,
     dirs: Vec<(PathBuf, Option<SystemTime>)>, // every scanned folder and its mtime
-    usage: PathBuf,
+    usage: Option<PathBuf>,                   // where launch counts are kept, unless that is switched off
 }
 
 impl Index {
     pub fn with(mut entries: Vec<Entry>) -> Index {
         entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        Index { entries, dirs: Vec::new(), usage: PathBuf::new() }
+        Index { entries, dirs: Vec::new(), usage: None }
     }
 
     /// Scans the application folders and merges in the saved launch counts.
     pub fn load() -> Index {
+        let config = config::get().clone();
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
         for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
@@ -114,13 +133,14 @@ impl Index {
         }
         scan(home.join("Applications"), 2, &mut apps, &mut dirs);
 
-        let usage = home.join("Library/Application Support/Vela/usage.tsv");
-        let saved = fs::read_to_string(&usage).unwrap_or_default();
+        let usage = config.history.then(usage_file);
+        let saved = usage.as_ref().and_then(|usage| fs::read_to_string(usage).ok()).unwrap_or_default();
         let counts: HashMap<&str, u32> =
             saved.lines().filter_map(|l| l.split_once('\t')).filter_map(|(n, id)| Some((id, n.parse().ok()?))).collect();
 
         let files = NSFileManager::defaultManager();
-        let mut entries: Vec<Entry> = COMMANDS.iter().map(|c| Entry::new(c.name.into(), "", Kind::Command(c))).collect();
+        let offered = |command: &&Command| config.commands || !matches!(command.action, Action::Shell(_));
+        let mut entries: Vec<Entry> = COMMANDS.iter().filter(offered).map(|c| Entry::new(t(c.name).into(), c.name, Kind::Command(c))).collect();
         for app in apps {
             let (Some(path), Some(stem)) = (app.to_str(), app.file_stem().and_then(|s| s.to_str())) else { continue };
             // The name Finder shows, which is localized for system apps.
@@ -166,12 +186,22 @@ impl Index {
 
     /// Records a launch of entry `i` and saves the counts.
     pub fn bump(&mut self, i: usize) {
+        let Some(usage) = &self.usage else { return };
         self.entries[i].uses += 1;
         let text: String = self.entries.iter().filter(|e| e.uses > 0).map(|e| format!("{}\t{}\n", e.uses, e.id())).collect();
-        let tmp = self.usage.with_extension("tmp");
-        let saved = self.usage.parent().map(fs::create_dir_all).and_then(|_| fs::write(&tmp, text).ok());
+        let tmp = usage.with_extension("tmp");
+        let saved = usage.parent().map(fs::create_dir_all).and_then(|_| fs::write(&tmp, text).ok());
         if saved.is_some() {
-            let _ = fs::rename(tmp, &self.usage);
+            let _ = fs::rename(tmp, usage);
         }
     }
+}
+
+fn usage_file() -> PathBuf {
+    config::dir().join("usage.tsv")
+}
+
+/// Deletes the launch counts.
+pub fn forget() {
+    let _ = fs::remove_file(usage_file());
 }

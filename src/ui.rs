@@ -1,5 +1,5 @@
 //! The launcher window: a borderless panel with a single view that handles
-//! text input and draws the query and the result rows itself.
+//! text input and draws the query, the results and the footer itself.
 //!
 //! Two deliberate departures from stock AppKit, both measured:
 //! - No NSTextField. Its field editor costs more per keystroke than everything
@@ -7,26 +7,27 @@
 //!   (type, delete, paste) and has no selection.
 //! - No `drawRect:`. AppKit would replay the drawing on the GPU and block the
 //!   commit on it, which takes ~1.5 ms when the GPU was idle. Each frame is
-//!   instead drawn on the CPU into a bitmap that becomes the layer's contents.
+//!   instead drawn on the CPU into a buffer shared with the window server.
 
-use crate::calc;
-use crate::index::{Command, Index, Kind};
+use crate::index::{Action, Index, Kind};
+use crate::lang::t;
+use crate::{calc, config, settings};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName,
-    NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSPanel,
-    NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSScreen, 
-    NSTextInputClient, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSWindowAnimationBehavior,
-    NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
+    NSPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSScreen, NSTextInputClient, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
+use objc2_core_foundation::{CFRetained, CFType};
+use objc2_core_graphics::{CGBitmapContextCreateImage, CGBlendMode, CGColor, CGColorSpace, CGContext, CGImage, kCGColorSpaceSRGB};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotFound, NSNumber, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
     NSURL, ns_string,
 };
-use objc2_core_foundation::{CFRetained, CFType};
-use objc2_core_graphics::{CGBitmapContextCreateImage, CGBlendMode, CGColorSpace, CGContext, CGImage, kCGColorSpaceSRGB};
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -34,15 +35,19 @@ use std::ptr::NonNull;
 use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, channel};
 
+// Layout, in points. `y` grows downward from the top of the window.
 const W: f64 = 680.0;
 const INPUT_H: f64 = 56.0;
 const ROW_H: f64 = 44.0;
 const ROWS: usize = 8;
 const PAD: f64 = 8.0;
-const H: f64 = INPUT_H + 2.0 * PAD + ROWS as f64 * ROW_H;
+const LIST_Y: f64 = INPUT_H + PAD;
+const LIST_H: f64 = ROWS as f64 * ROW_H;
+const FOOTER_H: f64 = 36.0;
+const H: f64 = LIST_Y + LIST_H + PAD + FOOTER_H;
 const ICON: f64 = 32.0;
-const TEXT_X: f64 = 22.0; // left edge of the query text
-const TEXT_Y: f64 = 14.0;
+const TEXT_X: f64 = 52.0; // left edge of the query text
+const CARET_H: f64 = 26.0;
 const TITLE_W: f64 = W - 260.0; // room for a row's title
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -75,17 +80,28 @@ fn paint(pixels: *mut c_void, row_bytes: usize, width: usize, height: usize, sca
     Some(context)
 }
 
+type Image = CFRetained<CGImage>;
+
 /// Draws something once into a small image in the frame's own pixel format.
 /// Putting that image into a frame later is a plain copy: no path filling, no
-/// scaling, no color conversion.
-fn bake(width: f64, height: f64, draw: impl FnOnce()) -> Option<CFRetained<CGImage>> {
+/// text layout, no scaling, no color conversion.
+fn bake(width: f64, height: f64, draw: impl FnOnce(&CGContext)) -> Option<Image> {
     let scale = 2.0; // Retina
-    CGBitmapContextCreateImage(Some(&*paint(std::ptr::null_mut(), 0, (width * scale) as usize, (height * scale) as usize, scale, |_| draw())?))
+    CGBitmapContextCreateImage(Some(&*paint(std::ptr::null_mut(), 0, (width * scale) as usize, (height * scale) as usize, scale, draw)?))
 }
 
-fn bake_icon(image: &NSImage) -> Option<CFRetained<CGImage>> {
+/// An image of `side` x `side` points with `image` in its middle.
+fn centered(image: &NSImage, side: f64) -> Option<Image> {
     let size = image.size();
-    bake(ICON, ICON, || image.drawInRect(NSRect::new(NSPoint::new((ICON - size.width) / 2.0, (ICON - size.height) / 2.0), size)))
+    bake(side, side, |_| image.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size)))
+}
+
+/// An SF Symbol.
+fn glyph(name: &str, size: f64, color: &NSColor) -> Option<Retained<NSImage>> {
+    // SAFETY: the font weight constant is valid for the process lifetime.
+    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe { NSFontWeightRegular })
+        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(color));
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)
 }
 
 #[link(name = "IOSurface", kind = "framework")]
@@ -174,6 +190,7 @@ struct Line {
     line: CFRetained<CFType>, // a CTLine
     width: f64,
     ascent: f64,
+    descent: f64,
 }
 
 impl Line {
@@ -190,11 +207,19 @@ impl Line {
             if measure(&line) > limit {
                 line = CFRetained::from_raw(CTLineCreateTruncatedLine(&line, limit, 1, make("…").as_deref())?);
             }
-            let mut ascent = 0.0;
-            let width = CTLineGetTypographicBounds(&line, &mut ascent, std::ptr::null_mut(), std::ptr::null_mut());
-            Some(Line { line, width, ascent })
+            let (mut ascent, mut descent) = (0.0, 0.0);
+            let width = CTLineGetTypographicBounds(&line, &mut ascent, &mut descent, std::ptr::null_mut());
+            Some(Line { line, width, ascent, descent })
         }
     }
+}
+
+/// Draws `line` from `x` rightward, centered vertically in the band of `height` above `bottom`.
+fn put(context: &CGContext, line: &Line, color: &NSColor, x: f64, bottom: f64, height: f64) {
+    color.setFill();
+    CGContext::set_text_position(Some(context), x, bottom + (height - line.ascent - line.descent) / 2.0 + line.descent);
+    // SAFETY: `line` holds a CTLine.
+    unsafe { CTLineDraw(&line.line, context) };
 }
 
 struct Ui {
@@ -203,7 +228,7 @@ struct Ui {
     canvas: Retained<Canvas>,
     large: Attrs,  // the query
     medium: Attrs, // row titles
-    small: Attrs,  // row details
+    small: Attrs,  // row details, footer
 }
 
 struct Model {
@@ -214,16 +239,23 @@ struct Model {
     hits: Vec<(i32, u32)>, // (score, entry index), best first
     calc: Option<String>,  // shown as an extra first row
     sel: usize,
-    top: usize,                              // first visible row
-    icons: Vec<Option<CFRetained<CGImage>>>, // per entry
-    titles: Vec<Option<Line>>,               // per entry
-    labels: HashMap<&'static str, Line>,     // fixed texts
-    calc_icon: Option<CFRetained<CGImage>>,
-    highlight: Option<CFRetained<CGImage>>, // the selected row's background
-    rendered: Receiver<(usize, Icon)>,      // app icons arriving from the worker thread
+    top: usize,                                 // first visible row
+    scroll: f64,                                // fraction of a row the scroll wheel has moved so far
+    hover: Option<Option<usize>>,               // the row the pointer was last seen on; unknown after showing
+    icons: Vec<Option<Image>>,                  // per entry
+    titles: Vec<Option<Line>>,                  // per entry
+    labels: HashMap<&'static str, Line>,        // fixed texts
+    art: HashMap<&'static str, Option<Image>>,  // fixed images: glyphs, the selection, footers
+    rendered: Receiver<(usize, Icon)>,          // app icons arriving from the worker thread
 }
 
-struct Icon(CFRetained<CGImage>);
+/// What a result row shows.
+enum Row {
+    Calc,
+    Entry(usize),
+}
+
+struct Icon(Image);
 // SAFETY: a CGImage is immutable, and the worker thread never touches it again after sending it.
 unsafe impl Send for Icon {}
 
@@ -240,7 +272,9 @@ fn render_icons(index: &Index) -> Receiver<(usize, Icon)> {
     std::thread::spawn(move || {
         for (_, i, path) in apps {
             let sent = objc2::rc::autoreleasepool(|_| {
-                let icon = bake_icon(&NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path)))?;
+                // A symlinked app (Safari is one) would get an alias badge on its icon.
+                let real = std::fs::canonicalize(&path).ok().and_then(|real| real.to_str().map(String::from)).unwrap_or(path);
+                let icon = centered(&NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&real)), ICON)?;
                 sender.send((i, Icon(icon))).ok()
             });
             if sent.is_none() {
@@ -257,8 +291,7 @@ impl Model {
             icons: vec![None; index.entries.len()],
             titles: std::iter::repeat_with(|| None).take(index.entries.len()).collect(),
             labels: HashMap::new(),
-            calc_icon: None,
-            highlight: None,
+            art: HashMap::new(),
             rendered: render_icons(&index),
             index,
             query: String::new(),
@@ -268,11 +301,18 @@ impl Model {
             calc: None,
             sel: 0,
             top: 0,
+            scroll: 0.0,
+            hover: None,
         }
     }
 
     fn rows(&self) -> usize {
         self.hits.len() + self.calc.is_some() as usize
+    }
+
+    fn row(&self, row: usize) -> Option<Row> {
+        let offset = self.calc.is_some() as usize;
+        if row < offset { Some(Row::Calc) } else { self.hits.get(row - offset).map(|hit| Row::Entry(hit.1 as usize)) }
     }
 
     /// Makes entry `i` ready to draw: its title laid out, and its icon if that is not the worker's job.
@@ -282,15 +322,18 @@ impl Model {
             self.titles[i] = Line::new(&entry.name, &ui.medium, TITLE_W);
         }
         if let (Kind::Command(command), None) = (&entry.kind, &self.icons[i]) {
-            self.icons[i] = symbol(command.symbol);
+            self.icons[i] = glyph(command.symbol, 20.0, &NSColor::labelColor()).and_then(|symbol| centered(&symbol, ICON));
         }
     }
 
-    /// The entry behind row `row`; `None` is the calculator row.
-    fn entry(&self, row: usize) -> Option<usize> {
-        let offset = self.calc.is_some() as usize;
-        (row >= offset).then(|| self.hits[row - offset].1 as usize)
+    /// A fixed image, made on first use.
+    fn art(&mut self, name: &'static str, make: impl FnOnce() -> Option<Image>) -> Option<&CGImage> {
+        self.art.entry(name).or_insert_with(make).as_deref()
     }
+}
+
+fn label<'a>(labels: &'a mut HashMap<&'static str, Line>, text: &'static str, attrs: &Attrs) -> &'a Line {
+    labels.entry(text).or_insert_with(|| Line::new(text, attrs, W).expect("text layout"))
 }
 
 // AppKit calls back into this file (drawing, key handling), so AppKit objects
@@ -375,7 +418,7 @@ define_class!(
                         *icon = None;
                     }
                 }
-                (m.calc_icon, m.highlight) = (None, None);
+                m.art.clear();
             });
             self.setNeedsDisplay(true);
         }
@@ -392,33 +435,78 @@ define_class!(
             self.interpretKeyEvents(&NSArray::from_slice(&[event]));
         }
 
-        /// There is no menu bar to provide Cmd-V.
+        /// Command shortcuts. There is no menu bar to provide them.
         #[unsafe(method(performKeyEquivalent:))]
         fn key_equivalent(&self, event: &NSEvent) -> bool {
-            let paste = event.modifierFlags().contains(NSEventModifierFlags::Command)
-                && event.charactersIgnoringModifiers().is_some_and(|keys| keys.to_string() == "v");
-            if paste {
-                // SAFETY: the pasteboard type constant is valid for the process lifetime.
-                let text = NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString });
-                edit(|query| query.extend(text.map(|t| t.to_string()).unwrap_or_default().chars().filter(|c| !c.is_control())));
+            let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
+            let key = event.charactersIgnoringModifiers().map(|key| key.to_string()).unwrap_or_default();
+            match (command, key.as_str(), event.keyCode()) {
+                (true, "v", _) => {
+                    // SAFETY: the pasteboard type constant is valid for the process lifetime.
+                    let text = NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString });
+                    edit(|query| query.extend(text.map(|t| t.to_string()).unwrap_or_default().chars().filter(|c| !c.is_control())));
+                    true
+                }
+                (true, _, 36) => {
+                    reveal();
+                    true
+                }
+                (true, ",", _) => {
+                    hide();
+                    settings::open();
+                    true
+                }
+                (true, "w", _) => {
+                    hide();
+                    true
+                }
+                _ => false,
             }
-            paste
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            let y = self.convertPoint_fromView(event.locationInWindow(), None).y - INPUT_H - PAD;
-            let hit = MODEL.with_borrow_mut(|m| {
-                let row = m.top + (y / ROW_H) as usize;
-                let hit = y >= 0.0 && row < m.rows();
-                if hit {
-                    m.sel = row;
-                }
-                hit
-            });
-            if hit {
+            if let Some(row) = self.row_at(event) {
+                MODEL.with_borrow_mut(|m| m.sel = row);
                 activate();
             }
+        }
+
+        /// The pointer selects the row it moves onto. Resting on a row does
+        /// nothing, so the keyboard keeps control while the pointer just lies there.
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            let row = self.row_at(event);
+            let changed = MODEL.with_borrow_mut(|m| {
+                let entered = m.hover.is_some_and(|before| before != row);
+                m.hover = Some(row);
+                match row {
+                    Some(row) if entered && m.sel != row => {
+                        m.sel = row;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if changed {
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            // A trackpad reports points, a wheel reports lines.
+            let rows = if event.hasPreciseScrollingDeltas() { event.scrollingDeltaY() / ROW_H } else { event.scrollingDeltaY() };
+            MODEL.with_borrow_mut(|m| {
+                m.scroll -= rows;
+                let whole = m.scroll.trunc();
+                m.scroll -= whole;
+                if m.rows() > 0 {
+                    m.top = (m.top as f64 + whole).clamp(0.0, m.rows().saturating_sub(ROWS) as f64) as usize;
+                    m.sel = m.sel.clamp(m.top, (m.top + ROWS - 1).min(m.rows() - 1));
+                }
+            });
+            self.setNeedsDisplay(true);
         }
     }
 
@@ -433,10 +521,15 @@ define_class!(
 
         #[unsafe(method(doCommandBySelector:))]
         fn do_command(&self, command: Sel) {
-            if command == sel!(moveDown:) {
+            let page = ROWS as isize - 1;
+            if command == sel!(moveDown:) || command == sel!(insertTab:) {
                 move_selection(1);
-            } else if command == sel!(moveUp:) {
+            } else if command == sel!(moveUp:) || command == sel!(insertBacktab:) {
                 move_selection(-1);
+            } else if command == sel!(scrollPageDown:) || command == sel!(pageDown:) {
+                move_selection(page);
+            } else if command == sel!(scrollPageUp:) || command == sel!(pageUp:) {
+                move_selection(-page);
             } else if command == sel!(insertNewline:) {
                 activate();
             } else if command == sel!(cancelOperation:) {
@@ -494,7 +587,7 @@ define_class!(
         /// Where an input method should put its candidate window: at the caret.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
-            let caret = NSRect::new(NSPoint::new(MODEL.with_borrow(|m| m.caret), TEXT_Y), NSSize::new(2.0, 28.0));
+            let caret = NSRect::new(NSPoint::new(MODEL.with_borrow(|m| m.caret), (INPUT_H - CARET_H) / 2.0), NSSize::new(2.0, CARET_H));
             let in_window = self.convertRect_toView(caret, None);
             self.window().map_or(in_window, |window| window.convertRectToScreen(in_window))
         }
@@ -505,6 +598,14 @@ define_class!(
         }
     }
 );
+
+impl Canvas {
+    /// The result row under the pointer.
+    fn row_at(&self, event: &NSEvent) -> Option<usize> {
+        let slot = ((self.convertPoint_fromView(event.locationInWindow(), None).y - LIST_Y) / ROW_H).floor();
+        MODEL.with_borrow(|m| (0.0..ROWS as f64).contains(&slot).then(|| m.top + slot as usize).filter(|row| *row < m.rows()))
+    }
+}
 
 /// The text of an NSString or NSAttributedString, which is what input methods send.
 fn plain(text: &AnyObject) -> String {
@@ -528,29 +629,60 @@ pub fn init(mtm: MainThreadMarker, index: std::thread::JoinHandle<Index>) {
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(true);
-    unsafe { panel.setReleasedWhenClosed(false) };
     panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    panel.setAcceptsMouseMovedEvents(true);
+    unsafe { panel.setReleasedWhenClosed(false) };
 
     let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
     glass.setMaterial(NSVisualEffectMaterial::Popover);
     glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     glass.setState(NSVisualEffectState::Active);
     glass.setWantsLayer(true);
+    // SAFETY: CALayer properties, set with the types they are declared with.
     unsafe {
         let layer: Option<Retained<AnyObject>> = msg_send![&glass, layer];
         if let Some(layer) = layer {
             let _: () = msg_send![&layer, setCornerRadius: 14.0f64];
             let _: () = msg_send![&layer, setMasksToBounds: true];
+            // A hairline that sets the window off against any background, light or dark.
+            let edge: *const CGColor = msg_send![&NSColor::colorWithWhite_alpha(0.5, 0.35), CGColor];
+            let _: () = msg_send![&layer, setBorderColor: edge];
+            let _: () = msg_send![&layer, setBorderWidth: 0.5f64];
         }
     }
 
+    // The canvas lies on top of the glass, not inside it: views inside a visual effect view
+    // get its "vibrant" appearance, whose colors are too faint when drawn without vibrancy.
     let canvas: Retained<Canvas> = unsafe { msg_send![Canvas::alloc(mtm), initWithFrame: frame] };
-    glass.addSubview(&canvas);
-    panel.setContentView(Some(&glass));
+    let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    content.setWantsLayer(true);
+    content.addSubview(&glass);
+    content.addSubview(&canvas);
+    panel.setContentView(Some(&content));
     panel.makeFirstResponder(Some(&canvas));
 
     UI.with(|ui| ui.set(Ui { mtm, panel, canvas, large: font(22.0), medium: font(15.0), small: font(12.0) }).ok());
+    theme();
     MODEL.set(Model::new(index.join().unwrap_or_else(|_| Index::load())));
+    refresh();
+}
+
+/// Applies the light, dark or automatic appearance from the settings to every window.
+pub fn theme() {
+    with_ui(|ui| {
+        // SAFETY: the appearance name constants are valid for the process lifetime.
+        let name = match config::get().theme {
+            1 => Some(unsafe { NSAppearanceNameAqua }),
+            2 => Some(unsafe { NSAppearanceNameDarkAqua }),
+            _ => None,
+        };
+        NSApplication::sharedApplication(ui.mtm).setAppearance(name.and_then(NSAppearance::appearanceNamed).as_deref());
+    });
+}
+
+/// Scans the apps again and starts over, after a setting that shapes the results changed.
+pub fn reload() {
+    MODEL.set(Model::new(Index::load()));
     refresh();
 }
 
@@ -559,7 +691,23 @@ pub fn init(mtm: MainThreadMarker, index: std::thread::JoinHandle<Index>) {
 pub fn warm() {
     with_ui(|ui| {
         FRAMES.with_borrow_mut(|frames| frames.reserve(ui.panel.backingScaleFactor()));
-        MODEL.with_borrow_mut(|m| (0..m.index.entries.len()).for_each(|i| m.prepare(i, ui)));
+        // SAFETY: colors resolve against the "current" appearance, which outside of drawing
+        // need not be the window's; the selector is checked because it is deprecated.
+        unsafe {
+            if msg_send![class!(NSAppearance), respondsToSelector: sel!(setCurrentAppearance:)] {
+                let appearance: Retained<NSAppearance> = msg_send![&ui.canvas, effectiveAppearance];
+                let _: () = msg_send![class!(NSAppearance), setCurrentAppearance: &*appearance];
+                MODEL.with_borrow_mut(|m| {
+                    (0..m.index.entries.len()).for_each(|i| m.prepare(i, ui));
+                    for (action, finder) in [(t("Open"), true), (t("Run"), false), (t("Copy"), false), ("", false)] {
+                        m.art(action, || footer(ui, action, finder));
+                    }
+                    for (text, attrs) in [(t("Application"), &ui.small), (t("Command"), &ui.small), (t("Calculator"), &ui.small), (t("No results"), &ui.medium)] {
+                        label(&mut m.labels, text, attrs);
+                    }
+                });
+            }
+        }
         // The first key event through the input system loads keyboard layouts
         // and input methods. Escape is safe to send: it hides a hidden window.
         let none = ns_string!("");
@@ -598,12 +746,44 @@ fn move_selection(by: isize) {
     with_ui(|ui| ui.canvas.setNeedsDisplay(true));
 }
 
-fn symbol(name: &str) -> Option<CFRetained<CGImage>> {
-    // SAFETY: the font weight constant is valid for the process lifetime.
-    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(20.0, unsafe { NSFontWeightRegular })
-        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::labelColor()));
-    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
-    bake_icon(&*image.imageWithSymbolConfiguration(&style)?)
+/// The bar at the bottom: the name on the left, what the keys do on the right.
+/// `action` is what Return does with the selected row, if there is one.
+fn footer(ui: &Ui, action: &'static str, finder: bool) -> Option<Image> {
+    let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
+    let hints: [(&str, &[&str]); 3] =
+        [(action, &["↵"]), (if finder { t("Show in Finder") } else { "" }, &["⌘", "↵"]), (t("Settings"), &["⌘", ","])];
+    bake(W, FOOTER_H, |context| {
+        NSColor::separatorColor().setFill();
+        NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, FOOTER_H - 1.0), NSSize::new(W, 1.0)));
+        let mut x = 16.0;
+        if let Some(sail) = glyph("sailboat.fill", 12.0, &secondary) {
+            let size = sail.size();
+            sail.drawInRect(NSRect::new(NSPoint::new(x, (FOOTER_H - size.height) / 2.0), size));
+            x += size.width + 7.0;
+        }
+        if let Some(name) = Line::new("Vela", &ui.small, W) {
+            put(context, &name, &secondary, x, 0.0, FOOTER_H);
+        }
+        // Laid out from the right edge leftward.
+        let mut x = W - 12.0;
+        for (text, keys) in hints.iter().rev().filter(|hint| !hint.0.is_empty()) {
+            for key in keys.iter().rev() {
+                x -= 20.0;
+                primary.colorWithAlphaComponent(0.09).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(x, (FOOTER_H - 20.0) / 2.0), NSSize::new(20.0, 20.0)), 5.0, 5.0)
+                    .fill();
+                if let Some(key) = Line::new(key, &ui.small, W) {
+                    put(context, &key, &secondary, x + (20.0 - key.width) / 2.0, 0.0, FOOTER_H);
+                }
+                x -= 3.0;
+            }
+            if let Some(text) = Line::new(text, &ui.small, W) {
+                x -= 4.0 + text.width;
+                put(context, &text, &secondary, x, 0.0, FOOTER_H);
+            }
+            x -= 18.0;
+        }
+    })
 }
 
 /// Draws one frame. Layout is written top-down (`y` grows downward) and
@@ -623,67 +803,83 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
         CGContext::draw_image(Some(context), area, image);
         CGContext::set_blend_mode(Some(context), CGBlendMode::Normal);
     };
-    // Puts a line's top left corner at (x, y).
-    let put = |line: &Line, color: &NSColor, x: f64, y: f64| {
-        color.setFill();
-        CGContext::set_text_position(Some(context), x, H - y - line.ascent);
-        // SAFETY: `line` holds a CTLine.
-        unsafe { CTLineDraw(&line.line, context) };
-    };
-    fn label<'a>(labels: &'a mut HashMap<&'static str, Line>, text: &'static str, attrs: &Attrs) -> &'a Line {
-        labels.entry(text).or_insert_with(|| Line::new(text, attrs, W).expect("text layout"))
-    }
+    // Draws a line from `x`, centered vertically in the band of `height` below `y`.
+    let text = |line: &Line, color: &NSColor, x: f64, y: f64, height: f64| put(context, line, color, x, H - y - height, height);
+    let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
 
+    // The query, with the end of a long one kept in view.
     let shown = format!("{}{}", m.query, m.marked);
     let line = Line::new(&shown, &ui.large, f64::MAX);
     let end = line.as_ref().map_or(0.0, |line| line.width);
     let typed = if m.marked.is_empty() { end } else { Line::new(&m.query, &ui.large, f64::MAX).map_or(0.0, |line| line.width) };
-    let shift = (W - 2.0 * TEXT_X - end).min(0.0); // keep the end of a long query in view
+    let shift = (W - TEXT_X - 24.0 - end).min(0.0);
     match &line {
-        Some(line) if !shown.is_empty() => put(line, &NSColor::labelColor(), TEXT_X + shift, TEXT_Y),
-        _ => put(label(&mut m.labels, "Search apps and commands, or calculate", &ui.large), &NSColor::placeholderTextColor(), TEXT_X, TEXT_Y),
+        Some(line) if !shown.is_empty() => text(line, &primary, TEXT_X + shift, 0.0, INPUT_H),
+        _ => text(label(&mut m.labels, t("Search apps and commands, or calculate"), &ui.large), &NSColor::placeholderTextColor(), TEXT_X, 0.0, INPUT_H),
     }
-    m.caret = TEXT_X + shift + end + 1.0;
-    fill(&NSColor::controlAccentColor(), rect(m.caret, TEXT_Y, 2.0, 28.0));
-    fill(&NSColor::labelColor(), rect(TEXT_X + shift + typed, TEXT_Y + 29.0, end - typed, 1.0)); // underlines a composition
+    m.caret = TEXT_X + shift + end + if shown.is_empty() { -3.0 } else { 1.0 }; // clear of the placeholder's first letter
+    fill(&NSColor::controlAccentColor(), rect(m.caret, (INPUT_H - CARET_H) / 2.0, 2.0, CARET_H));
+    fill(&primary, rect(TEXT_X + shift + typed, INPUT_H / 2.0 + 14.0, end - typed, 1.0)); // underlines a composition
+    let magnifier = m.art("magnifier", || glyph("magnifyingglass", 18.0, &secondary).and_then(|symbol| centered(&symbol, 28.0)));
+    CGContext::clear_rect(Some(context), rect(0.0, 0.0, TEXT_X - 6.0, INPUT_H)); // a long query, shifted left, ends here
+    copy(rect(15.0, (INPUT_H - 28.0) / 2.0, 28.0, 28.0), magnifier);
     fill(&NSColor::separatorColor(), rect(0.0, INPUT_H, W, 1.0));
 
     let mut waiting = false;
     for (slot, row) in (m.top..m.rows()).take(ROWS).enumerate() {
-        let y = INPUT_H + PAD + slot as f64 * ROW_H;
+        let y = LIST_Y + slot as f64 * ROW_H;
         if row == m.sel {
-            let area = rect(PAD, y, W - 2.0 * PAD, ROW_H);
             // Filling a rounded path is the slowest thing a frame could do, so it is done once.
-            let highlight = m.highlight.get_or_insert_with_some(|| {
-                bake(area.size.width, area.size.height, || {
+            let (width, radius) = (W - 2.0 * PAD, 9.0);
+            let selection = m.art("selection", || {
+                bake(width, ROW_H, |_| {
                     NSColor::labelColor().colorWithAlphaComponent(0.1).setFill();
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::ZERO, area.size), 8.0, 8.0).fill();
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::ZERO, NSSize::new(width, ROW_H)), radius, radius).fill();
                 })
             });
-            copy(area, highlight);
+            copy(rect(PAD, y, width, ROW_H), selection);
         }
-        let entry = (row >= m.calc.is_some() as usize).then(|| m.hits[row - m.calc.is_some() as usize].1 as usize);
         let calc;
-        let (title, detail, icon) = match entry {
-            None => {
-                calc = Line::new(&format!("= {}", m.calc.as_deref().unwrap_or_default()), &ui.medium, TITLE_W);
-                (calc.as_ref(), "Return copies it", m.calc_icon.get_or_insert_with_some(|| symbol("equal.circle")))
-            }
-            Some(i) => {
+        let (title, detail, icon) = match m.row(row) {
+            Some(Row::Entry(i)) => {
                 m.prepare(i, ui);
                 waiting |= m.icons[i].is_none();
-                let detail = if matches!(m.index.entries[i].kind, Kind::App(_)) { "Application" } else { "Command" };
+                let detail = if matches!(m.index.entries[i].kind, Kind::App(_)) { t("Application") } else { t("Command") };
                 (m.titles[i].as_ref(), detail, m.icons[i].as_deref())
+            }
+            _ => {
+                calc = Line::new(&format!("= {}", m.calc.as_deref().unwrap_or_default()), &ui.medium, TITLE_W);
+                let icon = m.art.entry("equals").or_insert_with(|| glyph("equal.circle", 20.0, &primary).and_then(|symbol| centered(&symbol, ICON)));
+                (calc.as_ref(), t("Calculator"), icon.as_deref())
             }
         };
         let area = rect(PAD + 10.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
         if row == m.sel { CGContext::draw_image(Some(context), area, icon) } else { copy(area, icon) }
         if let Some(title) = title {
-            put(title, &NSColor::labelColor(), PAD + 54.0, y + 12.0);
+            text(title, &primary, PAD + 54.0, y, ROW_H);
         }
         let detail = label(&mut m.labels, detail, &ui.small);
-        put(detail, &NSColor::secondaryLabelColor(), W - PAD - 12.0 - detail.width, y + 14.0);
+        text(detail, &secondary, W - PAD - 14.0 - detail.width, y, ROW_H);
     }
+    if m.rows() == 0 && !shown.is_empty() {
+        let nothing = label(&mut m.labels, t("No results"), &ui.medium);
+        text(nothing, &secondary, (W - nothing.width) / 2.0, LIST_Y, LIST_H * 0.8);
+    }
+    if m.rows() > ROWS {
+        // How far down the list the visible rows are.
+        let (length, offset) = (LIST_H * ROWS as f64 / m.rows() as f64, LIST_H * m.top as f64 / m.rows() as f64);
+        fill(&primary.colorWithAlphaComponent(0.22), rect(W - 5.0, LIST_Y + offset, 3.0, length.max(20.0).min(LIST_H - offset)));
+    }
+
+    let (action, finder) = match m.row(m.sel) {
+        Some(Row::Calc) => (t("Copy"), false),
+        Some(Row::Entry(i)) if matches!(m.index.entries[i].kind, Kind::App(_)) => (t("Open"), true),
+        Some(Row::Entry(_)) => (t("Run"), false),
+        None => ("", false),
+    };
+    let bar = m.art(action, || footer(ui, action, finder));
+    copy(rect(0.0, H - FOOTER_H, W, FOOTER_H), bar);
+
     if waiting {
         // An icon on screen is still being rendered (first second after launch): look again shortly.
         let _: () = unsafe { msg_send![&ui.canvas, performSelector: sel!(redraw), withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.03f64] };
@@ -692,39 +888,51 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
 
 /// Runs the selected row, then gets out of the way.
 fn activate() {
-    enum Action {
+    enum Do {
         Copy(String),
         Open(String),
-        Run(&'static Command),
+        Run(&'static Action),
     }
-    let action = MODEL.with_borrow_mut(|m| {
-        (m.sel < m.rows()).then(|| match m.entry(m.sel) {
-            None => Action::Copy(m.calc.clone().unwrap_or_default()),
-            Some(i) => {
-                m.index.bump(i);
-                match &m.index.entries[i].kind {
-                    Kind::App(path) => Action::Open(path.clone()),
-                    Kind::Command(command) => Action::Run(command),
-                }
-            }
-        })
+    let action = MODEL.with_borrow_mut(|m| match m.row(m.sel)? {
+        Row::Calc => Some(Do::Copy(m.calc.clone().unwrap_or_default())),
+        Row::Entry(i) => {
+            m.index.bump(i);
+            Some(match &m.index.entries[i].kind {
+                Kind::App(path) => Do::Open(path.clone()),
+                Kind::Command(command) => Do::Run(&command.action),
+            })
+        }
     });
     hide();
     match action {
-        Some(Action::Copy(text)) => {
+        Some(Do::Copy(text)) => {
             let board = NSPasteboard::generalPasteboard();
             board.clearContents();
             // SAFETY: the pasteboard type constant is valid for the process lifetime.
             board.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
         }
-        Some(Action::Open(path)) => {
+        Some(Do::Open(path)) => {
             NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&path)));
         }
-        Some(Action::Run(command)) => match command.argv {
-            [] => with_ui(|ui| NSApplication::sharedApplication(ui.mtm).terminate(None)),
-            [program, args @ ..] => drop(std::process::Command::new(program).args(args).spawn()),
-        },
+        Some(Do::Run(Action::Shell(argv))) => drop(std::process::Command::new(argv[0]).args(&argv[1..]).spawn()),
+        Some(Do::Run(Action::Settings)) => settings::open(),
+        Some(Do::Run(Action::Quit)) => with_ui(|ui| NSApplication::sharedApplication(ui.mtm).terminate(None)),
         None => {}
+    }
+}
+
+/// Shows the selected app in Finder.
+fn reveal() {
+    let path = MODEL.with_borrow(|m| match m.row(m.sel)? {
+        Row::Entry(i) => match &m.index.entries[i].kind {
+            Kind::App(path) => Some(path.clone()),
+            Kind::Command(_) => None,
+        },
+        Row::Calc => None,
+    });
+    if let Some(path) = path {
+        hide();
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(&path))]));
     }
 }
 
@@ -744,9 +952,9 @@ pub fn show() {
 /// millisecond or two until the window is visible.
 pub fn present() {
     if MODEL.with_borrow(|m| m.index.stale()) {
-        MODEL.set(Model::new(Index::load())); // an app was installed or removed
-        refresh();
+        reload(); // an app was installed or removed
     }
+    MODEL.with_borrow_mut(|m| (m.hover, m.scroll) = (None, 0.0));
     with_ui(|ui| {
         // Appear on the screen the pointer is on, in its upper third.
         let mouse = NSEvent::mouseLocation();
@@ -756,7 +964,7 @@ pub fn present() {
         };
         if let Some(screen) = NSScreen::screens(ui.mtm).to_vec().into_iter().find(inside).or_else(|| NSScreen::mainScreen(ui.mtm)) {
             let f = screen.frame();
-            ui.panel.setFrameOrigin(NSPoint::new(f.origin.x + (f.size.width - W) / 2.0, f.origin.y + f.size.height * 0.78 - H));
+            ui.panel.setFrameOrigin(NSPoint::new(f.origin.x + (f.size.width - W) / 2.0, f.origin.y + f.size.height * 0.8 - H));
         }
         ui.panel.orderFrontRegardless();
     });
@@ -784,13 +992,19 @@ pub fn hide() {
     });
 }
 
+/// Draws whatever is dirty and commits it to the window server now, instead of at the end of the event.
+pub fn flush() {
+    with_ui(|ui| ui.panel.displayIfNeeded());
+    let _: () = unsafe { msg_send![class!(CATransaction), flush] };
+}
+
 /// Benchmark hook: delivers a real key-down event for `key` to the window,
 /// so it takes the same path as typing does.
 pub fn press(key: &str) {
-    let key = NSString::from_str(key);
+    let (key, down) = (NSString::from_str(key), key == "\u{f701}");
     with_ui(|ui| {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, ui.panel.windowNumber(), None, &key, &key, false, 0,
+            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, ui.panel.windowNumber(), None, &key, &key, false, if down { 125 } else { 0 },
         );
         event.map(|event| ui.panel.sendEvent(&event));
     });
@@ -808,24 +1022,4 @@ pub fn clear() -> String {
     let query = MODEL.with_borrow_mut(|m| std::mem::take(&mut m.query));
     refresh();
     query
-}
-
-/// Draws whatever is dirty and commits it to the window server now, instead of at the end of the event.
-pub fn flush() {
-    with_ui(|ui| ui.panel.displayIfNeeded());
-    let _: () = unsafe { msg_send![objc2::class!(CATransaction), flush] };
-}
-
-/// `Option::get_or_insert_with` for an initializer that may itself fail.
-trait Cached<T> {
-    fn get_or_insert_with_some(&mut self, make: impl FnOnce() -> Option<CFRetained<T>>) -> Option<&T>;
-}
-
-impl<T> Cached<T> for Option<CFRetained<T>> {
-    fn get_or_insert_with_some(&mut self, make: impl FnOnce() -> Option<CFRetained<T>>) -> Option<&T> {
-        if self.is_none() {
-            *self = make();
-        }
-        self.as_deref()
-    }
 }

@@ -8,11 +8,11 @@ description = "A fast, private launcher for macOS"
 [dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSDictionary", "NSFileManager", "NSGeometry", "NSObject",
+    "std", "NSArray", "NSAttributedString", "NSDictionary", "NSFileManager", "NSGeometry", "NSLocale", "NSObject",
     "NSRange", "NSString", "NSThread", "NSURL", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSAlert", "NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent",
+    "std", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent",
     "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPanel",
     "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen",
     "NSStringDrawing", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView",
@@ -21,7 +21,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
-    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage",
+    "std", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGImage",
 ] }
 
 [profile.release]

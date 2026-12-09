@@ -36,7 +36,7 @@ fn search(index: &Index, rounds: usize) -> Vec<Duration> {
     times
 }
 
-pub fn run(start: Instant) {
+pub fn run(start: Instant, gap: Option<u64>) {
     println!("{:<34} {:.1?}", "start -> window built, index loaded", start.elapsed());
     let t = Instant::now();
     ui::warm();
@@ -50,7 +50,7 @@ pub fn run(start: Instant) {
     let synthetic = Index::with((0..10_000).map(|i| Entry::new(name(i), "", Kind::App(String::new()))).collect());
     report("search, 10000 synthetic entries", Duration::from_millis(1), search(&synthetic, 20));
 
-    let gap = Duration::from_millis(std::env::args().nth(2).and_then(|gap| gap.parse().ok()).unwrap_or(16));
+    let gap = Duration::from_millis(gap.unwrap_or(16));
     let rounds = (8000 / gap.as_millis().max(1) as usize / keystrokes().count()).clamp(2, 9);
 
     // Typed for real: key-down events sent to the window, as the system does.
@@ -99,17 +99,28 @@ unsafe extern "C" {
     fn CGImageDestinationFinalize(destination: *mut std::ffi::c_void) -> bool;
 }
 
-/// `vela --shot file.png [query]`: saves a picture of the window, for checking the design.
-pub fn shot(path: &str, window: isize) {
+/// `vela --shot file.png [query | settings] [language] [theme]`: saves a picture
+/// of the launcher with `query` typed (a `↓` presses the down arrow), or of the
+/// settings window.
+pub fn shot(arguments: &[String]) {
     use objc2::{class, msg_send, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
+    let (Some(path), subject) = (arguments.first(), arguments.get(1).map_or("", String::as_str)) else { return };
+    let window = if subject == "settings" {
+        crate::settings::open();
+        crate::settings::window()
+    } else {
+        ui::show();
+        subject.chars().for_each(|key| ui::press(if key == '↓' { '\u{f701}' } else { key }.encode_utf8(&mut [0; 4])));
+        ui::window()
+    };
     // SAFETY: plain framework calls; the process exits right after, so nothing is released.
     unsafe {
         let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
         let until: *mut AnyObject = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.7f64];
         let _: () = msg_send![run_loop, runUntilDate: until];
         let null = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
-        let image = CGWindowListCreateImage(null, 1 << 3, window as u32, 1 | 1 << 3);
+        let image = CGWindowListCreateImage(null, 1 << 3, window as u32, 1 << 3);
         let file = CGImageDestinationCreateWithURL(&NSURL::fileURLWithPath(&NSString::from_str(path)), &NSString::from_str("public.png"), 1, std::ptr::null());
         if image.is_null() || file.is_null() {
             return eprintln!("could not capture the window");
