@@ -99,6 +99,7 @@ pub struct Launcher {
     hits: Vec<(i32, u32)>,        // (score, entry index), best first
     good: usize,                  // how many of them match well: those are listed before the files, the others after
     calc: Option<String>,         // shown as an extra first row
+    notice: bool,                 // Full Disk Access is missing: the row above all others says so
     files: Vec<Found>,            // what Spotlight found, shown after the hits
     asked: u64,                   // counts searches, so that Spotlight's answer to an older query is dropped
     pending: bool,                // Spotlight has not answered the current query yet
@@ -121,6 +122,7 @@ pub struct Launcher {
 
 /// What a result row shows.
 enum Row {
+    Access, // not a result: Vela lacks Full Disk Access, and this leads to where it is given
     Calc,
     Entry(usize),
     File(usize),
@@ -209,6 +211,7 @@ impl Launcher {
             hits: Vec::new(),
             good: 0,
             calc: None,
+            notice: false,
             files: Vec::new(),
             asked: 0,
             pending: false,
@@ -274,7 +277,7 @@ impl Launcher {
 
     fn rows(&self) -> usize {
         match self.mode {
-            Mode::Search => self.calc.is_some() as usize + self.hits.len() + self.files.len(),
+            Mode::Search => self.above() + self.hits.len() + self.files.len(),
             Mode::Clipboard => self.clips.len(),
         }
     }
@@ -283,7 +286,10 @@ impl Launcher {
         if self.mode == Mode::Clipboard {
             return self.clips.get(row).map(|clip| Row::Clip(*clip));
         }
-        let Some(row) = row.checked_sub(self.calc.is_some() as usize) else { return Some(Row::Calc) };
+        if self.notice && row == 0 {
+            return Some(Row::Access);
+        }
+        let Some(row) = row.checked_sub(self.above()) else { return Some(Row::Calc) };
         // Apps and commands that match well, then files, then whatever else matches loosely.
         let hit = |at: usize| self.hits.get(at).map(|hit| Row::Entry(hit.1 as usize));
         match row.checked_sub(self.good) {
@@ -291,6 +297,22 @@ impl Launcher {
             Some(file) if file < self.files.len() => Some(Row::File(file)),
             Some(_) => hit(row - self.files.len()),
         }
+    }
+
+    /// How many rows come before the results: the one about Full Disk Access and a calculation.
+    fn above(&self) -> usize {
+        self.notice as usize + self.calc.is_some() as usize
+    }
+
+    /// The row that is selected until another is chosen: the best result. The row about Full Disk
+    /// Access is above it, where it cannot be overlooked, but Return still opens what was typed for.
+    fn home(&self) -> usize {
+        (self.notice && self.rows() > 1) as usize
+    }
+
+    /// Whether the first row is to say that Full Disk Access is missing.
+    fn wanting(&self) -> bool {
+        self.mode == Mode::Search && access::missing()
     }
 
     /// The farthest the list can be scrolled.
@@ -328,6 +350,7 @@ impl Launcher {
     /// Re-runs the search for the current query.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
+        self.notice = self.wanting();
         let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
         match self.mode {
             Mode::Search => {
@@ -354,7 +377,7 @@ impl Launcher {
                 self.clips = clipboard::with(|clips| clips.iter().enumerate().filter(|(_, clip)| matches(clip)).map(|(at, _)| at).collect());
             }
         }
-        (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (0, 0.0, 0.0, 0.0, None, None); // no animation while typing
+        (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (self.home(), 0.0, 0.0, 0.0, None, None); // no animation while typing
         cx.notify();
     }
 
@@ -369,7 +392,7 @@ impl Launcher {
     fn recall(&mut self, cx: &mut Context<Self>) -> bool {
         let searched = self.index.searched();
         let shown = searched.len().checked_sub(self.recalled).and_then(|at| searched.get(at));
-        if self.mode != Mode::Search || self.sel != 0 || !(self.query.is_empty() || self.recalled > 0 && shown == Some(&self.query)) {
+        if self.mode != Mode::Search || self.sel != self.home() || !(self.query.is_empty() || self.recalled > 0 && shown == Some(&self.query)) {
             return false;
         }
         let back = if self.query.is_empty() { 1 } else { self.recalled + 1 };
@@ -423,7 +446,7 @@ impl Launcher {
         if self.asked != asked {
             return false;
         }
-        let (above, before) = (self.calc.is_some() as usize + self.good, self.files.len());
+        let (above, before, alone) = (self.above() + self.good, self.files.len(), self.home() == 0);
         let chosen = self.sel.checked_sub(above).and_then(|at| self.files.get(at)).map(|file| file.path.clone());
         let found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
         let found = self.fresh(found);
@@ -435,6 +458,9 @@ impl Launcher {
         // Nothing yet is not the last word while an answer is still to come.
         (self.pending, self.files) = (round < 2 && found.is_empty(), found);
         self.sel = self.sel.min(self.rows().saturating_sub(1));
+        if alone && self.sel == 0 {
+            self.sel = self.home(); // the row about Full Disk Access was selected for want of another
+        }
         cx.notify();
         later(cx, settle);
         true
@@ -509,6 +535,9 @@ impl Launcher {
         if self.index.stale() {
             self.load(Index::load(), cx); // an app was installed or removed
         }
+        if self.notice != self.wanting() {
+            self.refresh(cx); // Full Disk Access was given, or taken away
+        }
         (self.hover, self.dragging, self.moving) = (None, false, None);
     }
 
@@ -525,6 +554,8 @@ impl Launcher {
         let real = !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
         match self.row(self.sel) {
+            Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
+            Some(Row::Access) => {}
             Some(Row::Calc) => clipboard::copy(self.calc.as_deref().unwrap_or_default()),
             Some(Row::Clip(at)) => {
                 clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
@@ -782,6 +813,7 @@ impl Launcher {
     fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let glyph = move |name: &str| art::glyph(name, 20.0, ICON as f64, dark, 0.85);
+        let warning = matches!(self.row(row), Some(Row::Access)); // what it says is not to be read past
         let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match self.row(row) {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
@@ -811,6 +843,7 @@ impl Launcher {
                 let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
                 (line.into(), stamp, self.art("clip", || glyph("doc.on.clipboard")))
             }
+            Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Vela does not work properly without it").into(), self.art("access", || art::tile("exclamationmark.triangle.fill", 0xff3b30, ICON as f64))),
             _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
         };
         div()
@@ -825,7 +858,7 @@ impl Launcher {
             .when(selected, |row| row.bg(colors.faint))
             .child(div().ml(px(12.0)).size(px(ICON)).flex_none().flex().items_center().justify_center().children(icon.map(|icon| img(icon))))
             .child(div().ml(px(12.0)).flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).child(title))
-            .child(div().ml(px(12.0)).mr(px(14.0)).flex_none().max_w(px(330.0)).truncate().text_size(px(12.0)).text_color(if selected { colors.secondary } else { colors.quiet }).child(detail))
+            .child(div().ml(px(12.0)).mr(px(14.0)).flex_none().max_w(px(330.0)).truncate().text_size(px(12.0)).text_color(if warning { rgb(if dark { 0xff6961 } else { 0xd70015 }).into() } else if selected { colors.secondary } else { colors.quiet }).child(detail))
     }
 
     /// The bar at the bottom: what the keys do with the selected row.
@@ -836,6 +869,7 @@ impl Launcher {
             Some(Row::File(_)) => (t("Open"), true),
             Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::App(_) | Kind::File(_)) => (t("Open"), true),
             Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::Pane { .. }) => (t("Open"), false),
+            Some(Row::Access) => (t("Open System Settings"), false),
             Some(Row::Entry(_)) => (t("Run"), false),
             None => ("", false),
         };
@@ -970,7 +1004,7 @@ impl Render for Launcher {
             }
             list = list.child(self.result(row, y, &colors));
         }
-        if self.rows() == 0 && !self.pending {
+        if self.rows() == self.notice as usize && !self.pending {
             let nothing = self.art("nothing", || art::glyph("magnifyingglass", 30.0, 48.0, dark, 0.25));
             list = list
                 .child(div().absolute().top(px(LIST_H * 0.4 - 48.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
@@ -1256,7 +1290,13 @@ pub fn hide() {
     update(|this, _, cx| this.reset(cx));
     settle();
     if !native::UNSEEN.load(Ordering::Relaxed) {
-        std::thread::spawn(settings::refresh); // what the next show should know, asked while nobody waits
+        // What the next show should know, asked while nobody waits.
+        std::thread::spawn(|| {
+            settings::refresh();
+            if access::missing() {
+                access::look_for_disk(); // it may have been given since
+            }
+        });
     }
 }
 

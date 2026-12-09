@@ -88,7 +88,7 @@ compact = yes             # show results only once something is typed
 files = yes               # search files and folders, not only apps
 clipboard = yes           # keep a history of copied text
 clipboard_hotkey = ctrl+alt+v
-asked_disk = yes          # Vela asked for Full Disk Access once
+asked_disk = yes          # Vela asked for Full Disk Access, which it does once, at its first launch
 drag = yes                # the search field can be dragged to move Vela
 position = 0.5000,0.8000  # the middle of its top edge, as parts of the screen's width and height from the bottom left
 ```
@@ -121,13 +121,14 @@ and what Spotlight is told to leave out is not found.
 
 ![The Privacy tab](docs/privacy.png)
 
-Vela works without any, and asks for two so that it finds and does more. The Privacy tab in
-Settings, which opens once by itself to ask for Full Disk Access, shows which it has and says
-what it does with them.
+Vela asks for two. The first time it starts it asks, once, for Full Disk Access: without that it
+does not work properly, and for as long as it is missing the first row of the results says so
+and leads to where it is given. The Privacy tab in Settings shows which permissions Vela has
+and says what it does with them.
 
 | Permission | What for | How it is given |
 |---|---|---|
-| Full Disk Access | finding files wherever macOS guards them | only by you, in System Settings; the Privacy tab leads there. Vela has to be reopened afterwards |
+| Full Disk Access | finding files wherever macOS guards them | only by you, in System Settings; the question at the first launch, the first row of the results and the Privacy tab lead there. Vela has to be reopened afterwards |
 | Accessibility | pressing ⌘V for you, to paste a clipboard entry | macOS asks at the first launch; without it the entry is copied |
 
 Vela never looks into Desktop, Documents or Downloads itself, so macOS does not ask about each

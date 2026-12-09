@@ -63,7 +63,8 @@ fn main() {
     }
     lang::choose(&config::get().language);
     if mode == "--apps" {
-        // vela --apps text [language]: what the index finds for it, and what a calculation comes to.
+        // vela --apps text [language]: what the index finds for it, what a calculation comes to, and
+        // whether Vela has Full Disk Access (which it has as the app it is opened as, not as a command).
         let began = Instant::now();
         let (index, mut hits) = (index::Index::load(), Vec::new());
         println!("index read in {:.1?}", began.elapsed());
@@ -81,6 +82,7 @@ fn main() {
             println!("{score:>5}  {:<36} {kind}", entry.name);
         }
         println!("{} of {} entries in {took:.1?}; languages {:?}; calculator: {:?}", hits.len(), index.entries.len(), lang::spoken(), calc::eval(arguments.get(1).map_or("", String::as_str)));
+        println!("Full Disk Access: {}", if access::missing() { "missing" } else { "allowed" });
         return;
     }
     if mode == "--files" {
@@ -160,17 +162,18 @@ fn main() {
                 access::check();
             });
             let _ = cx.update(|cx| {
-                if first_run {
-                    // Nothing else would show that Vela started, or which key brings it up.
-                    config::update(|_| ());
-                    settings::open(cx);
-                } else if !config::get().asked {
-                    // Once: Vela asks for Full Disk Access, which macOS lets only the user switch on,
-                    // and says what it does with it. With it already on, there is nothing to ask.
+                // Once, the first time Vela starts: it asks for Full Disk Access, which macOS lets only
+                // the user switch on. With it already on, there is nothing to ask. From then on the
+                // launcher's first row says what is missing (see `ui::Row::Access`).
+                let ask = !config::get().asked && !access::look_for_disk();
+                if first_run || !config::get().asked {
                     config::update(|config| config.asked = true);
-                    if !access::look_for_disk() {
-                        settings::open_privacy(cx);
-                    }
+                }
+                if ask {
+                    settings::ask(cx);
+                } else if first_run {
+                    // Nothing else would show that Vela started, or which key brings it up.
+                    settings::open(cx);
                 }
                 if !listening {
                     // Another app holds the hotkey: let the user pick a different one right away.

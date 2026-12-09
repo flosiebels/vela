@@ -1,9 +1,10 @@
 //! What macOS lets Vela do, and asking for more. Two things are behind a permission: the
 //! files macOS guards (Full Disk Access, which only the user can switch on, in System
 //! Settings) and pressing keys in other apps (Accessibility), which pasting a clipboard
-//! entry needs. Vela asks for Full Disk Access once, in its own Privacy tab, and never
-//! looks into Desktop, Documents or Downloads itself, so macOS has no reason to ask about
-//! each of those folders in turn.
+//! entry needs. Vela asks for Full Disk Access once, the first time it starts, and for as
+//! long as it lacks it says so in the first row of its results. It never looks into Desktop,
+//! Documents or Downloads itself, so macOS has no reason to ask about each of those folders
+//! in turn.
 
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
@@ -22,6 +23,7 @@ unsafe extern "C" {
 }
 
 pub const FULL_DISK: u8 = 1;
+const LOOKED: u8 = 2; // `look_for_disk` has looked: without Full Disk Access now means it is known to be missing
 pub const KEYS: u8 = 4;
 
 /// What was allowed when `check` last looked.
@@ -47,17 +49,24 @@ fn home() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
 }
 
-/// Finds out whether Vela has Full Disk Access. The list of permissions itself is among the
-/// files only that opens; it is not read. Trying is also what puts Vela on the list in System
-/// Settings where the user can switch it on. No question from macOS comes of it.
+/// Finds out whether Vela has Full Disk Access, by trying to open what only that opens: the
+/// lists of permissions macOS keeps, the Mac's and the user's, and Safari's folder. None is read.
+/// More than one, because they move: macOS 27 has no list in the user's Library any more, and
+/// looking only there, Vela took the permission for missing when it had it. Trying is also what
+/// puts Vela on the list in System Settings where the user can switch it on. No question from
+/// macOS comes of it.
 pub fn look_for_disk() -> bool {
-    let full = std::fs::File::open(home().join("Library/Application Support/com.apple.TCC/TCC.db")).is_ok();
-    if full {
-        ALLOWED.fetch_or(FULL_DISK, Ordering::Relaxed);
-    } else {
-        ALLOWED.fetch_and(!FULL_DISK, Ordering::Relaxed);
-    }
+    let list = "Library/Application Support/com.apple.TCC/TCC.db";
+    let guarded = [PathBuf::from("/").join(list), home().join(list), home().join("Library/Safari")];
+    let full = guarded.iter().any(|path| std::fs::File::open(path).is_ok());
+    ALLOWED.update(Ordering::Relaxed, Ordering::Relaxed, |was| was & !FULL_DISK | LOOKED | if full { FULL_DISK } else { 0 });
     full
+}
+
+/// Whether Vela was found to be without Full Disk Access. Before it has looked, it is not: the
+/// launcher says so in its first row, and should not for the moment in which nothing is known.
+pub fn missing() -> bool {
+    ALLOWED.load(Ordering::Relaxed) & (FULL_DISK | LOOKED) == LOOKED
 }
 
 /// Whether the file at `path` is in one of the folders macOS asks the user about, one question
