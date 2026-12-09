@@ -100,7 +100,7 @@ unsafe extern "C" {
 }
 
 /// `vela --shot file.png [query | settings] [language] [theme]`: saves a picture
-/// of the launcher with `query` typed (a `↓` presses the down arrow), or of the
+/// of the launcher with `query` typed (`↓` presses the down arrow, `⌘a` Command-A), or of the
 /// settings window.
 pub fn shot(arguments: &[String]) {
     use objc2::{class, msg_send, runtime::AnyObject};
@@ -111,7 +111,14 @@ pub fn shot(arguments: &[String]) {
         crate::settings::window()
     } else {
         ui::show();
-        subject.chars().for_each(|key| ui::press(if key == '↓' { '\u{f701}' } else { key }.encode_utf8(&mut [0; 4])));
+        let mut keys = subject.chars();
+        while let Some(key) = keys.next() {
+            match key {
+                '↓' => ui::press("\u{f701}"),
+                '⌘' => ui::press(&format!("⌘{}", keys.next().unwrap_or_default())),
+                key => ui::press(key.encode_utf8(&mut [0; 4])),
+            }
+        }
         ui::window()
     };
     // SAFETY: plain framework calls; the process exits right after, so nothing is released.

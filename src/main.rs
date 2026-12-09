@@ -32,6 +32,7 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mode = arguments.first().map_or("", String::as_str);
     let Some(mtm) = MainThreadMarker::new() else { return };
+    let first_run = !config::dir().join("settings").exists();
     config::load();
 
     // One instance only: hold an exclusive lock for as long as the process lives.
@@ -69,6 +70,12 @@ fn main() {
     unsafe { signal(20, 1) };
     ui::warm();
     settings::status_item();
+    settings::watch_reopen(&app);
+    if first_run {
+        // Nothing else would show that Vela started, or which key brings it up.
+        config::update(|_| ());
+        settings::open();
+    }
     if !listening {
         // Another app holds the hotkey: let the user pick a different one right away.
         settings::open();

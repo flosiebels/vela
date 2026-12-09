@@ -80,6 +80,13 @@ define_class!(
         fn settings(&self, _sender: Option<&AnyObject>) {
             open();
         }
+
+        /// Opening Vela while it runs (from Finder, Spotlight or `open`) shows the launcher.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            ui::show();
+            false
+        }
     }
 );
 
@@ -248,6 +255,13 @@ fn apply() {
 
 fn target(mtm: MainThreadMarker) -> Retained<Target> {
     STATE.with_borrow_mut(|state| state.target.get_or_insert_with(|| unsafe { msg_send![Target::alloc(mtm), init] }).clone())
+}
+
+/// Makes the application report to this file when it is opened again.
+pub fn watch_reopen(app: &NSApplication) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // SAFETY: the delegate is not retained by the application; `STATE` keeps it alive for good.
+    let _: () = unsafe { msg_send![app, setDelegate: &*target(mtm)] };
 }
 
 /// Opens the settings window, building it anew in the current language.

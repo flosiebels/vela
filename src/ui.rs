@@ -4,7 +4,7 @@
 //! Two deliberate departures from stock AppKit, both measured:
 //! - No NSTextField. Its field editor costs more per keystroke than everything
 //!   else here combined. The price is an input line that only edits at its end
-//!   (type, delete, paste) and has no selection.
+//!   (type, delete, paste) and selects all or nothing.
 //! - No `drawRect:`. AppKit would replay the drawing on the GPU and block the
 //!   commit on it, which takes ~1.5 ms when the GPU was idle. Each frame is
 //!   instead drawn on the CPU into a buffer shared with the window server.
@@ -235,6 +235,7 @@ struct Model {
     index: Index,
     query: String,
     marked: String,        // input-method composition in progress, shown after the query
+    all: bool,             // the whole query is selected: typing replaces it
     caret: f64,            // x position of the caret as last drawn
     hits: Vec<(i32, u32)>, // (score, entry index), best first
     calc: Option<String>,  // shown as an extra first row
@@ -296,6 +297,7 @@ impl Model {
             index,
             query: String::new(),
             marked: String::new(),
+            all: false,
             caret: TEXT_X,
             hits: Vec::new(),
             calc: None,
@@ -441,6 +443,20 @@ define_class!(
             let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
             let key = event.charactersIgnoringModifiers().map(|key| key.to_string()).unwrap_or_default();
             match (command, key.as_str(), event.keyCode()) {
+                (true, "a", _) => {
+                    select(true);
+                    true
+                }
+                (true, "c" | "x", _) => {
+                    let selected = MODEL.with_borrow(|m| m.all.then(|| m.query.clone()));
+                    if let Some(text) = selected {
+                        copy_text(&text);
+                        if key == "x" {
+                            edit(|_| ()); // replaces the selection with nothing
+                        }
+                    }
+                    true
+                }
                 (true, "v", _) => {
                     // SAFETY: the pasteboard type constant is valid for the process lifetime.
                     let text = NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString });
@@ -530,6 +546,10 @@ define_class!(
                 move_selection(page);
             } else if command == sel!(scrollPageUp:) || command == sel!(pageUp:) {
                 move_selection(-page);
+            } else if command == sel!(selectAll:) {
+                select(true);
+            } else if [sel!(moveLeft:), sel!(moveRight:), sel!(moveToBeginningOfLine:), sel!(moveToEndOfLine:)].contains(&command) {
+                select(false); // the caret is always at the end
             } else if command == sel!(insertNewline:) {
                 activate();
             } else if command == sel!(cancelOperation:) {
@@ -547,18 +567,28 @@ define_class!(
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, text: &AnyObject, _selected: NSRange, _replace: NSRange) {
-            MODEL.with_borrow_mut(|m| m.marked = plain(text));
-            self.setNeedsDisplay(true);
+            MODEL.with_borrow_mut(|m| {
+                if std::mem::take(&mut m.all) {
+                    m.query.clear(); // the composition replaces the selection
+                }
+                m.marked = plain(text);
+            });
+            refresh();
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            edit(|_| ()); // keeps what was composed so far
+            if MODEL.with_borrow(|m| !m.marked.is_empty()) {
+                edit(|_| ()); // keeps what was composed so far
+            }
         }
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            MODEL.with_borrow(|m| NSRange::new(m.query.encode_utf16().count(), 0))
+            MODEL.with_borrow(|m| match (m.query.encode_utf16().count(), m.all) {
+                (length, true) => NSRange::new(0, length),
+                (length, false) => NSRange::new(length, 0),
+            })
         }
 
         #[unsafe(method(markedRange))]
@@ -719,13 +749,30 @@ pub fn warm() {
 }
 
 /// Applies a change to the query (ending any composition) and searches again.
+/// A selected query is replaced by whatever the change puts in.
 fn edit(change: impl FnOnce(&mut String)) {
     MODEL.with_borrow_mut(|m| {
+        if std::mem::take(&mut m.all) {
+            m.query.clear();
+        }
         let composed = std::mem::take(&mut m.marked);
         m.query.push_str(&composed);
         change(&mut m.query);
     });
     refresh();
+}
+
+/// Selects the whole query, or nothing.
+fn select(all: bool) {
+    MODEL.with_borrow_mut(|m| m.all = all && !m.query.is_empty() && m.marked.is_empty());
+    with_ui(|ui| ui.canvas.setNeedsDisplay(true));
+}
+
+fn copy_text(text: &str) {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    // SAFETY: the pasteboard type constant is valid for the process lifetime.
+    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }
 
 /// Re-runs the search for the current query.
@@ -813,12 +860,17 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
     let end = line.as_ref().map_or(0.0, |line| line.width);
     let typed = if m.marked.is_empty() { end } else { Line::new(&m.query, &ui.large, f64::MAX).map_or(0.0, |line| line.width) };
     let shift = (W - TEXT_X - 24.0 - end).min(0.0);
+    if m.all {
+        fill(&NSColor::selectedTextBackgroundColor(), rect(TEXT_X + shift - 1.0, (INPUT_H - CARET_H) / 2.0, end + 2.0, CARET_H));
+    }
     match &line {
         Some(line) if !shown.is_empty() => text(line, &primary, TEXT_X + shift, 0.0, INPUT_H),
         _ => text(label(&mut m.labels, t("Search apps and commands, or calculate"), &ui.large), &NSColor::placeholderTextColor(), TEXT_X, 0.0, INPUT_H),
     }
     m.caret = TEXT_X + shift + end + if shown.is_empty() { -3.0 } else { 1.0 }; // clear of the placeholder's first letter
-    fill(&NSColor::controlAccentColor(), rect(m.caret, (INPUT_H - CARET_H) / 2.0, 2.0, CARET_H));
+    if !m.all {
+        fill(&NSColor::controlAccentColor(), rect(m.caret, (INPUT_H - CARET_H) / 2.0, 2.0, CARET_H));
+    }
     fill(&primary, rect(TEXT_X + shift + typed, INPUT_H / 2.0 + 14.0, end - typed, 1.0)); // underlines a composition
     let magnifier = m.art("magnifier", || glyph("magnifyingglass", 18.0, &secondary).and_then(|symbol| centered(&symbol, 28.0)));
     CGContext::clear_rect(Some(context), rect(0.0, 0.0, TEXT_X - 6.0, INPUT_H)); // a long query, shifted left, ends here
@@ -905,12 +957,7 @@ fn activate() {
     });
     hide();
     match action {
-        Some(Do::Copy(text)) => {
-            let board = NSPasteboard::generalPasteboard();
-            board.clearContents();
-            // SAFETY: the pasteboard type constant is valid for the process lifetime.
-            board.setString_forType(&NSString::from_str(&text), unsafe { NSPasteboardTypeString });
-        }
+        Some(Do::Copy(text)) => copy_text(&text),
         Some(Do::Open(path)) => {
             NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&path)));
         }
@@ -986,7 +1033,7 @@ pub fn hide() {
         if let Some(input) = ui.canvas.inputContext() {
             input.discardMarkedText();
         }
-        MODEL.with_borrow_mut(|m| (m.query.clear(), m.marked.clear()));
+        MODEL.with_borrow_mut(|m| (m.query.clear(), m.marked.clear(), m.all = false));
         refresh();
         ui.panel.displayIfNeeded();
     });
@@ -999,14 +1046,20 @@ pub fn flush() {
 }
 
 /// Benchmark hook: delivers a real key-down event for `key` to the window,
-/// so it takes the same path as typing does.
+/// so it takes the same path as typing does. A leading `⌘` holds Command.
 pub fn press(key: &str) {
+    let (command, key) = key.strip_prefix('⌘').map_or((false, key), |key| (true, key));
+    let flags = if command { NSEventModifierFlags::Command } else { NSEventModifierFlags::empty() };
     let (key, down) = (NSString::from_str(key), key == "\u{f701}");
     with_ui(|ui| {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, ui.panel.windowNumber(), None, &key, &key, false, if down { 125 } else { 0 },
+            NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, ui.panel.windowNumber(), None, &key, &key, false, if down { 125 } else { 0 },
         );
-        event.map(|event| ui.panel.sendEvent(&event));
+        match event {
+            Some(event) if command => drop(ui.panel.performKeyEquivalent(&event)), // what the application does with command keys
+            Some(event) => ui.panel.sendEvent(&event),
+            None => {}
+        }
     });
 }
 

@@ -31,6 +31,7 @@ Vela has no Dock icon. It lives behind its hotkey (⌥ Space by default) and a m
 | ↵ | Open the app, run the command, or copy the result |
 | ⌘ ↵ | Show the selected app in Finder |
 | ⌘ , | Settings |
+| ⌘ A | Select the whole search text; typing or pasting then replaces it, ⌘ C / ⌘ X copy or cut it |
 | ⌘ V | Paste into the search |
 | Esc | Hide |
 
@@ -83,7 +84,8 @@ to sleep in between.
 How it gets there:
 
 - No text field. The view takes key events itself and draws the query; a field editor costs more
-  per keystroke than everything else combined. The price: the query is edited at its end only.
+  per keystroke than everything else combined. The price: the query is edited at its end only, and is
+  selected all or not at all.
 - No `drawRect:`. Each frame is drawn on the CPU straight into a buffer shared with the window
   server (an IOSurface), so nothing is copied or converted on the way to the screen.
 - Everything that can be drawn twice is drawn once: icons, text lines, the selection and the
