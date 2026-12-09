@@ -4,7 +4,8 @@
 
 use objc2_foundation::NSLocale;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 /// (code, name shown in the settings, translations). English needs no file.
 pub static LANGUAGES: [(&str, &str, &str); 13] = [
@@ -24,6 +25,7 @@ pub static LANGUAGES: [(&str, &str, &str); 13] = [
 ];
 
 static TEXTS: RwLock<Option<HashMap<&'static str, &'static str>>> = RwLock::new(None);
+static CHOSEN: AtomicUsize = AtomicUsize::new(0); // position in `LANGUAGES`
 
 fn parse(file: &'static str) -> HashMap<&'static str, &'static str> {
     file.lines().filter_map(|line| line.split_once(" = ")).collect()
@@ -45,7 +47,37 @@ fn find(locale: &str) -> Option<usize> {
 pub fn choose(code: &str) {
     let system = || NSLocale::preferredLanguages().to_vec().iter().find_map(|locale| find(&locale.to_string()));
     let language = find(code).or_else(system).unwrap_or(0);
+    CHOSEN.store(language, Ordering::Relaxed);
     *TEXTS.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(parse(LANGUAGES[language].2));
+}
+
+/// Where in `LANGUAGES` the language with this code is.
+pub fn position(code: &str) -> Option<usize> {
+    find(code)
+}
+
+/// The code of the language in use, such as "de".
+pub fn code() -> &'static str {
+    LANGUAGES[CHOSEN.load(Ordering::Relaxed)].0
+}
+
+/// The languages to look for names in, the one in use first: that one, those the
+/// system is set to, and English. Typing a name in any of them finds the thing.
+pub fn spoken() -> Vec<String> {
+    let mut spoken = vec![code().to_string()];
+    let system = NSLocale::preferredLanguages().to_vec().into_iter().map(|locale| locale.to_string());
+    for language in system.map(|locale| locale.split(['-', '_']).next().unwrap_or_default().to_string()).chain(["en".to_string()]) {
+        if !spoken.iter().any(|known| known.split('-').next() == Some(language.as_str())) {
+            spoken.push(language);
+        }
+    }
+    spoken
+}
+
+/// `english` in every language Vela speaks, in the order of `LANGUAGES`.
+pub fn every(english: &'static str) -> Vec<&'static str> {
+    static ALL: OnceLock<Vec<HashMap<&'static str, &'static str>>> = OnceLock::new();
+    ALL.get_or_init(|| LANGUAGES.iter().map(|language| parse(language.2)).collect()).iter().map(|texts| texts.get(english).copied().unwrap_or(english)).collect()
 }
 
 /// `english` in the current language.
@@ -61,7 +93,7 @@ mod tests {
     /// Every `t("…")` in the source has a translation in every language.
     #[test]
     fn complete() {
-        let sources = [include_str!("ui.rs"), include_str!("settings.rs"), include_str!("index.rs"), include_str!("hotkey.rs")];
+        let sources = [include_str!("ui.rs"), include_str!("settings.rs"), include_str!("index.rs"), include_str!("hotkey.rs"), include_str!("main.rs"), include_str!("access.rs")];
         let calls = |source: &'static str| {
             let own = move |(at, _): &(usize, &str)| !source[..*at].ends_with(|before: char| before.is_alphanumeric() || before == '_');
             source.match_indices("t(\"").filter(own).filter_map(move |(at, _)| source[at + 3..].split('"').next())

@@ -1,5 +1,6 @@
-//! The global hotkey. It goes through Carbon, which needs no Accessibility
-//! permission and never sees any other key the user presses.
+//! The global hotkeys: one opens the launcher, one the clipboard history. They go
+//! through Carbon, which needs no Accessibility permission and never sees any
+//! other key the user presses.
 //!
 //! A hotkey is written as modifiers and one key joined by `+`: `alt+space`,
 //! `cmd+shift+k`, or with a raw key code, `ctrl+#49`.
@@ -28,9 +29,14 @@ unsafe extern "C" {
     fn InstallEventHandler(target: *mut c_void, handler: EventHandler, count: usize, types: *const EventTypeSpec, data: *mut c_void, out: *mut *mut c_void) -> i32;
     fn RegisterEventHotKey(code: u32, modifiers: u32, id: EventHotKeyID, target: *mut c_void, options: u32, out: *mut *mut c_void) -> i32;
     fn UnregisterEventHotKey(hotkey: *mut c_void) -> i32;
-    fn CGEventCreateKeyboardEvent(source: *const c_void, code: u16, down: bool) -> *mut c_void;
-    fn CGEventSetFlags(event: *mut c_void, flags: u64);
-    fn CGEventKeyboardGetUnicodeString(event: *mut c_void, capacity: usize, length: *mut usize, text: *mut u16);
+    fn GetEventParameter(event: *mut c_void, name: u32, kind: u32, actual_kind: *mut u32, size: usize, actual_size: *mut usize, data: *mut EventHotKeyID) -> i32;
+    static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
+    fn TISGetInputSourceProperty(source: *mut c_void, key: *const c_void) -> *const c_void;
+    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn LMGetKbdType() -> u8;
+    #[allow(clippy::too_many_arguments)]
+    fn UCKeyTranslate(layout: *const u8, code: u16, action: u16, modifiers: u32, keyboard: u32, options: u32, dead: *mut u32, capacity: usize, length: *mut usize, text: *mut u16) -> i32;
     fn CFRelease(object: *mut c_void);
 }
 
@@ -66,11 +72,18 @@ const NAMED: [(u32, &str, &str); 21] = [
     (111, "f12", "F12"),
 ];
 
-static REGISTERED: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+/// The hotkeys Vela listens for: what `set` and `clear` take as `slot`.
+pub const LAUNCHER: usize = 0;
+pub const CLIPBOARD: usize = 1;
+
+static REGISTERED: [AtomicPtr<c_void>; 2] = [AtomicPtr::new(std::ptr::null_mut()), AtomicPtr::new(std::ptr::null_mut())];
 static HANDLING: AtomicBool = AtomicBool::new(false);
 
-extern "C" fn pressed(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
-    crate::ui::toggle();
+extern "C" fn pressed(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32 {
+    let mut id = EventHotKeyID { signature: 0, id: 0 };
+    // SAFETY: asks the event for its hotkey id ('----' of type 'hkid'), which is what `id` has room for.
+    unsafe { GetEventParameter(event, u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"), std::ptr::null_mut(), size_of::<EventHotKeyID>(), std::ptr::null_mut(), &mut id) };
+    if id.id as usize == CLIPBOARD + 1 { crate::ui::toggle_clipboard() } else { crate::ui::toggle() }
     0
 }
 
@@ -119,40 +132,46 @@ pub fn label(hotkey: &str) -> String {
     match NAMED.iter().find(|named| named.0 == code) {
         Some((49, ..)) => label.push_str(&format!(" {}", t("Space"))),
         Some(named) => label.push_str(named.2),
-        None => {
-            // What the key types on the current keyboard layout.
-            let (mut text, mut length) = ([0u16; 4], 0);
-            // SAFETY: the event is created, read and released here; the buffer holds four UTF-16 units.
-            unsafe {
-                let event = CGEventCreateKeyboardEvent(std::ptr::null(), code as u16, true);
-                if !event.is_null() {
-                    CGEventSetFlags(event, 0);
-                    CGEventKeyboardGetUnicodeString(event, text.len(), &mut length, text.as_mut_ptr());
-                    CFRelease(event);
-                }
-            }
-            label.push_str(&String::from_utf16_lossy(&text[..length.min(4)]).to_uppercase());
-        }
+        None => label.push_str(&typed(code as u16, false).to_uppercase()),
     }
     label
 }
 
-/// Stops listening for the hotkey.
-pub fn clear() {
-    let registered = REGISTERED.swap(std::ptr::null_mut(), Ordering::Relaxed);
+/// What the key with `code` types on the current keyboard layout, alone or with Shift.
+pub fn typed(code: u16, shift: bool) -> String {
+    let (mut text, mut length, mut dead) = ([0u16; 4], 0, 0);
+    // SAFETY: the layout data belongs to the input source, which is released after its last use;
+    // the buffer holds four UTF-16 units. Action 0 is a key press, option 1 ignores dead keys.
+    unsafe {
+        let source = TISCopyCurrentKeyboardLayoutInputSource();
+        if source.is_null() {
+            return String::new();
+        }
+        let layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+        if !layout.is_null() {
+            UCKeyTranslate(CFDataGetBytePtr(layout), code, 0, if shift { 2 } else { 0 }, LMGetKbdType() as u32, 1, &mut dead, text.len(), &mut length, text.as_mut_ptr());
+        }
+        CFRelease(source);
+    }
+    String::from_utf16_lossy(&text[..length.min(4)])
+}
+
+/// Stops listening for the hotkey in `slot`.
+pub fn clear(slot: usize) {
+    let registered = REGISTERED[slot].swap(std::ptr::null_mut(), Ordering::Relaxed);
     if !registered.is_null() {
         // SAFETY: `registered` came from RegisterEventHotKey and is unregistered once.
         unsafe { UnregisterEventHotKey(registered) };
     }
 }
 
-/// Makes `hotkey` the one that opens Vela. False if it cannot be parsed or
-/// the system refuses it; no hotkey is active then.
-pub fn set(hotkey: &str) -> bool {
-    clear();
+/// Makes `hotkey` the one for `slot`. False if it cannot be parsed or the
+/// system refuses it; that slot has no hotkey then.
+pub fn set(slot: usize, hotkey: &str) -> bool {
+    clear(slot);
     let Some((code, modifiers)) = parse(hotkey) else { return false };
     let down = EventTypeSpec { class: u32::from_be_bytes(*b"keyb"), kind: 5 };
-    let id = EventHotKeyID { signature: u32::from_be_bytes(*b"vela"), id: 1 };
+    let id = EventHotKeyID { signature: u32::from_be_bytes(*b"vela"), id: slot as u32 + 1 };
     let mut registered = std::ptr::null_mut();
     // SAFETY: plain C calls with valid pointers; the handler is a function and lives forever.
     let ok = unsafe {
@@ -162,7 +181,7 @@ pub fn set(hotkey: &str) -> bool {
         }
         RegisterEventHotKey(code, modifiers, id, target, 0, &mut registered) == 0
     };
-    REGISTERED.store(if ok { registered } else { std::ptr::null_mut() }, Ordering::Relaxed);
+    REGISTERED[slot].store(if ok { registered } else { std::ptr::null_mut() }, Ordering::Relaxed);
     ok
 }
 

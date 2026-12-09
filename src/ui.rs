@@ -1,310 +1,143 @@
-//! The launcher window: a borderless panel with a single view that handles
-//! text input and draws the query, the results and the footer itself.
+//! The launcher window, drawn by GPUI: the search field, the results and the footer.
 //!
-//! Two deliberate departures from stock AppKit, both measured:
-//! - No NSTextField. Its field editor costs more per keystroke than everything
-//!   else here combined. The price is an input line that only edits at its end
-//!   (type, delete, paste) and selects all or nothing.
-//! - No `drawRect:`. AppKit would replay the drawing on the GPU and block the
-//!   commit on it, which takes ~1.5 ms when the GPU was idle. Each frame is
-//!   instead drawn on the CPU into a buffer shared with the window server.
+//! GPUI creates the window once at launch. AppKit (see `native`) then only
+//! shows, hides and resizes it, so pressing the hotkey builds nothing.
 
+use crate::art::{self, Sprite};
+use crate::files::{self, Found};
 use crate::index::{Action, Index, Kind};
 use crate::lang::t;
-use crate::{calc, config, settings};
-use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyClass, AnyObject, Sel};
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
-use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
-    NSPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSScreen, NSTextInputClient, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWorkspace,
+use crate::native::{self, Native, later};
+use crate::lang;
+use crate::{access, calc, clipboard, config, settings};
+use gpui::prelude::*;
+use gpui::{
+    App, AsyncApp, Bounds, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, black, canvas, div, fill, img, point, px, rgb, size, white,
 };
-use objc2_core_foundation::{CFRetained, CFType};
-use objc2_core_graphics::{CGBitmapContextCreateImage, CGBlendMode, CGColor, CGColorSpace, CGContext, CGImage, kCGColorSpaceSRGB};
-use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSNotFound, NSNumber, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
-    NSURL, ns_string,
-};
-use std::cell::{OnceCell, RefCell};
+use objc2::rc::Retained;
+use objc2::{class, msg_send};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPopUpMenuWindowLevel, NSScreen, NSWindowAnimationBehavior, NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace};
+use objc2_foundation::{NSArray, NSPoint, NSString, NSURL};
+use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
-use std::ptr::NonNull;
-use std::sync::LazyLock;
-use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::ops::Range;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
-// Layout, in points. `y` grows downward from the top of the window.
-const W: f64 = 680.0;
-const INPUT_H: f64 = 56.0;
-const ROW_H: f64 = 44.0;
+// Layout, in points, from the top of the window down.
+const W: f32 = 680.0;
+const INPUT_H: f32 = 56.0;
+const ROW_H: f32 = 44.0;
 const ROWS: usize = 8;
-const PAD: f64 = 8.0;
-const LIST_Y: f64 = INPUT_H + PAD;
-const LIST_H: f64 = ROWS as f64 * ROW_H;
-const FOOTER_H: f64 = 36.0;
-const H: f64 = LIST_Y + LIST_H + PAD + FOOTER_H;
-const ICON: f64 = 32.0;
-const TEXT_X: f64 = 52.0; // left edge of the query text
-const CARET_H: f64 = 26.0;
-const TITLE_W: f64 = W - 260.0; // room for a row's title
-const RADIUS: f64 = 20.0; // of the window's corners
+const PAD: f32 = 8.0;
+const LIST_Y: f32 = INPUT_H + PAD;
+const LIST_H: f32 = ROWS as f32 * ROW_H;
+const FOOTER_H: f32 = 36.0;
+const H: f32 = LIST_Y + LIST_H + PAD + FOOTER_H;
+const ICON: f32 = 32.0;
+const TEXT_X: f32 = 52.0; // left edge of the query text
+const TEXT_SIZE: f32 = 17.0; // no larger: from 18 points up the system lays its font out five times slower
+const CARET_H: f32 = 22.0;
+const ROOM: f32 = 4.0; // around the query text, for the caret at either end
+const RADIUS: f32 = 14.0; // of the window's corners
 
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGBitmapContextCreate(data: *mut c_void, width: usize, height: usize, bits: usize, row_bytes: usize, space: &CGColorSpace, info: u32) -> Option<NonNull<CGContext>>;
+/// The colors of a window, light or dark.
+pub struct Palette {
+    pub window: Hsla, // its background
+    pub raised: Hsla, // what lies on it: a card, a menu
+    pub primary: Hsla,
+    pub secondary: Hsla,
+    pub quiet: Hsla, // for what need not be read: the placeholder, the kind of a row
+    pub faint: Hsla, // fills: the selected row, a button
+    pub line: Hsla,  // hairlines
 }
 
-struct Space(CFRetained<CGColorSpace>);
-// SAFETY: a CGColorSpace is immutable and may be used from any thread.
-unsafe impl Send for Space {}
-unsafe impl Sync for Space {}
-
-/// Everything is drawn in sRGB, which is what Core Animation assumes for an
-/// untagged surface; the window server converts to the display on the GPU.
-static SRGB: LazyLock<Option<Space>> = LazyLock::new(|| unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }.map(Space));
-
-/// Runs `draw` against a BGRA bitmap of `width` x `height` pixels, `scale`
-/// pixels per point, origin bottom left. A null `pixels` lets CoreGraphics
-/// allocate zeroed memory itself.
-fn paint(pixels: *mut c_void, row_bytes: usize, width: usize, height: usize, scale: f64, draw: impl FnOnce(&CGContext)) -> Option<CFRetained<CGContext>> {
-    let Space(space) = SRGB.as_ref()?;
-    let bgra = 2 | 2 << 12; // premultiplied alpha first, little endian
-    // SAFETY: `pixels` is null or `row_bytes * height` writable bytes that outlive the context; the +1 reference is adopted.
-    let context = unsafe { CFRetained::from_raw(CGBitmapContextCreate(pixels, width, height, 8, row_bytes, space, bgra)?) };
-    CGContext::scale_ctm(Some(&context), scale, scale);
-    NSGraphicsContext::saveGraphicsState_class();
-    NSGraphicsContext::setCurrentContext(Some(&NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false)));
-    draw(&context);
-    NSGraphicsContext::restoreGraphicsState_class();
-    Some(context)
-}
-
-type Image = CFRetained<CGImage>;
-
-/// Draws something once into a small image in the frame's own pixel format.
-/// Putting that image into a frame later is a plain copy: no path filling, no
-/// text layout, no scaling, no color conversion.
-fn bake(width: f64, height: f64, draw: impl FnOnce(&CGContext)) -> Option<Image> {
-    let scale = 2.0; // Retina
-    CGBitmapContextCreateImage(Some(&*paint(std::ptr::null_mut(), 0, (width * scale) as usize, (height * scale) as usize, scale, draw)?))
-}
-
-/// An image of `side` x `side` points with `image` in its middle.
-fn centered(image: &NSImage, side: f64) -> Option<Image> {
-    let size = image.size();
-    bake(side, side, |_| image.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size)))
-}
-
-/// An SF Symbol.
-fn glyph(name: &str, size: f64, color: &NSColor) -> Option<Retained<NSImage>> {
-    // SAFETY: the font weight constant is valid for the process lifetime.
-    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe { NSFontWeightRegular })
-        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(color));
-    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)
-}
-
-#[link(name = "IOSurface", kind = "framework")]
-unsafe extern "C" {
-    static IOSurfacePropertyKeyWidth: &'static NSString;
-    static IOSurfacePropertyKeyHeight: &'static NSString;
-    static IOSurfacePropertyKeyBytesPerElement: &'static NSString;
-    static IOSurfacePropertyKeyPixelFormat: &'static NSString;
-}
-
-/// Frame buffers shared with the window server. A frame is drawn straight into
-/// one and handed over as the layer's contents, so no pixel is ever copied.
-struct Frames {
-    scale: f64,
-    pool: Vec<Retained<AnyObject>>, // IOSurfaces
-    front: usize,                   // the one on screen
-}
-
-impl Frames {
-    const POOL: usize = 3; // on screen, queued in the window server, being drawn
-
-    /// Allocates the buffers for a display with `scale` pixels per point.
-    fn reserve(&mut self, scale: f64) {
-        if self.scale != scale {
-            (self.scale, self.front) = (scale, 0);
-            self.pool.clear();
-        }
-        while self.pool.len() < Self::POOL {
-            let number = |value: f64| NSNumber::new_usize(value as usize);
-            // SAFETY: documented IOSurface property keys, with numbers as values.
-            let keys = unsafe { [IOSurfacePropertyKeyWidth, IOSurfacePropertyKeyHeight, IOSurfacePropertyKeyBytesPerElement, IOSurfacePropertyKeyPixelFormat] };
-            let values = [number(W * scale), number(H * scale), number(4.0), number(u32::from_be_bytes(*b"BGRA") as f64)];
-            // SAFETY: `initWithProperties:` takes a dictionary and returns an owned surface or nil.
-            let surface: Option<Retained<AnyObject>> = unsafe {
-                let allocated: Allocated<AnyObject> = msg_send![class!(IOSurface), alloc];
-                msg_send![allocated, initWithProperties: &*NSDictionary::from_retained_objects(&keys, &values)]
-            };
-            match surface {
-                Some(surface) => self.pool.push(surface),
-                None => break,
-            }
-        }
-    }
-
-    /// Draws a frame into a buffer the window server is not reading and returns that buffer.
-    fn render(&mut self, scale: f64, draw: impl FnOnce(&CGContext)) -> Option<&AnyObject> {
-        self.reserve(scale);
-        let height = (H * scale) as usize;
-        // SAFETY: documented IOSurface messages, with the argument and return types of their declarations.
-        unsafe {
-            let idle = |i: &usize| *i != self.front && !msg_send![&*self.pool[*i], isInUse];
-            let next = (0..self.pool.len()).find(idle).unwrap_or((self.front + 1) % self.pool.len().max(1));
-            let surface = &**self.pool.get(next)?;
-            let _: i32 = msg_send![surface, lockWithOptions: 0u32, seed: std::ptr::null_mut::<u32>()];
-            let (pixels, row_bytes): (*mut c_void, isize) = (msg_send![surface, baseAddress], msg_send![surface, bytesPerRow]);
-            std::ptr::write_bytes(pixels.cast::<u8>(), 0, row_bytes as usize * height);
-            paint(pixels, row_bytes as usize, (W * scale) as usize, height, scale, draw);
-            let _: i32 = msg_send![surface, unlockWithOptions: 0u32, seed: std::ptr::null_mut::<u32>()];
-            self.front = next;
-            Some(surface)
-        }
+pub fn palette(dark: bool) -> Palette {
+    let ink = if dark { white() } else { black() };
+    Palette {
+        window: if dark { rgb(0x1e1e20) } else { rgb(0xf5f5f7) }.into(),
+        raised: if dark { rgb(0x2a2a2d) } else { rgb(0xffffff) }.into(),
+        primary: ink.opacity(if dark { 0.92 } else { 0.88 }),
+        secondary: ink.opacity(0.55),
+        quiet: ink.opacity(0.36),
+        faint: ink.opacity(if dark { 0.09 } else { 0.06 }),
+        line: ink.opacity(if dark { 0.12 } else { 0.1 }),
     }
 }
 
-#[link(name = "CoreText", kind = "framework")]
-unsafe extern "C" {
-    static kCTForegroundColorFromContextAttributeName: &'static NSString;
-    fn CTLineCreateWithAttributedString(string: &NSAttributedString) -> Option<NonNull<CFType>>;
-    fn CTLineCreateTruncatedLine(line: &CFType, width: f64, truncation: u32, token: Option<&CFType>) -> Option<NonNull<CFType>>;
-    fn CTLineGetTypographicBounds(line: &CFType, ascent: *mut f64, descent: *mut f64, leading: *mut f64) -> f64;
-    fn CTLineDraw(line: &CFType, context: &CGContext);
+pub fn is_dark(window: &Window) -> bool {
+    matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
-/// A font, as text attributes. The color is left to whoever draws.
-type Attrs = Retained<NSDictionary<NSString, AnyObject>>;
-
-fn font(size: f64, weight: f64) -> Attrs {
-    let (font, yes): (&AnyObject, &AnyObject) = (&NSFont::systemFontOfSize_weight(size, weight), &NSNumber::new_bool(true));
-    // SAFETY: the attribute name constants are valid for the process lifetime.
-    NSDictionary::from_slices(&unsafe { [NSFontAttributeName, kCTForegroundColorFromContextAttributeName] }, &[font, yes])
+/// What the launcher lists.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Search,    // apps, commands, files, a calculation
+    Clipboard, // the clipboard history
 }
 
-/// A laid-out line of text. Laying text out costs far more than drawing the
-/// result, so every line that can be shown again is kept.
-struct Line {
-    line: CFRetained<CFType>, // a CTLine
-    width: f64,
-    ascent: f64,
-    descent: f64,
-}
-
-impl Line {
-    /// Lays out `text`, cut off with an ellipsis if it is wider than `limit`.
-    fn new(text: &str, attrs: &Attrs, limit: f64) -> Option<Line> {
-        // SAFETY: the dictionary holds text attributes, and each +1 reference CoreText returns is adopted exactly once.
-        unsafe {
-            let make = |text: &str| {
-                let string = NSAttributedString::initWithString_attributes(NSAttributedString::alloc(), &NSString::from_str(text), Some(attrs));
-                CTLineCreateWithAttributedString(&string).map(|line| CFRetained::from_raw(line))
-            };
-            let measure = |line: &CFType| CTLineGetTypographicBounds(line, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-            let mut line = make(text)?;
-            if measure(&line) > limit {
-                line = CFRetained::from_raw(CTLineCreateTruncatedLine(&line, limit, 1, make("…").as_deref())?);
-            }
-            let (mut ascent, mut descent) = (0.0, 0.0);
-            let width = CTLineGetTypographicBounds(&line, &mut ascent, &mut descent, std::ptr::null_mut());
-            Some(Line { line, width, ascent, descent })
-        }
-    }
-}
-
-/// Draws `line` from `x` rightward, centered vertically in the band of `height` above `bottom`.
-fn put(context: &CGContext, line: &Line, color: &NSColor, x: f64, bottom: f64, height: f64) {
-    color.setFill();
-    CGContext::set_text_position(Some(context), x, bottom + (height - line.ascent - line.descent) / 2.0 + line.descent);
-    // SAFETY: `line` holds a CTLine.
-    unsafe { CTLineDraw(&line.line, context) };
-}
-
-/// Vela's mark, a mainsail and a jib over a hull, filled with the current color
-/// in a square of `side` points whose bottom left corner is `origin`.
-pub fn mark(origin: NSPoint, side: f64) {
-    let at = |x: f64, y: f64| NSPoint::new(origin.x + x * side / 24.0, origin.y + y * side / 24.0);
-    let path = NSBezierPath::bezierPath();
-    path.moveToPoint(at(12.6, 22.0)); // mainsail
-    path.curveToPoint_controlPoint1_controlPoint2(at(21.2, 7.6), at(17.8, 18.6), at(20.6, 12.6));
-    path.lineToPoint(at(12.6, 7.6));
-    path.closePath();
-    path.moveToPoint(at(10.6, 18.4)); // jib
-    path.curveToPoint_controlPoint1_controlPoint2(at(3.4, 7.6), at(8.8, 14.4), at(6.2, 10.4));
-    path.lineToPoint(at(10.6, 7.6));
-    path.closePath();
-    path.moveToPoint(at(2.4, 5.6)); // hull
-    path.lineToPoint(at(21.6, 5.6));
-    path.curveToPoint_controlPoint1_controlPoint2(at(16.4, 2.0), at(20.6, 3.4), at(18.6, 2.0));
-    path.lineToPoint(at(7.6, 2.0));
-    path.curveToPoint_controlPoint1_controlPoint2(at(2.4, 5.6), at(5.4, 2.0), at(3.4, 3.4));
-    path.closePath();
-    path.fill();
-}
-
-struct Ui {
-    mtm: MainThreadMarker,
-    panel: Retained<Panel>,
-    canvas: Retained<Canvas>,
-    glass: Retained<NSView>, // the window's background
-    large: Attrs,  // the query
-    medium: Attrs, // row titles
-    small: Attrs,  // row details, footer
-}
-
-struct Model {
+pub struct Launcher {
+    focus: FocusHandle,
     index: Index,
+    mode: Mode,
     query: String,
-    marked: String,        // input-method composition in progress, shown after the query
-    all: bool,             // the whole query is selected: typing replaces it
-    caret: f64,            // x position of the caret as last drawn
-    hits: Vec<(i32, u32)>, // (score, entry index), best first
-    calc: Option<String>,  // shown as an extra first row
+    cursor: usize,                // where the caret is: a byte offset into the query
+    anchor: usize,                // where the selection began; the same as `cursor` when nothing is selected
+    marked: Option<Range<usize>>, // the part of the query an input method is still composing
+    line: Option<ShapedLine>,     // the query as it was last drawn, which tells the letter under the pointer
+    field: Bounds<Pixels>,        // where it was drawn
+    caret: Bounds<Pixels>,        // where the caret was drawn, for input methods
+    shift: f32,                   // how far a query too long for the field is moved to the left
+    dragging: bool,               // the pointer is selecting text
+    recalled: usize,              // how many searches back ↑ has gone
+    hits: Vec<(i32, u32)>,        // (score, entry index), best first
+    good: usize,                  // how many of them match well: those are listed before the files, the others after
+    calc: Option<String>,         // shown as an extra first row
+    files: Vec<Found>,            // what Spotlight found, shown after the hits
+    asked: u64,                   // counts searches, so that Spotlight's answer to an older query is dropped
+    pending: bool,                // Spotlight has not answered the current query yet
+    clips: Vec<usize>,            // in the clipboard history: the positions of the texts that match the query
     sel: usize,
-    offset: f64,                                // how far the list is scrolled, in points
-    target: f64,                                // where it is gliding to
-    bar: f64,                                   // opacity of the scrollbar, which shows while scrolling
-    scrolled: Option<Instant>,                  // when the list was last scrolled
-    hover: Option<Option<usize>>,               // the row the pointer was last seen on; unknown after showing
-    icons: Vec<Option<Image>>,                  // per entry
-    titles: Vec<Option<Line>>,                  // per entry
-    labels: HashMap<&'static str, Line>,        // fixed texts
-    art: HashMap<&'static str, Option<Image>>,  // fixed images: glyphs, the selection, footers
-    rendered: Receiver<(usize, Icon)>,          // app icons arriving from the worker thread
+    offset: f32,                              // how far the list is scrolled, in points
+    target: f32,                              // where it is gliding to
+    bar: f32,                                 // opacity of the scrollbar, which shows while scrolling
+    scrolled: Option<Instant>,                // when the list was last scrolled
+    ticked: Option<Instant>,                  // while the list glides: when it last moved
+    hover: Option<Option<usize>>,             // the row the pointer was last seen on; unknown after showing
+    icons: Vec<Option<Sprite>>,               // per entry
+    kinds: HashMap<String, Option<Sprite>>,   // per type of file
+    stamps: HashMap<u64, SharedString>,       // when a text was copied, in words
+    art: HashMap<&'static str, Option<Sprite>>, // fixed images: glyphs, the mark
+    rendered: Receiver<(usize, Sprite)>,      // app icons arriving from the worker thread
+    dark: bool,
+    accent: Hsla,
 }
 
 /// What a result row shows.
 enum Row {
     Calc,
     Entry(usize),
+    File(usize),
+    Clip(usize),
 }
 
-struct Icon(Image);
-// SAFETY: a CGImage is immutable, and the worker thread never touches it again after sending it.
-unsafe impl Send for Icon {}
-
 /// Rasterizes every app icon on a worker thread, most used apps first. Asking
-/// the system for an icon takes milliseconds; drawing the bitmap takes microseconds.
-fn render_icons(index: &Index) -> Receiver<(usize, Icon)> {
+/// the system for an icon takes milliseconds, far too long to do while drawing.
+fn render_icons(index: &Index) -> Receiver<(usize, Sprite)> {
     let apps = index.entries.iter().enumerate().filter_map(|(i, e)| match &e.kind {
-        Kind::App(path) => Some((e.uses, i, path.clone())),
+        Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => Some((e.heat, i, path.clone())),
         Kind::Command(_) => None,
     });
-    let mut apps: Vec<(u32, usize, String)> = apps.collect();
-    apps.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut apps: Vec<(f64, usize, String)> = apps.collect();
+    apps.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
         for (_, i, path) in apps {
-            let sent = objc2::rc::autoreleasepool(|_| {
-                // A symlinked app (Safari is one) would get an alias badge on its icon.
-                let real = std::fs::canonicalize(&path).ok().and_then(|real| real.to_str().map(String::from)).unwrap_or(path);
-                let icon = centered(&NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&real)), ICON)?;
-                sender.send((i, Icon(icon))).ok()
-            });
+            let sent = objc2::rc::autoreleasepool(|_| sender.send((i, art::file_icon(&path, ICON as f64)?)).ok());
             if sent.is_none() {
                 break; // the index was reloaded and this batch is no longer wanted
             }
@@ -313,879 +146,929 @@ fn render_icons(index: &Index) -> Receiver<(usize, Icon)> {
     receiver
 }
 
-impl Model {
-    fn new(index: Index) -> Model {
-        Model {
-            icons: vec![None; index.entries.len()],
-            titles: std::iter::repeat_with(|| None).take(index.entries.len()).collect(),
-            labels: HashMap::new(),
+/// A folder's path, short enough for the end of a row: a long one loses its middle.
+fn brief(folder: &str) -> String {
+    let letters: Vec<char> = folder.chars().collect();
+    if letters.len() <= 44 {
+        return folder.to_string();
+    }
+    letters[..18].iter().chain(&['…']).chain(&letters[letters.len() - 24..]).collect()
+}
+
+/// `text` as it goes into the query: on one line, without control characters.
+fn typed(text: &str) -> String {
+    text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
+}
+
+impl Launcher {
+    pub fn new(index: Index, window: &mut Window, cx: &mut Context<Self>) -> Launcher {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            // Light or dark mode changed: everything drawn in the old colors is stale.
+            for (icon, entry) in this.icons.iter_mut().zip(&this.index.entries) {
+                if matches!(entry.kind, Kind::Command(_)) {
+                    *icon = None;
+                }
+            }
+            this.art.clear();
+            (this.dark, this.accent) = (is_dark(window), native::accent());
+            cx.notify();
+            later(cx, settle);
+        })
+        .detach();
+        // Clicking anywhere else dismisses the launcher.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                later(cx, hide);
+            }
+        })
+        .detach();
+        let mut launcher = Launcher {
+            focus,
+            icons: Vec::new(),
+            kinds: HashMap::new(),
+            stamps: HashMap::new(),
             art: HashMap::new(),
-            rendered: render_icons(&index),
-            index,
+            rendered: channel().1,
+            index: Index::with(Vec::new()),
+            mode: Mode::Search,
             query: String::new(),
-            marked: String::new(),
-            all: false,
-            caret: TEXT_X,
+            cursor: 0,
+            anchor: 0,
+            marked: None,
+            line: None,
+            field: Bounds::default(),
+            caret: Bounds::default(),
+            shift: 0.0,
+            dragging: false,
+            recalled: 0,
             hits: Vec::new(),
+            good: 0,
             calc: None,
+            files: Vec::new(),
+            asked: 0,
+            pending: false,
+            clips: Vec::new(),
             sel: 0,
             offset: 0.0,
             target: 0.0,
             bar: 0.0,
             scrolled: None,
+            ticked: None,
             hover: None,
+            dark: is_dark(window),
+            accent: native::accent(),
+        };
+        launcher.load(index, cx);
+        launcher
+    }
+
+    /// Starts over with a new index.
+    fn load(&mut self, index: Index, cx: &mut Context<Self>) {
+        self.icons = vec![None; index.entries.len()];
+        self.rendered = render_icons(&index);
+        self.index = index;
+        self.refresh(cx);
+        // Picks up the icons as the worker finishes them, then ends.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+                if !this.update(cx, |this, cx| this.receive(cx)).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Takes the icons rendered so far. False once there are no more to come.
+    fn receive(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut arrived = false;
+        let more = loop {
+            match self.rendered.try_recv() {
+                Ok((i, icon)) => {
+                    arrived = true;
+                    if let Some(slot) = self.icons.get_mut(i) {
+                        *slot = Some(icon);
+                    }
+                }
+                Err(TryRecvError::Empty) => break true,
+                Err(TryRecvError::Disconnected) => break false,
+            }
+        };
+        if arrived {
+            cx.notify();
+            later(cx, settle);
         }
+        more
+    }
+
+    /// Whether the window shows results. In compact mode it is only the search field until something is typed.
+    fn expanded(&self) -> bool {
+        self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact
     }
 
     fn rows(&self) -> usize {
-        self.hits.len() + self.calc.is_some() as usize
-    }
-
-    /// The farthest the list can be scrolled.
-    fn limit(&self) -> f64 {
-        self.rows().saturating_sub(ROWS) as f64 * ROW_H
-    }
-
-    /// Moves the list `dt` seconds closer to its target: fast at first, then easing in.
-    /// Returns whether anything changed on screen, and whether everything has come to rest.
-    fn step(&mut self, dt: f64) -> (bool, bool) {
-        let before = (self.offset, self.bar);
-        let gap = self.target - self.offset;
-        self.offset = if gap.abs() < 0.3 { self.target } else { self.offset + gap * (1.0 - (-dt / 0.055).exp()) };
-        let resting = self.offset == self.target && self.scrolled.is_none_or(|at| at.elapsed().as_secs_f64() > 0.8);
-        self.bar = if resting { (self.bar - dt / 0.25).max(0.0) } else { 1.0 };
-        (before != (self.offset, self.bar), resting && self.bar == 0.0)
+        match self.mode {
+            Mode::Search => self.calc.is_some() as usize + self.hits.len() + self.files.len(),
+            Mode::Clipboard => self.clips.len(),
+        }
     }
 
     fn row(&self, row: usize) -> Option<Row> {
-        let offset = self.calc.is_some() as usize;
-        if row < offset { Some(Row::Calc) } else { self.hits.get(row - offset).map(|hit| Row::Entry(hit.1 as usize)) }
+        if self.mode == Mode::Clipboard {
+            return self.clips.get(row).map(|clip| Row::Clip(*clip));
+        }
+        let Some(row) = row.checked_sub(self.calc.is_some() as usize) else { return Some(Row::Calc) };
+        // Apps and commands that match well, then files, then whatever else matches loosely.
+        let hit = |at: usize| self.hits.get(at).map(|hit| Row::Entry(hit.1 as usize));
+        match row.checked_sub(self.good) {
+            None => hit(row),
+            Some(file) if file < self.files.len() => Some(Row::File(file)),
+            Some(_) => hit(row - self.files.len()),
+        }
     }
 
-    /// Makes entry `i` ready to draw: its title laid out, and its icon if that is not the worker's job.
-    fn prepare(&mut self, i: usize, ui: &Ui) {
-        let entry = &self.index.entries[i];
-        if self.titles[i].is_none() {
-            self.titles[i] = Line::new(&entry.name, &ui.medium, TITLE_W);
-        }
-        if let (Kind::Command(command), None) = (&entry.kind, &self.icons[i]) {
-            self.icons[i] = glyph(command.symbol, 20.0, &NSColor::labelColor()).and_then(|symbol| centered(&symbol, ICON));
+    /// The farthest the list can be scrolled.
+    fn limit(&self) -> f32 {
+        self.rows().saturating_sub(ROWS) as f32 * ROW_H
+    }
+
+    /// Moves the list `dt` seconds closer to its target: fast at first, then easing in.
+    /// True once everything has come to rest.
+    fn step(&mut self, dt: f32) -> bool {
+        let gap = self.target - self.offset;
+        self.offset = if gap.abs() < 0.3 { self.target } else { self.offset + gap * (1.0 - (-dt / 0.055).exp()) };
+        let resting = self.offset == self.target && self.scrolled.is_none_or(|at| at.elapsed().as_secs_f32() > 0.8);
+        self.bar = if resting { (self.bar - dt / 0.25).max(0.0) } else { 1.0 };
+        resting && self.bar == 0.0
+    }
+
+    /// One step of the scroll animation per frame drawn, for as long as something moves.
+    /// At rest nothing asks for frames.
+    fn glide(&mut self, window: &mut Window) {
+        let Some(last) = self.ticked else { return };
+        // Frames come late now and then, so the step is as long as the time that really passed.
+        let done = self.step(last.elapsed().as_secs_f32().min(0.05));
+        self.ticked = (!done).then(Instant::now);
+        if !done {
+            window.request_animation_frame();
         }
     }
 
     /// A fixed image, made on first use.
-    fn art(&mut self, name: &'static str, make: impl FnOnce() -> Option<Image>) -> Option<&CGImage> {
-        self.art.entry(name).or_insert_with(make).as_deref()
+    fn art(&mut self, name: &'static str, make: impl FnOnce() -> Option<Sprite>) -> Option<Sprite> {
+        self.art.entry(name).or_insert_with(make).clone()
     }
-}
 
-fn label<'a>(labels: &'a mut HashMap<&'static str, Line>, text: &'static str, attrs: &Attrs) -> &'a Line {
-    labels.entry(text).or_insert_with(|| Line::new(text, attrs, W).expect("text layout"))
-}
-
-// AppKit calls back into this file (drawing, key handling), so AppKit objects
-// and model are kept apart: no model borrow is ever held across an AppKit call
-// that can re-enter.
-thread_local! {
-    static UI: OnceCell<Ui> = const { OnceCell::new() };
-    static MODEL: RefCell<Model> = RefCell::new(Model::new(Index::with(Vec::new())));
-    static FRAMES: RefCell<Frames> = const { RefCell::new(Frames { scale: 0.0, pool: Vec::new(), front: 0 }) };
-    static TIMER: RefCell<Option<(Retained<AnyObject>, Instant)>> = const { RefCell::new(None) }; // while the list glides: the timer, and its last tick
-}
-
-fn with_ui(f: impl FnOnce(&Ui)) {
-    UI.with(|ui| ui.get().map(f));
-}
-
-define_class!(
-    // SAFETY: NSPanel allows subclassing; Panel has no ivars and no Drop.
-    #[unsafe(super(NSPanel))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "VelaPanel"]
-    struct Panel;
-
-    impl Panel {
-        /// Borderless windows refuse key status unless told otherwise.
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn can_become_key(&self) -> bool {
-            true
+    /// Re-runs the search for the current query.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.asked += 1;
+        let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
+        match self.mode {
+            Mode::Search => {
+                self.index.search(&self.query, &mut self.hits);
+                // A good match has most of its letters in a row or at the start of words (see `fuzzy`):
+                // "einst" in "Systemeinstellungen" is one, "set" in "Screenshot" is not.
+                let enough = 24 * self.query.trim().len() as i32;
+                self.good = self.hits.iter().take_while(|hit| hit.0 >= enough).count();
+                // Shown the way numbers are written in the language in use: "1,5" everywhere but in English.
+                self.calc = calc::eval(&self.query).map(|result| if lang::code() == "en" { result } else { result.replace('.', ",") });
+                self.clips.clear();
+                // Until Spotlight answers, the files found for the query before stay, as far as they still match.
+                self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));
+                let files = std::mem::take(&mut self.files);
+                self.files = self.fresh(files);
+                self.look(cx);
+            }
+            Mode::Clipboard => {
+                (self.hits.clear(), self.files.clear(), self.calc = None, self.pending = false, self.good = 0);
+                let matches = |clip: &clipboard::Clip| {
+                    let start: String = clip.text.chars().take(2000).flat_map(char::to_lowercase).collect();
+                    words.iter().all(|word| start.contains(word))
+                };
+                self.clips = clipboard::with(|clips| clips.iter().enumerate().filter(|(_, clip)| matches(clip)).map(|(at, _)| at).collect());
+            }
         }
-
-        /// Clicking anywhere else dismisses the launcher.
-        #[unsafe(method(resignKeyWindow))]
-        fn resign_key(&self) {
-            let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
-            hide();
-        }
+        (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (0, 0.0, 0.0, 0.0, None, None); // no animation while typing
+        cx.notify();
     }
-);
 
-define_class!(
-    // SAFETY: NSView allows subclassing; Canvas has no ivars and no Drop.
-    #[unsafe(super(NSView))]
-    #[thread_kind = MainThreadOnly]
-    #[name = "VelaCanvas"]
-    struct Canvas;
+    /// Leaves out the files that are among the results already, because they were opened before.
+    fn fresh(&self, mut files: Vec<Found>) -> Vec<Found> {
+        files.retain(|file| !self.hits.iter().any(|hit| matches!(&self.index.entries[hit.1 as usize].kind, Kind::File(path) if *path == file.path)));
+        files
+    }
 
-    impl Canvas {
-        #[unsafe(method(isFlipped))]
-        fn is_flipped(&self) -> bool {
-            true
+    /// ↑ in the empty search field brings back what was searched for last, selected, so that
+    /// Return opens the same thing again and typing starts something new. ↑ again goes further back.
+    fn recall(&mut self, cx: &mut Context<Self>) -> bool {
+        let searched = self.index.searched();
+        let shown = searched.len().checked_sub(self.recalled).and_then(|at| searched.get(at));
+        if self.mode != Mode::Search || self.sel != 0 || !(self.query.is_empty() || self.recalled > 0 && shown == Some(&self.query)) {
+            return false;
         }
-
-        #[unsafe(method(acceptsFirstResponder))]
-        fn accepts_first_responder(&self) -> bool {
-            true
+        let back = if self.query.is_empty() { 1 } else { self.recalled + 1 };
+        if let Some(text) = searched.len().checked_sub(back).map(|at| searched[at].clone()) {
+            self.put(0..self.query.len(), &text, cx);
+            (self.recalled, self.anchor) = (back, 0);
         }
+        back > 1 || !self.query.is_empty() // at the oldest one, ↑ stays there
+    }
 
-        #[unsafe(method(wantsUpdateLayer))]
-        fn wants_update_layer(&self) -> bool {
-            true
+    /// Asks Spotlight for files that match the query. The answer comes later, from another thread.
+    fn look(&mut self, cx: &mut Context<Self>) {
+        let (asked, text) = (self.asked, self.query.clone());
+        self.pending = config::get().files && text.trim().len() >= 2;
+        if !self.pending {
+            return self.files.clear();
         }
-
-        /// Called instead of `drawRect:` whenever the view needs display.
-        #[unsafe(method(updateLayer))]
-        fn update_layer(&self) {
-            let scale = self.window().map_or(2.0, |window| window.backingScaleFactor());
-            FRAMES.with_borrow_mut(|frames| {
-                let frame = frames.render(scale, |context| with_ui(|ui| MODEL.with_borrow_mut(|m| draw(ui, m, context))));
-                // SAFETY: an IOSurface is a valid value for CALayer.contents.
-                unsafe {
-                    let layer: *mut AnyObject = msg_send![self, layer];
-                    let _: () = msg_send![layer, setContents: frame];
-                }
-            });
-        }
-
-        /// Light or dark mode changed: everything baked in the old colors is stale.
-        #[unsafe(method(viewDidChangeEffectiveAppearance))]
-        fn appearance_changed(&self) {
-            MODEL.with_borrow_mut(|m| {
-                for (icon, entry) in m.icons.iter_mut().zip(&m.index.entries) {
-                    if matches!(entry.kind, Kind::Command(_)) {
-                        *icon = None;
+        cx.spawn(async move |this, cx| {
+            // Not for every letter of a word typed quickly: only once the typing pauses.
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+            if this.update(cx, |this, _| this.asked != asked).unwrap_or(true) {
+                return;
+            }
+            let found = cx.background_executor().spawn(async move { files::search(&text) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.asked == asked {
+                    let found = this.fresh(found);
+                    // A selection further down stays on its row while the files above it change.
+                    let above = this.calc.is_some() as usize + this.good;
+                    if this.sel >= above + this.files.len() {
+                        this.sel = this.sel - this.files.len() + found.len();
                     }
+                    (this.files, this.pending) = (found, false);
+                    this.sel = this.sel.min(this.rows().saturating_sub(1));
+                    cx.notify();
+                    later(cx, settle);
                 }
-                m.art.clear();
             });
-            with_ui(|ui| tint(&ui.glass));
-            self.setNeedsDisplay(true);
-        }
+        })
+        .detach();
+    }
 
-        /// One step of the scroll animation, called by the timer once per screen refresh.
-        #[unsafe(method(tick:))]
-        fn tick(&self, timer: &AnyObject) {
-            // Timers fire late now and then, so the step is as long as the time that really passed.
-            let passed = TIMER.with_borrow_mut(|timer| timer.as_mut().map(|(_, last)| std::mem::replace(last, Instant::now()).elapsed().as_secs_f64()));
-            let (changed, done) = MODEL.with_borrow_mut(|m| m.step(passed.unwrap_or(0.0).min(0.05)));
-            if changed {
-                self.setNeedsDisplay(true);
-            }
-            if done {
-                let _: () = unsafe { msg_send![timer, invalidate] }; // nothing runs while nothing moves
-                TIMER.set(None);
-            }
-        }
+    /// Switches between searching and the clipboard history, with an empty query.
+    fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
+        self.query.clear();
+        self.stamps.clear(); // "today" may have become "yesterday"
+        self.refresh(cx);
+    }
 
-        #[unsafe(method(redraw))]
-        fn redraw(&self) {
-            self.setNeedsDisplay(true);
-        }
+    /// The selected part of the query.
+    fn selection(&self) -> Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
 
-        /// Keys go through the input system, which calls back into the
-        /// NSTextInputClient methods below; dead keys and input methods work.
-        #[unsafe(method(keyDown:))]
-        fn key_down(&self, event: &NSEvent) {
-            self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+    /// Puts the caret at `to`. With `select`, what lies between there and where the selection began is selected.
+    fn point(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
+        self.cursor = to;
+        if !select {
+            self.anchor = to;
         }
+        cx.notify();
+    }
 
-        /// Command shortcuts. There is no menu bar to provide them.
-        #[unsafe(method(performKeyEquivalent:))]
-        fn key_equivalent(&self, event: &NSEvent) -> bool {
-            let command = event.modifierFlags().contains(NSEventModifierFlags::Command);
-            let key = event.charactersIgnoringModifiers().map(|key| key.to_string()).unwrap_or_default();
-            match (command, key.as_str(), event.keyCode()) {
-                (true, "a", _) => {
-                    select(true);
-                    true
+    /// Replaces a part of the query with `text`, puts the caret after it and searches again.
+    fn put(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let text = typed(text);
+        self.query.replace_range(range.clone(), &text);
+        (self.cursor, self.anchor, self.marked) = (range.start + text.len(), range.start + text.len(), None);
+        self.refresh(cx);
+    }
+
+    /// The place one character before `at`, where a character is what a reader takes for one.
+    fn before(&self, at: usize) -> usize {
+        self.query.grapheme_indices(true).rev().find_map(|(start, _)| (start < at).then_some(start)).unwrap_or(0)
+    }
+
+    fn after(&self, at: usize) -> usize {
+        self.query.grapheme_indices(true).find_map(|(start, _)| (start > at).then_some(start)).unwrap_or(self.query.len())
+    }
+
+    /// The start of the word at or before `at`.
+    fn word_before(&self, at: usize) -> usize {
+        let head = self.query[..at].trim_end_matches(|c: char| !c.is_alphanumeric());
+        head.char_indices().rev().find(|(_, c)| !c.is_alphanumeric()).map_or(0, |(start, c)| start + c.len_utf8())
+    }
+
+    /// The end of the word at or after `at`.
+    fn word_after(&self, at: usize) -> usize {
+        let tail = &self.query[at..];
+        let word = tail.trim_start_matches(|c: char| !c.is_alphanumeric());
+        self.query.len() - word.len() + word.find(|c: char| !c.is_alphanumeric()).unwrap_or(word.len())
+    }
+
+    fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
+        self.sel = self.sel.saturating_add_signed(by).min(self.rows().saturating_sub(1));
+        // The selection moves at once; the list glides after it when it has left the view.
+        let (top, before) = (self.sel as f32 * ROW_H, self.target);
+        self.target = self.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, self.limit());
+        if self.target != before {
+            self.scrolled = Some(Instant::now());
+            self.ticked.get_or_insert_with(Instant::now);
+        }
+        cx.notify();
+    }
+
+    /// Before the window is shown: catches up with what happened while it was hidden.
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        if self.index.stale() {
+            self.load(Index::load(), cx); // an app was installed or removed
+        }
+        (self.hover, self.dragging) = (None, false);
+    }
+
+    /// After the window was hidden: back to an empty search, so the next show has nothing to do.
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.files.clear();
+        self.recalled = 0;
+        self.enter(Mode::Search, cx);
+    }
+
+    /// Runs the selected row, then gets out of the way.
+    fn activate(&mut self, cx: &mut Context<Self>) {
+        // A window shown nowhere, for a test or a picture, learns from a key press but opens and runs nothing.
+        let real = !native::UNSEEN.load(Ordering::Relaxed);
+        let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
+        match self.row(self.sel) {
+            Some(Row::Calc) => clipboard::copy(self.calc.as_deref().unwrap_or_default()),
+            Some(Row::Clip(at)) => {
+                clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
+                if access::allowed(access::KEYS) {
+                    // Once the launcher is gone and the app behind it has the keyboard again.
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(Duration::from_millis(80)).await;
+                        access::paste();
+                    })
+                    .detach();
                 }
-                (true, "c" | "x", _) => {
-                    let selected = MODEL.with_borrow(|m| m.all.then(|| m.query.clone()));
-                    if let Some(text) = selected {
-                        copy_text(&text);
-                        if key == "x" {
-                            edit(|_| ()); // replaces the selection with nothing
+            }
+            Some(Row::File(at)) => {
+                let path = self.files[at].path.clone();
+                open(&path);
+                // From now on it is one of the things Vela knows, like an app.
+                if self.index.opened(&path, &self.query) {
+                    self.icons.push(art::file_icon(&path, ICON as f64));
+                }
+            }
+            Some(Row::Entry(i)) => {
+                self.index.used(i, &self.query);
+                match &self.index.entries[i].kind {
+                    Kind::App(path) | Kind::File(path) => open(path),
+                    Kind::Pane { id, .. } => {
+                        let page = NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:{id}")));
+                        page.filter(|_| real).map(|page| NSWorkspace::sharedWorkspace().openURL(&page));
+                    }
+                    Kind::Command(command) => match &command.action {
+                        // A setting changes and the launcher stays, showing the new state.
+                        Action::Toggle(setting) => {
+                            settings::set(*setting, !settings::state(*setting), cx);
+                            return cx.notify();
                         }
-                    }
-                    true
+                        Action::Theme(theme) => {
+                            settings::set_theme(*theme, cx);
+                            return cx.notify();
+                        }
+                        Action::Shell(argv) if real => drop(std::process::Command::new(argv[0]).args(&argv[1..]).spawn()),
+                        Action::Shell(_) => {}
+                        Action::Settings => settings::open(cx),
+                        Action::Quit => cx.quit(),
+                        Action::Clipboard => return self.enter(Mode::Clipboard, cx), // stays open, showing the history
+                    },
                 }
-                (true, "v", _) => {
-                    // SAFETY: the pasteboard type constant is valid for the process lifetime.
-                    let text = NSPasteboard::generalPasteboard().stringForType(unsafe { NSPasteboardTypeString });
-                    edit(|query| query.extend(text.map(|t| t.to_string()).unwrap_or_default().chars().filter(|c| !c.is_control())));
-                    true
-                }
-                (true, _, 36) => {
-                    reveal();
-                    true
-                }
-                (true, ",", _) => {
-                    hide();
-                    settings::open();
-                    true
-                }
-                (true, "w", _) => {
-                    hide();
-                    true
-                }
-                _ => false,
             }
+            None => {}
         }
+        later(cx, hide);
+    }
 
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &NSEvent) {
-            if let Some(row) = self.row_at(event) {
-                MODEL.with_borrow_mut(|m| m.sel = row);
-                activate();
+    /// Shows the selected app or file in Finder.
+    fn reveal(&mut self, cx: &mut Context<Self>) {
+        let path = match self.row(self.sel) {
+            Some(Row::File(at)) => &self.files[at].path,
+            Some(Row::Entry(i)) => match &self.index.entries[i].kind {
+                Kind::App(path) | Kind::File(path) => path,
+                _ => return,
+            },
+            _ => return,
+        };
+        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(path))]));
+        later(cx, hide);
+    }
+
+    /// Keys that do something other than type. Whatever is left goes on to the
+    /// input system, which calls back into `EntityInputHandler` below; dead keys
+    /// and input methods work.
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
+        let (page, end, selected, select) = (ROWS as isize - 1, self.query.len(), self.selection(), held.shift);
+        match (held.platform, key) {
+            (true, "a") => {
+                self.anchor = 0;
+                self.point(end, true, cx);
             }
-        }
-
-        /// The pointer selects the row it moves onto. Resting on a row does
-        /// nothing, so the keyboard keeps control while the pointer just lies there.
-        #[unsafe(method(mouseMoved:))]
-        fn mouse_moved(&self, event: &NSEvent) {
-            let row = self.row_at(event);
-            let changed = MODEL.with_borrow_mut(|m| {
-                let entered = m.hover.is_some_and(|before| before != row);
-                m.hover = Some(row);
-                match row {
-                    Some(row) if entered && m.sel != row => {
-                        m.sel = row;
-                        true
-                    }
-                    _ => false,
+            (true, "c" | "x") if selected.is_empty() => {}
+            (true, "c" | "x") => {
+                clipboard::copy(&self.query[selected.clone()]);
+                if key == "x" {
+                    self.put(selected, "", cx);
                 }
-            });
-            if changed {
-                self.setNeedsDisplay(true);
             }
+            (true, "v") => {
+                let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+                self.put(selected, &text, cx);
+            }
+            (true, "enter") => self.reveal(cx),
+            (true, ",") => {
+                later(cx, hide);
+                settings::open(cx);
+            }
+            (true, "w") => later(cx, hide),
+            (true, "backspace") => self.put(0..selected.end, "", cx),
+            (true, "left") => self.point(0, select, cx),
+            (true, "right") => self.point(end, select, cx),
+            (true, _) => return,
+            (false, "down") => self.move_selection(1, cx),
+            (false, "up") if self.recall(cx) => {}
+            (false, "up") => self.move_selection(-1, cx),
+            (false, "tab") => self.move_selection(if held.shift { -1 } else { 1 }, cx),
+            (false, "n" | "p") if held.control => self.move_selection(if key == "n" { 1 } else { -1 }, cx),
+            (false, "pagedown") => self.move_selection(page, cx),
+            (false, "pageup") => self.move_selection(-page, cx),
+            (false, "left") if held.alt => self.point(self.word_before(self.cursor), select, cx),
+            (false, "right") if held.alt => self.point(self.word_after(self.cursor), select, cx),
+            // Without Shift, an arrow key puts the caret at that end of a selection.
+            (false, "left") => self.point(if select || selected.is_empty() { self.before(self.cursor) } else { selected.start }, select, cx),
+            (false, "right") => self.point(if select || selected.is_empty() { self.after(self.cursor) } else { selected.end }, select, cx),
+            (false, "home") => self.point(0, select, cx),
+            (false, "end") => self.point(end, select, cx),
+            (false, "a" | "e") if held.control => self.point(if key == "a" { 0 } else { end }, select, cx),
+            (false, "enter") => self.activate(cx),
+            (false, "escape") => later(cx, hide),
+            // Deleting in an empty clipboard search leads back to the normal one.
+            (false, "backspace") if end == 0 && self.mode == Mode::Clipboard => self.enter(Mode::Search, cx),
+            (false, "backspace" | "delete") if !selected.is_empty() => self.put(selected, "", cx),
+            (false, "backspace") => self.put(if held.alt { self.word_before(self.cursor) } else { self.before(self.cursor) }..self.cursor, "", cx),
+            (false, "delete") => self.put(self.cursor..if held.alt { self.word_after(self.cursor) } else { self.after(self.cursor) }, "", cx),
+            _ => return,
         }
+        cx.stop_propagation();
+        // GPUI would draw this at the next screen refresh and show it one refresh later.
+        // Drawn right away, it is on screen a frame sooner.
+        later(cx, flush);
+    }
 
-        #[unsafe(method(scrollWheel:))]
-        fn scroll_wheel(&self, event: &NSEvent) {
-            let (precise, delta) = (event.hasPreciseScrollingDeltas(), event.scrollingDeltaY());
-            MODEL.with_borrow_mut(|m| {
-                if precise {
-                    // A trackpad reports points and eases by itself: follow it exactly.
-                    m.target = (m.target - delta).clamp(0.0, m.limit());
-                    m.offset = m.target;
-                } else {
-                    // A wheel reports rows: glide there.
-                    m.target = (m.target - delta * ROW_H).clamp(0.0, m.limit());
-                }
-                // The selection stays among the rows that are fully in view.
-                let (first, end) = ((m.target / ROW_H).ceil() as usize, ((m.target + LIST_H) / ROW_H) as usize);
-                m.sel = m.sel.clamp(first, end.saturating_sub(1).max(first)).min(m.rows().saturating_sub(1));
-                m.scrolled = Some(Instant::now());
-            });
-            animate();
-            self.setNeedsDisplay(true);
+    /// The result row at `position` in the window.
+    fn row_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let y = f32::from(position.y) - LIST_Y;
+        (self.expanded() && (0.0..LIST_H).contains(&y)).then(|| ((y + self.offset) / ROW_H) as usize).filter(|row| *row < self.rows())
+    }
+
+    /// Where in the query the caret goes for a click at `position`.
+    fn place_at(&self, position: Point<Pixels>) -> usize {
+        let x = position.x - self.field.left() - px(ROOM - self.shift);
+        self.line.as_ref().map_or(0, |line| line.closest_index_for_x(x)).min(self.query.len())
+    }
+
+    /// The pointer selects the row it moves onto. Resting on a row does
+    /// nothing, so the keyboard keeps control while the pointer just lies there.
+    fn pointer(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging {
+            return self.point(self.place_at(event.position), true, cx);
+        }
+        let row = self.row_at(event.position);
+        let entered = self.hover.is_some_and(|before| before != row);
+        self.hover = Some(row);
+        if let Some(row) = row.filter(|row| entered && self.sel != *row) {
+            self.sel = row;
+            cx.notify();
         }
     }
 
-    unsafe impl NSObjectProtocol for Canvas {}
-
-    unsafe impl NSTextInputClient for Canvas {
-        #[unsafe(method(insertText:replacementRange:))]
-        fn insert_text(&self, text: &AnyObject, _replace: NSRange) {
-            let text = plain(text);
-            edit(|query| query.extend(text.chars().filter(|c| !c.is_control())));
-        }
-
-        #[unsafe(method(doCommandBySelector:))]
-        fn do_command(&self, command: Sel) {
-            let page = ROWS as isize - 1;
-            if command == sel!(moveDown:) || command == sel!(insertTab:) {
-                move_selection(1);
-            } else if command == sel!(moveUp:) || command == sel!(insertBacktab:) {
-                move_selection(-1);
-            } else if command == sel!(scrollPageDown:) || command == sel!(pageDown:) {
-                move_selection(page);
-            } else if command == sel!(scrollPageUp:) || command == sel!(pageUp:) {
-                move_selection(-page);
-            } else if command == sel!(selectAll:) {
-                select(true);
-            } else if [sel!(moveLeft:), sel!(moveRight:), sel!(moveToBeginningOfLine:), sel!(moveToEndOfLine:)].contains(&command) {
-                select(false); // the caret is always at the end
-            } else if command == sel!(insertNewline:) {
-                activate();
-            } else if command == sel!(cancelOperation:) {
-                hide();
-            } else if command == sel!(deleteBackward:) {
-                edit(|query| {
-                    query.pop();
-                });
-            } else if command == sel!(deleteWordBackward:) {
-                edit(|query| query.truncate(query.trim_end().rfind(' ').map_or(0, |space| space + 1)));
-            } else if command == sel!(deleteToBeginningOfLine:) {
-                edit(String::clear);
+    fn click(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.row_at(event.position) {
+            self.sel = row;
+            self.activate(cx);
+        } else if f32::from(event.position.y) < INPUT_H {
+            // In the search field: once puts the caret there, twice selects the word, three times everything.
+            let at = self.place_at(event.position);
+            match event.click_count {
+                1 => self.point(at, event.modifiers.shift, cx),
+                2 => (self.anchor, self.cursor) = (self.word_before(self.after(at).min(self.query.len())), self.word_after(at)),
+                _ => (self.anchor, self.cursor) = (0, self.query.len()),
             }
-        }
-
-        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
-        fn set_marked_text(&self, text: &AnyObject, _selected: NSRange, _replace: NSRange) {
-            MODEL.with_borrow_mut(|m| {
-                if std::mem::take(&mut m.all) {
-                    m.query.clear(); // the composition replaces the selection
-                }
-                m.marked = plain(text);
-            });
-            refresh();
-        }
-
-        #[unsafe(method(unmarkText))]
-        fn unmark_text(&self) {
-            if MODEL.with_borrow(|m| !m.marked.is_empty()) {
-                edit(|_| ()); // keeps what was composed so far
-            }
-        }
-
-        #[unsafe(method(selectedRange))]
-        fn selected_range(&self) -> NSRange {
-            MODEL.with_borrow(|m| match (m.query.encode_utf16().count(), m.all) {
-                (length, true) => NSRange::new(0, length),
-                (length, false) => NSRange::new(length, 0),
-            })
-        }
-
-        #[unsafe(method(markedRange))]
-        fn marked_range(&self) -> NSRange {
-            MODEL.with_borrow(|m| match m.marked.encode_utf16().count() {
-                0 => NSRange::new(NSNotFound as usize, 0),
-                length => NSRange::new(m.query.encode_utf16().count(), length),
-            })
-        }
-
-        #[unsafe(method(hasMarkedText))]
-        fn has_marked_text(&self) -> bool {
-            MODEL.with_borrow(|m| !m.marked.is_empty())
-        }
-
-        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
-        fn attributed_substring(&self, _range: NSRange, _actual: NSRangePointer) -> Option<Retained<NSAttributedString>> {
-            None
-        }
-
-        #[unsafe(method_id(validAttributesForMarkedText))]
-        fn valid_attributes(&self) -> Retained<NSArray<NSString>> {
-            NSArray::new()
-        }
-
-        /// Where an input method should put its candidate window: at the caret.
-        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
-        fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
-            let caret = NSRect::new(NSPoint::new(MODEL.with_borrow(|m| m.caret), (INPUT_H - CARET_H) / 2.0), NSSize::new(2.0, CARET_H));
-            let in_window = self.convertRect_toView(caret, None);
-            self.window().map_or(in_window, |window| window.convertRectToScreen(in_window))
-        }
-
-        #[unsafe(method(characterIndexForPoint:))]
-        fn character_index(&self, _point: NSPoint) -> usize {
-            NSNotFound as usize
+            self.dragging = event.click_count == 1;
+            cx.notify();
         }
     }
-);
 
-impl Canvas {
-    /// The result row under the pointer.
-    fn row_at(&self, event: &NSEvent) -> Option<usize> {
-        let y = self.convertPoint_fromView(event.locationInWindow(), None).y - LIST_Y;
-        MODEL.with_borrow(|m| (0.0..LIST_H).contains(&y).then(|| ((y + m.offset) / ROW_H) as usize).filter(|row| *row < m.rows()))
+    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.dragging = false;
+    }
+
+    fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event.delta {
+            // A trackpad reports points and eases by itself: follow it exactly.
+            ScrollDelta::Pixels(delta) => {
+                self.target = (self.target - f32::from(delta.y)).clamp(0.0, self.limit());
+                self.offset = self.target;
+            }
+            // A wheel reports rows: glide there.
+            ScrollDelta::Lines(delta) => self.target = (self.target - delta.y * ROW_H).clamp(0.0, self.limit()),
+        }
+        // The selection stays among the rows that are fully in view.
+        let (first, end) = ((self.target / ROW_H).ceil() as usize, ((self.target + LIST_H) / ROW_H) as usize);
+        self.sel = self.sel.clamp(first, end.saturating_sub(1).max(first)).min(self.rows().saturating_sub(1));
+        self.scrolled = Some(Instant::now());
+        self.ticked.get_or_insert_with(Instant::now);
+        cx.notify();
+    }
+
+    /// The search field: the query with its caret and selection, or a hint at what to type.
+    /// A query longer than the field moves so that the caret stays in view.
+    fn input(&self, colors: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let entity = cx.entity();
+        let (primary, quiet, accent) = (colors.primary, colors.quiet, self.accent);
+        let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
+            let this = entity.read(cx);
+            let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
+            let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
+            let line = if empty {
+                let hint: SharedString = if this.mode == Mode::Clipboard { t("Search clipboard history") } else { t("Search apps and files, or calculate") }.into();
+                window.text_system().shape_line(hint.clone(), px(TEXT_SIZE), &[run(hint.len(), quiet, None)], None)
+            } else {
+                // A composition is underlined until the input method is done with it.
+                let composing = UnderlineStyle { thickness: px(1.0), color: Some(primary), wavy: false };
+                let marked = marked.unwrap_or(0..0);
+                let runs = [run(marked.start, primary, None), run(marked.len(), primary, Some(composing)), run(this.query.len() - marked.end, primary, None)];
+                let runs: Vec<TextRun> = runs.into_iter().filter(|run| run.len > 0).collect();
+                window.text_system().shape_line(this.query.clone().into(), px(TEXT_SIZE), &runs, None)
+            };
+            let x = |at: usize| if empty { 0.0 } else { f32::from(line.x_for_index(at)) };
+            let (room, width, caret) = (f32::from(bounds.size.width) - 2.0 * ROOM, if empty { 0.0 } else { f32::from(line.width) }, x(cursor));
+            let shift = this.shift.clamp((caret - room).max(0.0), caret.max(0.0)).min((width - room).max(0.0));
+            let left = bounds.left() + px(ROOM - shift);
+            let top = bounds.top() + (bounds.size.height - px(CARET_H)) / 2.0;
+            let caret = Bounds::new(point(left + px(caret - 1.0), top), size(px(2.0), px(CARET_H)));
+            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if !selected.is_empty() {
+                    let chosen = Bounds::new(point(left + px(x(selected.start)), top), size(px(x(selected.end) - x(selected.start)), px(CARET_H)));
+                    window.paint_quad(fill(chosen, accent.opacity(0.35)));
+                }
+                let _ = line.paint(point(left, bounds.top()), bounds.size.height, window, cx);
+                if selected.is_empty() {
+                    window.paint_quad(fill(caret, accent));
+                }
+            });
+            entity.update(cx, |this, _| (this.caret, this.field, this.shift, this.line) = (caret, bounds, shift, (!empty).then_some(line)));
+        };
+        canvas(|_, _, _| (), paint).absolute().top_0().left(px(TEXT_X - ROOM)).w(px(W - TEXT_X - 16.0 + ROOM)).h(px(INPUT_H))
+    }
+
+    fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
+        let (selected, dark) = (row == self.sel, self.dark);
+        let glyph = move |name: &str| art::glyph(name, 20.0, ICON as f64, dark, 0.85);
+        let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match self.row(row) {
+            Some(Row::Entry(i)) => {
+                let entry = &self.index.entries[i];
+                if let (Kind::Command(command), None) = (&entry.kind, &self.icons[i]) {
+                    self.icons[i] = if command.symbol.is_empty() { art::mark_sprite(ICON as f64 * 0.7, dark, 0.85) } else { glyph(command.symbol) };
+                }
+                let detail: SharedString = match &entry.kind {
+                    Kind::App(_) => t("Application").into(),
+                    Kind::File(path) => brief(&files::folder(path)).into(),
+                    Kind::Pane { .. } => self.index.system.clone().into(),
+                    // A setting says how it stands.
+                    Kind::Command(command) => match command.action {
+                        Action::Toggle(setting) => if settings::state(setting) { t("On") } else { t("Off") }.into(),
+                        Action::Theme(theme) => if config::get().theme == theme { "✓" } else { "" }.into(),
+                        _ => t("Command").into(),
+                    },
+                };
+                (entry.name.clone().into(), detail, self.icons[i].clone())
+            }
+            Some(Row::File(at)) => {
+                let file = &self.files[at];
+                let icon = self.kinds.entry(file.kind.clone()).or_insert_with(|| art::type_icon(&file.kind, ICON as f64)).clone();
+                (file.name.clone().into(), brief(&file.folder).into(), icon)
+            }
+            Some(Row::Clip(at)) => {
+                let (line, time) = clipboard::with(|clips| clips.get(at).map_or_else(Default::default, |clip| (clip.line(), clip.time)));
+                let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
+                (line.into(), stamp, self.art("clip", || glyph("doc.on.clipboard")))
+            }
+            _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || glyph("equal.circle"))),
+        };
+        div()
+            .absolute()
+            .top(px(y))
+            .left(px(PAD))
+            .w(px(W - 2.0 * PAD))
+            .h(px(ROW_H))
+            .flex()
+            .items_center()
+            .rounded(px(8.0))
+            .when(selected, |row| row.bg(colors.faint))
+            .child(div().ml(px(12.0)).size(px(ICON)).flex_none().flex().items_center().justify_center().children(icon.map(|icon| img(icon))))
+            .child(div().ml(px(12.0)).flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).child(title))
+            .child(div().ml(px(12.0)).mr(px(14.0)).flex_none().max_w(px(330.0)).truncate().text_size(px(12.0)).text_color(if selected { colors.secondary } else { colors.quiet }).child(detail))
+    }
+
+    /// The bar at the bottom: what the keys do with the selected row.
+    fn footer(&mut self, colors: &Palette) -> Div {
+        let (action, finder) = match self.row(self.sel) {
+            Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("Paste"), false),
+            Some(Row::Calc | Row::Clip(_)) => (t("Copy"), false),
+            Some(Row::File(_)) => (t("Open"), true),
+            Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::App(_) | Kind::File(_)) => (t("Open"), true),
+            Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::Pane { .. }) => (t("Open"), false),
+            Some(Row::Entry(_)) => (t("Run"), false),
+            None => ("", false),
+        };
+        let hints: [(&'static str, &[&'static str]); 3] = [(action, &["↵"]), (if finder { t("Show in Finder") } else { "" }, &["⌘", "↵"]), (t("Settings"), &["⌘", ","])];
+        let mut bar = div()
+            .absolute()
+            .bottom(px(1.0)) // inside the window's rim
+            .left(px(1.0))
+            .right(px(1.0))
+            .h(px(FOOTER_H))
+            .flex()
+            .items_center()
+            .rounded_b(px(RADIUS - 1.0))
+            .bg(colors.faint.opacity(0.04))
+            .border_t_1()
+            .border_color(colors.line)
+            .text_size(px(12.0))
+            .text_color(colors.secondary)
+            .child(div().ml(px(18.0)).child(if self.mode == Mode::Clipboard { t("Clipboard History") } else { "" }))
+            .child(div().flex_1());
+        for (text, keys) in hints.into_iter().filter(|hint| !hint.0.is_empty()) {
+            bar = bar.child(div().ml(px(18.0)).child(text));
+            for (i, key) in keys.iter().enumerate() {
+                let gap = if i == 0 { 7.0 } else { 3.0 };
+                bar = bar.child(div().ml(px(gap)).size(px(20.0)).flex_none().rounded(px(5.0)).bg(colors.faint).flex().items_center().justify_center().child(*key));
+            }
+        }
+        bar.child(div().w(px(14.0)).flex_none())
     }
 }
 
-/// The text of an NSString or NSAttributedString, which is what input methods send.
-fn plain(text: &AnyObject) -> String {
-    match text.downcast_ref::<NSAttributedString>() {
-        Some(attributed) => attributed.string().to_string(),
-        None => text.downcast_ref::<NSString>().map(|s| s.to_string()).unwrap_or_default(),
+/// Byte offset in `text` of the UTF-16 offset `at`, which is how the system counts.
+fn byte(text: &str, at: usize) -> usize {
+    let mut units = 0;
+    for (i, c) in text.char_indices() {
+        if units >= at {
+            return i;
+        }
+        units += c.len_utf16();
     }
+    text.len()
+}
+
+fn utf16(text: &str, range: &Range<usize>) -> Range<usize> {
+    text[..range.start].encode_utf16().count()..text[..range.end].encode_utf16().count()
+}
+
+/// What the system's input machinery (key presses, dead keys, input methods) asks and tells the search field.
+impl EntityInputHandler for Launcher {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        let range = byte(&self.query, range.start)..byte(&self.query, range.end);
+        *adjusted = Some(utf16(&self.query, &range));
+        Some(self.query[range].to_string())
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        Some(UTF16Selection { range: utf16(&self.query, &self.selection()), reversed: self.cursor < self.anchor })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|marked| utf16(&self.query, marked))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.marked = None; // what was composed so far stays
+    }
+
+    /// Typing: `text` replaces the range the system names, or else the composition, or else the selection.
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        let range = range.map(|range| byte(&self.query, range.start)..byte(&self.query, range.end)).or(self.marked.clone()).unwrap_or(self.selection());
+        self.put(range, text, cx);
+        later(cx, flush); // see `key`
+    }
+
+    /// An input method shows what it has composed so far.
+    fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
+        let range = range.map(|range| byte(&self.query, range.start)..byte(&self.query, range.end)).or(self.marked.clone()).unwrap_or(self.selection());
+        let (text, start) = (typed(text), range.start);
+        self.query.replace_range(range, &text);
+        self.marked = (!text.is_empty()).then(|| start..start + text.len());
+        let selected = selected.map_or(text.len()..text.len(), |selected| byte(&text, selected.start)..byte(&text, selected.end));
+        (self.anchor, self.cursor) = (start + selected.start, start + selected.end);
+        self.refresh(cx);
+        later(cx, flush);
+    }
+
+    /// Where an input method should put its candidate window: at the caret.
+    fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        Some(self.caret)
+    }
+
+    fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(utf16(&self.query, &(0..self.place_at(point))).end)
+    }
+}
+
+impl Render for Launcher {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.glide(window);
+        let (colors, dark) = (palette(self.dark), self.dark);
+        let lens = if self.mode == Mode::Clipboard {
+            self.art("clipboard", || art::glyph("doc.on.clipboard", 17.0, 28.0, dark, 0.55))
+        } else {
+            self.art("magnifier", || art::glyph("magnifyingglass", 18.0, 28.0, dark, 0.55))
+        };
+        let root = div()
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .bg(colors.window)
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(colors.line)
+            .text_color(colors.primary)
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(Self::pointer))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
+            .on_scroll_wheel(cx.listener(Self::wheel))
+            .child(div().absolute().top(px((INPUT_H - 28.0) / 2.0)).left(px(16.0)).size(px(28.0)).children(lens.map(|lens| img(lens).size(px(28.0)))))
+            .child(self.input(&colors, cx));
+        if !self.expanded() {
+            return root;
+        }
+        // The list, scrolled by whole pixels and cut off at its edges.
+        let offset = (self.offset * 2.0).round() / 2.0;
+        let mut list = div().absolute().top(px(LIST_Y)).left_0().w_full().h(px(LIST_H)).overflow_hidden();
+        for row in (offset / ROW_H) as usize..self.rows() {
+            let y = row as f32 * ROW_H - offset;
+            if y >= LIST_H {
+                break;
+            }
+            list = list.child(self.result(row, y, &colors));
+        }
+        if self.rows() == 0 && !self.pending {
+            let nothing = self.art("nothing", || art::glyph("magnifyingglass", 30.0, 48.0, dark, 0.25));
+            list = list
+                .child(div().absolute().top(px(LIST_H * 0.4 - 48.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
+                .child(div().absolute().top(px(LIST_H * 0.4 + 6.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("No results")));
+        }
+        if self.bar > 0.0 && self.rows() > ROWS {
+            // Where the visible rows are in the whole list. Only drawn while scrolling.
+            let length = (LIST_H * ROWS as f32 / self.rows() as f32).max(24.0);
+            let start = (LIST_H - length) * offset / self.limit();
+            list = list.child(div().absolute().top(px(start)).left(px(W - 6.0)).w(px(3.0)).h(px(length)).rounded(px(1.5)).bg(colors.primary.opacity(0.3 * self.bar)));
+        }
+        root.child(div().absolute().top(px(INPUT_H)).left(px(1.0)).right(px(1.0)).h(px(1.0)).bg(colors.line)).child(list).child(self.footer(&colors))
+    }
+}
+
+/// What the functions below work on: the launcher's window, in GPUI's terms and in AppKit's.
+struct Stage {
+    cx: AsyncApp,
+    launcher: WindowHandle<Launcher>,
+    native: Native,
+}
+
+thread_local! {
+    static STAGE: OnceCell<Stage> = const { OnceCell::new() };
+}
+
+fn with_stage<R>(f: impl FnOnce(&Stage) -> R) -> Option<R> {
+    STAGE.with(|stage| stage.get().map(f))
+}
+
+/// Runs `f` on the launcher. Like everything below, not to be called from inside GPUI.
+fn update<R>(f: impl FnOnce(&mut Launcher, &mut Window, &mut Context<Launcher>) -> R) -> Option<R> {
+    with_stage(|stage| stage.cx.update(|cx| stage.launcher.update(cx, f).ok()).ok().flatten()).flatten()
+}
+
+/// Runs `f` on the application from outside GPUI: from a menu item or the hotkey.
+pub fn with_app(f: impl FnOnce(&mut App)) {
+    with_stage(|stage| stage.cx.update(f).ok());
 }
 
 /// Builds the (hidden) window. Everything is created up front so that showing
 /// it later is only an order-front. `index` is scanned on another thread
-/// meanwhile and collected at the end.
-pub fn init(mtm: MainThreadMarker, index: std::thread::JoinHandle<Index>) {
-    let frame = NSRect::new(NSPoint::ZERO, NSSize::new(W, H));
-    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-    let panel: Retained<Panel> = unsafe {
-        msg_send![Panel::alloc(mtm), initWithContentRect: frame, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false]
+/// meanwhile and collected here.
+pub fn init(cx: &mut App, index: std::thread::JoinHandle<Index>) -> Option<WindowHandle<Launcher>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.0), px(0.0)), size(px(W), px(H))))),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp, // a panel that takes the keyboard without activating the app
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent, // around the rounded corners
+        ..Default::default()
     };
-    panel.setLevel(NSPopUpMenuWindowLevel);
-    panel.setCollectionBehavior(NSWindowCollectionBehavior::CanJoinAllSpaces | NSWindowCollectionBehavior::FullScreenAuxiliary);
-    panel.setOpaque(false);
-    panel.setBackgroundColor(Some(&NSColor::clearColor()));
-    panel.setHasShadow(true);
-    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
-    panel.setAcceptsMouseMovedEvents(true);
-    unsafe { panel.setReleasedWhenClosed(false) };
-
-    let glass = backdrop(mtm, frame, RADIUS);
-
-    // The canvas lies on top of the glass, not inside it: views inside a visual effect view
-    // get its "vibrant" appearance, whose colors are too faint when drawn without vibrancy.
-    let canvas: Retained<Canvas> = unsafe { msg_send![Canvas::alloc(mtm), initWithFrame: frame] };
-    let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    content.setWantsLayer(true);
-    // SAFETY: CALayer properties, set with the types they are declared with.
-    unsafe {
-        // Rounds everything, including the shape the window's shadow is cast from.
-        let layer: Option<Retained<AnyObject>> = msg_send![&content, layer];
-        if let Some(layer) = layer {
-            let _: () = msg_send![&layer, setCornerRadius: RADIUS];
-            let _: () = msg_send![&layer, setMasksToBounds: true];
-        }
-    }
-    content.addSubview(&glass);
-    content.addSubview(&canvas);
-    panel.setContentView(Some(&content));
-    panel.makeFirstResponder(Some(&canvas));
-
-    // SAFETY: the font weight constants are valid for the process lifetime.
-    let (regular, medium) = unsafe { (NSFontWeightRegular, NSFontWeightMedium) };
-    let ui = Ui { mtm, panel, canvas, glass, large: font(22.0, regular), medium: font(15.0, medium), small: font(12.0, regular) };
-    UI.with(|cell| cell.set(ui).ok());
-    theme();
-    with_ui(|ui| tint(&ui.glass));
-    MODEL.set(Model::new(index.join().unwrap_or_else(|_| Index::load())));
-    refresh();
+    let index = index.join().unwrap_or_else(|_| Index::load());
+    cx.open_window(options, |window, cx| cx.new(|cx| Launcher::new(index, window, cx))).ok()
 }
 
-/// A translucent background for a window: Liquid Glass where the system has it
-/// (macOS 26 and later), frosted glass elsewhere. A `radius` rounds its corners.
-pub fn backdrop(mtm: MainThreadMarker, frame: NSRect, radius: f64) -> Retained<NSView> {
-    if let Some(class) = AnyClass::get(c"NSGlassEffectView") {
-        // SAFETY: an NSView subclass, with its corner radius as a CGFloat.
-        return unsafe {
-            let glass: Allocated<NSView> = msg_send![class, alloc];
-            let glass: Retained<NSView> = msg_send![glass, initWithFrame: frame];
-            let _: () = msg_send![&glass, setCornerRadius: radius];
-            glass
-        };
-    }
-    let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
-    glass.setMaterial(NSVisualEffectMaterial::Popover);
-    glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    glass.setState(NSVisualEffectState::Active);
-    glass.setWantsLayer(true);
-    // SAFETY: CALayer properties, set with the types they are declared with.
-    unsafe {
-        let layer: Option<Retained<AnyObject>> = msg_send![&glass, layer];
-        if let Some(layer) = layer.filter(|_| radius > 0.0) {
-            let _: () = msg_send![&layer, setCornerRadius: radius];
-            let _: () = msg_send![&layer, setMasksToBounds: true];
-            // A hairline that sets the window off against any background, light or dark.
-            let edge: *const CGColor = msg_send![&NSColor::colorWithWhite_alpha(0.5, 0.35), CGColor];
-            let _: () = msg_send![&layer, setBorderColor: edge];
-            let _: () = msg_send![&layer, setBorderWidth: 0.5f64];
-        }
-    }
-    Retained::into_super(glass)
-}
-
-/// Tints Liquid Glass so that text stays readable on it: nearly black in dark
-/// mode, white in light mode. Frosted glass does that by itself.
-pub fn tint(glass: &NSView) {
-    // SAFETY: the appearance names are valid for the process lifetime, and the tint of an NSGlassEffectView is an NSColor.
-    unsafe {
-        if msg_send![glass, respondsToSelector: sel!(setTintColor:)] {
-            let names = NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]);
-            // Glass picks its own appearance from what lies behind it, so the view around it is asked.
-            let around = glass.superview();
-            let appearance = around.as_deref().unwrap_or(glass).effectiveAppearance();
-            let dark = appearance.bestMatchFromAppearancesWithNames(&names).is_some_and(|name| &*name == NSAppearanceNameDarkAqua);
-            let tint = if dark { NSColor::colorWithWhite_alpha(0.06, 0.5) } else { NSColor::colorWithWhite_alpha(1.0, 0.45) };
-            let _: () = msg_send![glass, setTintColor: &*tint];
-        }
-    }
-}
-
-/// Vela's icon: the mark in white on a rounded square that runs from deep blue up to cyan.
-pub fn icon(side: f64) -> Option<Image> {
-    bake(side, side, |_| {
-        let margin = side * 0.1; // macOS icons leave this much room around their shape
-        let body = NSRect::new(NSPoint::new(margin, margin), NSSize::new(side - 2.0 * margin, side - 2.0 * margin));
-        let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, body.size.width * 0.225, body.size.width * 0.225);
-        let (deep, bright) = (NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.13, 0.42, 1.0), NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.66, 0.90, 1.0));
-        // SAFETY: NSGradient's initializer and drawing method, with two colors, a path and an angle in degrees.
-        unsafe {
-            let gradient: Allocated<AnyObject> = msg_send![class!(NSGradient), alloc];
-            let gradient: Option<Retained<AnyObject>> = msg_send![gradient, initWithStartingColor: &*deep, endingColor: &*bright];
-            if let Some(gradient) = gradient {
-                let _: () = msg_send![&gradient, drawInBezierPath: &*shape, angle: 90.0f64];
-            }
-        }
-        NSColor::whiteColor().setFill();
-        let sail = body.size.width * 0.62;
-        mark(NSPoint::new(margin + (body.size.width - sail) / 2.0, margin + (body.size.width - sail) / 2.0), sail);
-    })
-}
-
-/// The mark alone, as an image that takes the color of wherever it is shown.
-pub fn mark_image(side: f64) -> Option<Retained<NSImage>> {
-    let image = picture(bake(side, side, |_| {
-        NSColor::blackColor().setFill();
-        mark(NSPoint::ZERO, side);
-    })?, side);
-    image.setTemplate(true);
-    Some(image)
-}
-
-/// An image of `side` points for AppKit to show.
-pub fn picture(image: Image, side: f64) -> Retained<NSImage> {
-    NSImage::initWithCGImage_size(NSImage::alloc(), &image, NSSize::new(side, side))
-}
-
-/// Starts the timer that moves the list to where it should be, one step per
-/// screen refresh. It exists only while something moves: at rest Vela has no timer of any kind.
-fn animate() {
-    with_ui(|ui| {
-        TIMER.with_borrow_mut(|timer| {
-            timer.get_or_insert_with(|| {
-                let rate = ui.panel.screen().map_or(60, |screen| screen.maximumFramesPerSecond()).max(30) as f64;
-                // SAFETY: a repeating NSTimer that calls `tick:` on the canvas, scheduled on the main run loop.
-                let timer: Retained<AnyObject> = unsafe {
-                    msg_send![class!(NSTimer), timerWithTimeInterval: 1.0 / rate, target: &*ui.canvas, selector: sel!(tick:), userInfo: std::ptr::null::<AnyObject>(), repeats: true]
-                };
-                let main: Retained<AnyObject> = unsafe { msg_send![class!(NSRunLoop), mainRunLoop] };
-                let _: () = unsafe { msg_send![&main, addTimer: &*timer, forMode: ns_string!("kCFRunLoopCommonModes")] };
-                (timer, Instant::now())
-            });
-        });
-    });
-}
-
-/// Applies the light, dark or automatic appearance from the settings to every window.
-pub fn theme() {
-    with_ui(|ui| {
-        // SAFETY: the appearance name constants are valid for the process lifetime.
-        let name = match config::get().theme {
-            1 => Some(unsafe { NSAppearanceNameAqua }),
-            2 => Some(unsafe { NSAppearanceNameDarkAqua }),
-            _ => None,
-        };
-        NSApplication::sharedApplication(ui.mtm).setAppearance(name.and_then(NSAppearance::appearanceNamed).as_deref());
-    });
+/// Makes the window GPUI built into the launcher's panel: no title bar, rounded, above everything.
+pub fn adopt(cx: &mut AsyncApp, launcher: WindowHandle<Launcher>) -> Option<()> {
+    let view = launcher.update(cx, |_, window, _| native::view(window)).ok()??;
+    let window = view.window()?;
+    window.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel);
+    window.setLevel(NSPopUpMenuWindowLevel);
+    window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    window.setAcceptsMouseMovedEvents(true);
+    window.makeFirstResponder(Some(&view));
+    let native = native::adopt(view, RADIUS as f64)?;
+    STAGE.with(|stage| stage.set(Stage { cx: cx.clone(), launcher, native }).ok())
 }
 
 /// Scans the apps again and starts over, after a setting that shapes the results changed.
-pub fn reload() {
-    MODEL.set(Model::new(Index::load()));
-    refresh();
+pub fn reload(cx: &mut App) {
+    later(cx, || {
+        update(|this, _, cx| this.load(Index::load(), cx));
+        settle();
+    });
+}
+
+/// Draws the launcher again after a setting that changes its looks.
+pub fn redraw(cx: &mut App) {
+    later(cx, || {
+        update(|_, _, cx| cx.notify());
+        settle();
+    });
+}
+
+/// Draws the window now if it is hidden, so that showing it later has nothing left to draw.
+/// GPUI itself only draws windows that can be seen.
+fn settle() {
+    if with_stage(|stage| !stage.native.window.occlusionState().contains(NSWindowOcclusionState::Visible)).unwrap_or(false) {
+        flush();
+    }
 }
 
 /// Does right after launch what would otherwise make the first keystrokes
 /// and the first few frames slow. Everything here also happens on demand.
 pub fn warm() {
-    with_ui(|ui| {
-        FRAMES.with_borrow_mut(|frames| frames.reserve(ui.panel.backingScaleFactor()));
-        // SAFETY: colors resolve against the "current" appearance, which outside of drawing
-        // need not be the window's; the selector is checked because it is deprecated.
-        unsafe {
-            if msg_send![class!(NSAppearance), respondsToSelector: sel!(setCurrentAppearance:)] {
-                let appearance: Retained<NSAppearance> = msg_send![&ui.canvas, effectiveAppearance];
-                let _: () = msg_send![class!(NSAppearance), setCurrentAppearance: &*appearance];
-                MODEL.with_borrow_mut(|m| {
-                    (0..m.index.entries.len()).for_each(|i| m.prepare(i, ui));
-                    for (action, finder) in [(t("Open"), true), (t("Run"), false), (t("Copy"), false), ("", false)] {
-                        m.art(action, || footer(ui, action, finder));
-                    }
-                    for (text, attrs) in [(t("Application"), &ui.small), (t("Command"), &ui.small), (t("Calculator"), &ui.small), (t("No results"), &ui.medium)] {
-                        label(&mut m.labels, text, attrs);
-                    }
-                });
-            }
-        }
+    flush();
+    // The first results: laying out and drawing the list, and the window at its full height.
+    update(|this, _, cx| this.put(0..0, "a", cx));
+    flush();
+    with_stage(|stage| {
         // The first key event through the input system loads keyboard layouts
         // and input methods. Escape is safe to send: it hides a hidden window.
-        let none = ns_string!("");
-        let escape = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0, ui.panel.windowNumber(), None, none, none, false, 53,
-        );
-        escape.map(|escape| ui.canvas.interpretKeyEvents(&NSArray::from_retained_slice(&[escape])));
-    });
-}
-
-/// Applies a change to the query (ending any composition) and searches again.
-/// A selected query is replaced by whatever the change puts in.
-fn edit(change: impl FnOnce(&mut String)) {
-    MODEL.with_borrow_mut(|m| {
-        if std::mem::take(&mut m.all) {
-            m.query.clear();
-        }
-        let composed = std::mem::take(&mut m.marked);
-        m.query.push_str(&composed);
-        change(&mut m.query);
-    });
-    refresh();
-}
-
-/// Selects the whole query, or nothing.
-fn select(all: bool) {
-    MODEL.with_borrow_mut(|m| m.all = all && !m.query.is_empty() && m.marked.is_empty());
-    with_ui(|ui| ui.canvas.setNeedsDisplay(true));
-}
-
-fn copy_text(text: &str) {
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
-    // SAFETY: the pasteboard type constant is valid for the process lifetime.
-    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
-}
-
-/// Re-runs the search for the current query.
-fn refresh() {
-    MODEL.with_borrow_mut(|m| {
-        m.index.search(&m.query, &mut m.hits);
-        m.calc = calc::eval(&m.query);
-        (m.sel, m.offset, m.target, m.bar, m.scrolled) = (0, 0.0, 0.0, 0.0, None); // no animation while typing
-    });
-    with_ui(|ui| ui.canvas.setNeedsDisplay(true));
-}
-
-fn move_selection(by: isize) {
-    let scrolls = MODEL.with_borrow_mut(|m| {
-        m.sel = m.sel.saturating_add_signed(by).min(m.rows().saturating_sub(1));
-        // The selection moves at once; the list glides after it when it has left the view.
-        let (top, before) = (m.sel as f64 * ROW_H, m.target);
-        m.target = m.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, m.limit());
-        if m.target != before {
-            m.scrolled = Some(Instant::now());
-        }
-        m.target != before
-    });
-    if scrolls {
-        animate();
-    }
-    with_ui(|ui| ui.canvas.setNeedsDisplay(true));
-}
-
-/// The bar at the bottom: the name on the left, what the keys do on the right.
-/// `action` is what Return does with the selected row, if there is one.
-fn footer(ui: &Ui, action: &'static str, finder: bool) -> Option<Image> {
-    let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
-    let hints: [(&str, &[&str]); 3] =
-        [(action, &["↵"]), (if finder { t("Show in Finder") } else { "" }, &["⌘", "↵"]), (t("Settings"), &["⌘", ","])];
-    bake(W, FOOTER_H, |context| {
-        // A band a shade darker than the glass.
-        NSColor::blackColor().colorWithAlphaComponent(0.1).setFill();
-        NSBezierPath::fillRect(NSRect::new(NSPoint::ZERO, NSSize::new(W, FOOTER_H)));
-        NSColor::separatorColor().setFill();
-        NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, FOOTER_H - 1.0), NSSize::new(W, 1.0)));
-
-        secondary.setFill();
-        mark(NSPoint::new(18.0, (FOOTER_H - 15.0) / 2.0), 15.0);
-        // SAFETY: the font weight constant is valid for the process lifetime.
-        if let Some(name) = Line::new("Vela", &font(12.0, unsafe { NSFontWeightMedium }), W) {
-            put(context, &name, &secondary, 40.0, 0.0, FOOTER_H);
-        }
-        // Laid out from the right edge leftward.
-        let mut x = W - 14.0;
-        for (text, keys) in hints.iter().rev().filter(|hint| !hint.0.is_empty()) {
-            for key in keys.iter().rev() {
-                x -= 20.0;
-                primary.colorWithAlphaComponent(0.1).setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(x, (FOOTER_H - 20.0) / 2.0), NSSize::new(20.0, 20.0)), 6.0, 6.0)
-                    .fill();
-                if let Some(key) = Line::new(key, &ui.small, W) {
-                    put(context, &key, &secondary, x + (20.0 - key.width) / 2.0, 0.0, FOOTER_H);
-                }
-                x -= 3.0;
-            }
-            if let Some(text) = Line::new(text, &ui.small, W) {
-                x -= 4.0 + text.width;
-                put(context, &text, &secondary, x, 0.0, FOOTER_H);
-            }
-            x -= 18.0;
-        }
-    })
-}
-
-/// Draws one frame. Layout is written top-down (`y` grows downward) and
-/// converted here, because the bitmap's origin is at the bottom left.
-fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
-    while let Ok((i, Icon(image))) = m.rendered.try_recv() {
-        m.icons[i] = Some(image);
-    }
-    let rect = |x: f64, y: f64, width: f64, height: f64| NSRect::new(NSPoint::new(x, H - y - height), NSSize::new(width, height));
-    let fill = |color: &NSColor, area: NSRect| {
-        color.setFill();
-        NSBezierPath::fillRect(area);
-    };
-    // Draws an image where nothing has been drawn yet: a copy, which is several times faster than blending.
-    let copy = |area: NSRect, image: Option<&CGImage>| {
-        CGContext::set_blend_mode(Some(context), CGBlendMode::Copy);
-        CGContext::draw_image(Some(context), area, image);
-        CGContext::set_blend_mode(Some(context), CGBlendMode::Normal);
-    };
-    // Draws a line from `x`, centered vertically in the band of `height` below `y`.
-    let text = |line: &Line, color: &NSColor, x: f64, y: f64, height: f64| put(context, line, color, x, H - y - height, height);
-    let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
-    let quiet = primary.colorWithAlphaComponent(0.4); // for what need not be read: the placeholder, the kind of a row
-
-    // The query, with the end of a long one kept in view.
-    let shown = format!("{}{}", m.query, m.marked);
-    let line = Line::new(&shown, &ui.large, f64::MAX);
-    let end = line.as_ref().map_or(0.0, |line| line.width);
-    let typed = if m.marked.is_empty() { end } else { Line::new(&m.query, &ui.large, f64::MAX).map_or(0.0, |line| line.width) };
-    let shift = (W - TEXT_X - 24.0 - end).min(0.0);
-    if m.all {
-        fill(&NSColor::selectedTextBackgroundColor(), rect(TEXT_X + shift - 1.0, (INPUT_H - CARET_H) / 2.0, end + 2.0, CARET_H));
-    }
-    match &line {
-        Some(line) if !shown.is_empty() => text(line, &primary, TEXT_X + shift, 0.0, INPUT_H),
-        _ => text(label(&mut m.labels, t("Search apps and commands, or calculate"), &ui.large), &quiet, TEXT_X, 0.0, INPUT_H),
-    }
-    m.caret = TEXT_X + shift + end + if shown.is_empty() { -3.0 } else { 1.0 }; // clear of the placeholder's first letter
-    if !m.all {
-        fill(&NSColor::controlAccentColor(), rect(m.caret, (INPUT_H - CARET_H) / 2.0, 2.0, CARET_H));
-    }
-    fill(&primary, rect(TEXT_X + shift + typed, INPUT_H / 2.0 + 14.0, end - typed, 1.0)); // underlines a composition
-    let magnifier = m.art("magnifier", || glyph("magnifyingglass", 18.0, &secondary).and_then(|symbol| centered(&symbol, 28.0)));
-    CGContext::clear_rect(Some(context), rect(0.0, 0.0, TEXT_X - 6.0, INPUT_H)); // a long query, shifted left, ends here
-    copy(rect(17.0, (INPUT_H - 28.0) / 2.0, 28.0, 28.0), magnifier);
-    fill(&NSColor::separatorColor(), rect(0.0, INPUT_H, W, 1.0));
-
-    // The list, scrolled by whole pixels and cut off at its edges.
-    let offset = (m.offset * 2.0).round() / 2.0;
-    CGContext::save_g_state(Some(context));
-    CGContext::clip_to_rect(Some(context), rect(0.0, LIST_Y, W, LIST_H));
-    let mut waiting = false;
-    for row in (offset / ROW_H) as usize..m.rows() {
-        let y = LIST_Y + row as f64 * ROW_H - offset;
-        if y >= LIST_Y + LIST_H {
-            break;
-        }
-        if row == m.sel {
-            // Filling a rounded path is the slowest thing a frame could do, so it is done once.
-            let (width, radius) = (W - 2.0 * PAD, RADIUS - PAD);
-            let selection = m.art("selection", || {
-                bake(width, ROW_H, |_| {
-                    let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                        NSRect::new(NSPoint::new(0.25, 0.25), NSSize::new(width - 0.5, ROW_H - 0.5)),
-                        radius,
-                        radius,
-                    );
-                    NSColor::labelColor().colorWithAlphaComponent(0.1).set();
-                    pill.fill();
-                    pill.setLineWidth(0.5);
-                    pill.stroke(); // a rim, as on a pane of glass
-                })
-            });
-            copy(rect(PAD, y, width, ROW_H), selection);
-        }
-        let calc;
-        let (title, detail, icon) = match m.row(row) {
-            Some(Row::Entry(i)) => {
-                m.prepare(i, ui);
-                waiting |= m.icons[i].is_none();
-                let detail = if matches!(m.index.entries[i].kind, Kind::App(_)) { t("Application") } else { t("Command") };
-                (m.titles[i].as_ref(), detail, m.icons[i].as_deref())
-            }
-            _ => {
-                calc = Line::new(&format!("= {}", m.calc.as_deref().unwrap_or_default()), &ui.medium, TITLE_W);
-                let icon = m.art.entry("equals").or_insert_with(|| glyph("equal.circle", 20.0, &primary).and_then(|symbol| centered(&symbol, ICON)));
-                (calc.as_ref(), t("Calculator"), icon.as_deref())
-            }
-        };
-        let area = rect(PAD + 12.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
-        if row == m.sel { CGContext::draw_image(Some(context), area, icon) } else { copy(area, icon) }
-        if let Some(title) = title {
-            text(title, &primary, PAD + 56.0, y, ROW_H);
-        }
-        let detail = label(&mut m.labels, detail, &ui.small);
-        text(detail, if row == m.sel { &secondary } else { &quiet }, W - PAD - 14.0 - detail.width, y, ROW_H);
-    }
-    CGContext::restore_g_state(Some(context));
-
-    if m.rows() == 0 && !shown.is_empty() {
-        let lens = m.art("nothing", || glyph("magnifyingglass", 30.0, &NSColor::tertiaryLabelColor()).and_then(|symbol| centered(&symbol, 48.0)));
-        copy(rect((W - 48.0) / 2.0, LIST_Y + LIST_H * 0.4 - 48.0, 48.0, 48.0), lens);
-        let nothing = label(&mut m.labels, t("No results"), &ui.medium);
-        text(nothing, &secondary, (W - nothing.width) / 2.0, LIST_Y + LIST_H * 0.4 + 6.0, 24.0);
-    }
-    if m.bar > 0.0 && m.rows() > ROWS {
-        // Where the visible rows are in the whole list. Only drawn while scrolling.
-        let length = (LIST_H * ROWS as f64 / m.rows() as f64).max(24.0);
-        let start = (LIST_H - length) * offset / m.limit();
-        primary.colorWithAlphaComponent(0.3 * m.bar).setFill();
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(W - 6.0, LIST_Y + start, 3.0, length), 1.5, 1.5).fill();
-    }
-
-    let (action, finder) = match m.row(m.sel) {
-        Some(Row::Calc) => (t("Copy"), false),
-        Some(Row::Entry(i)) if matches!(m.index.entries[i].kind, Kind::App(_)) => (t("Open"), true),
-        Some(Row::Entry(_)) => (t("Run"), false),
-        None => ("", false),
-    };
-    let bar = m.art(action, || footer(ui, action, finder));
-    copy(rect(0.0, H - FOOTER_H, W, FOOTER_H), bar);
-
-    if waiting {
-        // An icon on screen is still being rendered (first second after launch): look again shortly.
-        let _: () = unsafe { msg_send![&ui.canvas, performSelector: sel!(redraw), withObject: std::ptr::null::<AnyObject>(), afterDelay: 0.03f64] };
-    }
-}
-
-/// Runs the selected row, then gets out of the way.
-fn activate() {
-    enum Do {
-        Copy(String),
-        Open(String),
-        Run(&'static Action),
-    }
-    let action = MODEL.with_borrow_mut(|m| match m.row(m.sel)? {
-        Row::Calc => Some(Do::Copy(m.calc.clone().unwrap_or_default())),
-        Row::Entry(i) => {
-            m.index.bump(i);
-            Some(match &m.index.entries[i].kind {
-                Kind::App(path) => Do::Open(path.clone()),
-                Kind::Command(command) => Do::Run(&command.action),
-            })
+        if let Some(escape) = key_event("\u{1b}", 53, NSEventModifierFlags::empty(), stage) {
+            stage.native.window.sendEvent(&escape);
         }
     });
-    hide();
-    match action {
-        Some(Do::Copy(text)) => copy_text(&text),
-        Some(Do::Open(path)) => {
-            NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&path)));
-        }
-        Some(Do::Run(Action::Shell(argv))) => drop(std::process::Command::new(argv[0]).args(&argv[1..]).spawn()),
-        Some(Do::Run(Action::Settings)) => settings::open(),
-        Some(Do::Run(Action::Quit)) => with_ui(|ui| NSApplication::sharedApplication(ui.mtm).terminate(None)),
-        None => {}
-    }
+    update(|this, _, cx| this.reset(cx));
+    flush();
 }
 
-/// Shows the selected app in Finder.
-fn reveal() {
-    let path = MODEL.with_borrow(|m| match m.row(m.sel)? {
-        Row::Entry(i) => match &m.index.entries[i].kind {
-            Kind::App(path) => Some(path.clone()),
-            Kind::Command(_) => None,
-        },
-        Row::Calc => None,
-    });
-    if let Some(path) = path {
-        hide();
-        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(&path))]));
-    }
+fn visible() -> bool {
+    with_stage(|stage| stage.native.window.isVisible()).unwrap_or(false)
 }
 
+/// What the launcher's hotkey does.
 pub fn toggle() {
-    let mut visible = false;
-    with_ui(|ui| visible = ui.panel.isVisible());
-    if visible { hide() } else { show() }
+    if visible() { hide() } else { show() }
+}
+
+/// What the clipboard hotkey does: shows the clipboard history, or hides it if that is what is showing.
+pub fn toggle_clipboard() {
+    let showing = update(|this, _, _| this.mode == Mode::Clipboard).unwrap_or(false);
+    match (visible(), showing) {
+        (true, true) => hide(),
+        (true, false) => show_clipboard(),
+        (false, _) => {
+            show_clipboard();
+            show();
+        }
+    }
+}
+
+/// Turns the launcher, shown or not, to the clipboard history.
+pub fn show_clipboard() {
+    update(|this, _, cx| this.enter(Mode::Clipboard, cx));
+    flush();
+}
+
+/// Something was copied: the history, if it is showing, lists it.
+pub fn clipboard_changed() {
+    if update(|this, _, cx| this.mode == Mode::Clipboard && (this.refresh(cx), true).1).unwrap_or(false) {
+        settle();
+    }
 }
 
 pub fn show() {
@@ -1197,94 +1080,98 @@ pub fn show() {
 /// costs several round trips to the window server, and those can wait the
 /// millisecond or two until the window is visible.
 pub fn present() {
-    if MODEL.with_borrow(|m| m.index.stale()) {
-        reload(); // an app was installed or removed
-    }
-    MODEL.with_borrow_mut(|m| m.hover = None);
-    with_ui(|ui| {
+    update(|this, _, cx| this.prepare(cx));
+    flush(); // whatever changed while it was hidden
+    with_stage(|stage| {
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+        let window = &stage.native.window;
         // Appear on the screen the pointer is on, in its upper third.
         let mouse = NSEvent::mouseLocation();
         let inside = |s: &Retained<NSScreen>| {
             let f = s.frame();
             mouse.x >= f.origin.x && mouse.x < f.origin.x + f.size.width && mouse.y >= f.origin.y && mouse.y < f.origin.y + f.size.height
         };
-        if let Some(screen) = NSScreen::screens(ui.mtm).to_vec().into_iter().find(inside).or_else(|| NSScreen::mainScreen(ui.mtm)) {
+        if native::UNSEEN.load(Ordering::Relaxed) {
+            window.setFrameOrigin(FAR);
+        } else if let Some(screen) = NSScreen::screens(mtm).to_vec().into_iter().find(inside).or_else(|| NSScreen::mainScreen(mtm)) {
+            // The top edge is what stays put when the window grows to show results.
             let f = screen.frame();
-            ui.panel.setFrameOrigin(NSPoint::new(f.origin.x + (f.size.width - W) / 2.0, f.origin.y + f.size.height * 0.8 - H));
+            window.setFrameOrigin(NSPoint::new(f.origin.x + (f.size.width - W as f64) / 2.0, f.origin.y + f.size.height * 0.8 - window.frame().size.height));
         }
-        ui.panel.orderFrontRegardless();
+        window.orderFrontRegardless();
+        // SAFETY: a class method without arguments.
+        let _: () = unsafe { msg_send![class!(CATransaction), flush] };
     });
-    flush();
 }
 
 /// Directs the keyboard to the window.
 pub fn focus() {
-    with_ui(|ui| ui.panel.makeKeyWindow());
+    if !native::UNSEEN.load(Ordering::Relaxed) {
+        with_stage(|stage| stage.native.window.makeKeyWindow());
+    }
 }
 
 pub fn hide() {
-    with_ui(|ui| {
-        if !ui.panel.isVisible() {
-            return;
+    with_stage(|stage| {
+        if stage.native.window.isVisible() {
+            stage.native.window.orderOut(None);
         }
-        ui.panel.orderOut(None);
-        // Reset now, off the critical path, so the next show has nothing to do.
-        if let Some(input) = ui.canvas.inputContext() {
-            input.discardMarkedText();
-        }
-        MODEL.with_borrow_mut(|m| (m.query.clear(), m.marked.clear(), m.all = false));
-        refresh();
-        ui.panel.displayIfNeeded();
     });
+    // Reset now, off the critical path, so the next show has nothing to do.
+    update(|this, _, cx| this.reset(cx));
+    settle();
+    if !native::UNSEEN.load(Ordering::Relaxed) {
+        std::thread::spawn(settings::refresh); // what the next show should know, asked while nobody waits
+    }
 }
 
-/// Draws whatever is dirty and commits it to the window server now, instead of at the end of the event.
+/// Gives the window the height its content asks for, draws whatever changed and commits
+/// both to the window server now, instead of at the next screen refresh.
 pub fn flush() {
-    with_ui(|ui| ui.panel.displayIfNeeded());
-    let _: () = unsafe { msg_send![class!(CATransaction), flush] };
-}
-
-/// Benchmark hook: delivers a real key-down event for `key` to the window,
-/// so it takes the same path as typing does. A leading `⌘` holds Command.
-pub fn press(key: &str) {
-    let (command, key) = key.strip_prefix('⌘').map_or((false, key), |key| (true, key));
-    let flags = if command { NSEventModifierFlags::Command } else { NSEventModifierFlags::empty() };
-    let (key, down) = (NSString::from_str(key), key == "\u{f701}");
-    with_ui(|ui| {
-        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, ui.panel.windowNumber(), None, &key, &key, false, if down { 125 } else { 0 },
-        );
-        match event {
-            Some(event) if command => drop(ui.panel.performKeyEquivalent(&event)), // what the application does with command keys
-            Some(event) => ui.panel.sendEvent(&event),
-            None => {}
-        }
+    let expanded = update(|this, _, _| this.expanded()).unwrap_or(true);
+    with_stage(|stage| {
+        native::resize(&stage.native, if expanded { H } else { INPUT_H } as f64);
+        native::flush(&stage.native);
     });
 }
 
-/// Screenshot hook: shows the window far off every screen and without the
-/// keyboard, so that taking its picture disturbs nobody.
-pub fn stage() {
-    with_ui(|ui| {
-        ui.panel.setFrameOrigin(FAR);
-        ui.panel.orderFrontRegardless();
-    });
-    flush();
+fn key_event(characters: &str, code: u16, flags: NSEventModifierFlags, stage: &Stage) -> Option<Retained<NSEvent>> {
+    let characters = NSString::from_str(characters);
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, stage.native.window.windowNumber(), None, &characters, &characters, false, code,
+    )
 }
 
-/// A place no screen shows.
+/// Benchmark hook: delivers a real key-down event to the window, so it takes the
+/// same path as typing does: the key with `code` that types `characters`, with `flags` held.
+pub fn press(characters: &str, code: u16, flags: NSEventModifierFlags) {
+    with_stage(|stage| match key_event(characters, code, flags, stage) {
+        Some(event) if flags.contains(NSEventModifierFlags::Command) => drop(stage.native.window.performKeyEquivalent(&event)), // what the application does with command keys
+        Some(event) => stage.native.window.sendEvent(&event),
+        None => {}
+    });
+}
+
+/// A place no screen shows. With `native::UNSEEN` set, windows go there and none takes the
+/// keyboard, so that taking their picture or their time disturbs nobody.
 pub const FAR: NSPoint = NSPoint::new(-20000.0, -20000.0);
 
 /// Benchmark hook: the window's number in the window server.
 pub fn window() -> isize {
-    let mut number = 0;
-    with_ui(|ui| number = ui.panel.windowNumber());
-    number
+    with_stage(|stage| stage.native.window.windowNumber()).unwrap_or(0)
 }
 
 /// Benchmark hook: empties the query, returning what was in it.
 pub fn clear() -> String {
-    let query = MODEL.with_borrow_mut(|m| std::mem::take(&mut m.query));
-    refresh();
-    query
+    update(|this, _, cx| {
+        let query = this.query.clone();
+        this.put(0..query.len(), "", cx);
+        query
+    })
+    .unwrap_or_default()
+}
+
+/// Applies the appearance chosen in the settings.
+pub fn theme() {
+    native::theme(config::get().theme);
 }

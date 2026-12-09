@@ -12,12 +12,28 @@ pub struct Config {
     pub history: bool,    // count launches and show what is used most first
     pub commands: bool,   // offer system commands such as Sleep and Restart
     pub menu_icon: bool,  // show the menu bar icon
+    pub compact: bool,    // show only the search field until something is typed
+    pub files: bool,      // find files and folders through Spotlight
+    pub clipboard: bool,  // keep what is copied, see `clipboard`
+    pub clipboard_hotkey: String, // opens the clipboard history; empty: none
+    pub asked: bool,      // the user was shown once what Vela may do and what it would like to
 }
 
-static CONFIG: RwLock<Config> =
-    RwLock::new(Config { hotkey: String::new(), theme: 0, language: String::new(), history: true, commands: true, menu_icon: true });
+static CONFIG: RwLock<Config> = RwLock::new(Config {
+    hotkey: String::new(),
+    theme: 0,
+    language: String::new(),
+    history: true,
+    commands: true,
+    menu_icon: true,
+    compact: true,
+    files: true,
+    clipboard: true,
+    clipboard_hotkey: String::new(),
+    asked: false,
+});
 
-/// The folder for settings, launch counts and the single-instance lock.
+/// The folder for settings, launch counts, the clipboard history and the single-instance lock.
 pub fn dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Vela")
 }
@@ -30,6 +46,7 @@ pub fn get() -> RwLockReadGuard<'static, Config> {
 pub fn load() {
     let mut config = get().clone();
     config.hotkey = "alt+space".into();
+    config.clipboard_hotkey = "ctrl+alt+v".into();
     for line in std::fs::read_to_string(dir().join("settings")).unwrap_or_default().lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         let (value, on) = (value.trim(), value.trim() == "yes");
@@ -40,6 +57,11 @@ pub fn load() {
             "history" => config.history = on,
             "commands" => config.commands = on,
             "menu_icon" => config.menu_icon = on,
+            "compact" => config.compact = on,
+            "files" => config.files = on,
+            "clipboard" => config.clipboard = on,
+            "clipboard_hotkey" => config.clipboard_hotkey = value.into(),
+            "asked" => config.asked = on,
             _ => {}
         }
     }
@@ -57,13 +79,18 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     let config = get().clone();
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked = {}\n",
         config.hotkey,
         ["system", "light", "dark"][config.theme.min(2) as usize],
         config.language,
         yes_no(config.history),
         yes_no(config.commands),
         yes_no(config.menu_icon),
+        yes_no(config.compact),
+        yes_no(config.files),
+        yes_no(config.clipboard),
+        config.clipboard_hotkey,
+        yes_no(config.asked),
     );
     let _ = std::fs::create_dir_all(dir());
     let _ = std::fs::write(dir().join("settings"), text);

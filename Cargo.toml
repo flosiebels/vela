@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2024"
 description = "A fast, private launcher for macOS"
 
-# The whole dependency tree is the objc2 bindings to system frameworks.
 [dependencies]
+# GPUI draws the windows. Its shaders are compiled when Vela starts: compiling them at
+# build time would need Xcode's Metal Toolchain.
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+image = { version = "0.25", default-features = false }      # the bitmap type GPUI takes icons in
+raw-window-handle = "0.6"                                    # how GPUI hands out its NSView
+unicode-segmentation = "1"                                   # what counts as one character when the caret moves; GPUI brings it along anyway
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSArray", "NSAttributedString", "NSDictionary", "NSFileManager", "NSGeometry", "NSLocale", "NSObject",
@@ -16,7 +21,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPanel",
     "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen",
     "NSStringDrawing", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView",
-    "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics",
+    "NSColorSpace", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics",
 ] }
 
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }

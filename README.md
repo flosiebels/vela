@@ -6,13 +6,34 @@ Press the hotkey, type a few letters, press Return.
 
 ![The launcher](docs/launcher.png)
 
-- **Apps**: fuzzy search over everything in the Applications folders, most used first.
+- **Apps**: fuzzy search over everything in the Applications folders, most used first. Apps carry
+  the names of your language and are found in every language your Mac is set to, and in English:
+  `settings` and `einstellungen` both find Systemeinstellungen. Accents do not matter, a word
+  inside a name is enough, and one wrong, missing or swapped letter is forgiven (`safsri`).
+- **It learns**: what you open for what you type. Open Spotify once after typing `sp`, and `sp`
+  means Spotify; so does `s`, until you pick something else for `s` more often. What you use a lot
+  and lately comes before what you used once, months ago. A file you opened through Vela is found
+  like an app from then on: at once, without waiting for Spotlight, and by a few of its letters.
+  If a slip of the finger (`mial`) led you to the right thing, the slip works from then on.
+  ↑ in the empty field brings back your last searches.
+- **System Settings**: every pane, such as Wi-Fi, Bluetooth, Displays or Battery, opens directly.
+- **Files and folders**: anything Spotlight knows on this Mac, by name, most recently used first.
+  Files that programs keep for themselves (in a Library, a hidden folder, `node_modules`, inside an app) come last.
+- **Clipboard history**: the last 200 texts you copied. Search them, press Return to paste one
+  into the app you are using (or to copy it, if Vela may not press keys there).
 - **Commands**: Sleep, Turn Display Off, Restart, Shut Down, Log Out, Empty Trash, Toggle Dark Mode.
-- **Calculator**: type `(12+30)*2`, press Return to copy the result.
-- **Glass**: the window is Liquid Glass on macOS 26 and later and frosted glass before that, so the
-  desktop shows through, blurred. The list scrolls smoothly, with the keys, the wheel and the trackpad.
+- **Vela's own settings**, from the launcher: type `compact`, `dark`, `menu bar`, `login`… and press
+  Return to switch. The row shows whether the setting is on.
+- **Calculator**: `(12+30)*2`, `120 + 19%`, `20% of 80`, `2^10`, `sqrt(2)`, `sin(30°)`, `5!`, `2pi`,
+  `0xff + 1`; and conversions: `5 km in mi`, `72 f in c`, `2 h in min`, `1 gb in mb`, `255 in hex`.
+  Return copies the result.
+- **Compact**: until you type, the window is just the search field. Turn that off in Settings to see your
+  most used apps right away.
+- **Light and dark**, following macOS or fixed.
 - **13 languages**: English, Deutsch, Français, Español, Italiano, Português (Brasil and Portugal),
-  Nederlands, Svenska, Dansk, Norsk, Suomi, Polski. Commands are also found by their English names.
+  Nederlands, Svenska, Dansk, Norsk, Suomi, Polski.
+
+![Before you type](docs/compact.png)
 
 ## Install
 
@@ -28,14 +49,22 @@ Vela has no Dock icon. It lives behind its hotkey (⌥ Space by default) and a m
 
 | Key | Does |
 |---|---|
-| ⌥ Space | Show or hide Vela (change it in Settings) |
+| ⌥ Space | Show or hide the launcher (change it in Settings) |
+| ⌃ ⌥ V | Show or hide the clipboard history (change it in Settings) |
 | ↑ ↓, Tab, Page Up/Down | Move the selection |
-| ↵ | Open the app, run the command, or copy the result |
-| ⌘ ↵ | Show the selected app in Finder |
+| ↑ in the empty field | Bring back the last search, selected; ↑ again goes further back |
+| ↵ | Open the app, file or pane, run the command, switch the setting, copy the result, paste the copied text |
+| ⌘ ↵ | Show the selected app or file in Finder |
+| ← →, ⌥ ← →, ⌘ ← → | Move the caret by a letter, by a word, to either end; with ⇧ they select |
+| ⌫, ⌥ ⌫, ⌘ ⌫ | Delete a letter, a word, everything before the caret |
+| ⌘ A, ⌘ C, ⌘ X, ⌘ V | Select all, copy, cut, paste |
 | ⌘ , | Settings |
-| ⌘ A | Select the whole search text; typing or pasting then replaces it, ⌘ C / ⌘ X copy or cut it |
-| ⌘ V | Paste into the search |
 | Esc | Hide |
+
+The search field also takes clicks, double clicks and dragging, dead keys and input methods.
+In the clipboard history, ⌫ in the empty field leads back to the normal search.
+
+![Clipboard history](docs/clipboard.png)
 
 ## Settings
 
@@ -47,75 +76,116 @@ Settings live in `~/Library/Application Support/Vela/settings`, a plain text fil
 hotkey = alt+space        # ctrl, alt, shift, cmd + a key (a letter, digit, space, return, f1…f12, or #keycode)
 theme = system            # system, light, dark
 language =                # empty follows macOS; or en, de, fr, es, it, pt-BR, pt-PT, nl, sv, da, nb, fi, pl
-history = yes             # remember how often each app is opened, and list the most used first
+history = yes             # learn from what is opened and what was typed to find it
 commands = yes            # show system commands
 menu_icon = yes
+compact = yes             # show results only once something is typed
+files = yes               # search files and folders, not only apps
+clipboard = yes           # keep a history of copied text
+clipboard_hotkey = ctrl+alt+v
+asked = yes               # the Privacy tab was shown once
 ```
 
 ## Privacy
 
-Vela contains no network code at all: no telemetry, no update check, no crash reporter. Check it yourself:
+Vela never connects to anything: no telemetry, no update check, no crash reporter. The binary calls
+neither `socket` nor `connect` nor a name lookup, and links no networking framework. Check it yourself:
 
 ```sh
-nm -u target/release/vela | grep -iE 'socket|connect|getaddrinfo|CFNetwork|NSURLSession'   # prints nothing
+nm -u target/release/vela | grep -E '_socket$|_connect$|_getaddrinfo|CFNetwork|NSURLSession'   # prints nothing
 ```
 
-All it writes is in `~/Library/Application Support/Vela`: the settings above, and `usage.tsv` with how
-often you opened each app. Turn that off, or clear it, in Settings. It needs no Accessibility,
-Screen Recording or Full Disk Access permission.
+(GPUI, the UI framework, can load pictures from the web if an app gives it an HTTP client. Vela gives it none.)
+
+All it writes is in `~/Library/Application Support/Vela`:
+
+- `settings`, the file above.
+- `learned`, readable by you only: what you opened through Vela (apps, panes, commands, files), how
+  much and how lately, what you had typed to find each, and your last 30 searches. It is plain
+  text; have a look. Turn learning off, or clear all of it, in Settings under Search.
+- `clipboard`: the clipboard history, readable by you only. Text that a password manager marks as
+  secret is never recorded. Turning the history off in Settings deletes the file.
+
+Files are found through Spotlight's index: Vela reads no file and opens none until you press Return,
+and what Spotlight is told to leave out is not found.
+
+### Permissions
+
+![The Privacy tab](docs/privacy.png)
+
+Vela works without any, and asks for three so that it finds and does more. The Privacy tab in
+Settings, which opens once by itself, shows which it has and says what it does with them.
+
+| Permission | What for | How it is given |
+|---|---|---|
+| Desktop, Documents and Downloads | finding files there | macOS asks at the first launch, when Vela lists those folders |
+| Full Disk Access | finding files everywhere else macOS guards | only by you, in System Settings; the Privacy tab leads there |
+| Accessibility | pressing ⌘V for you, to paste a clipboard entry | macOS asks at the first launch; without it the entry is copied |
+
+macOS ties these to the app's signature. `./bundle.sh` signs for this Mac only, so every new
+build has to be allowed again; `VELA_SIGN="<your certificate>" ./bundle.sh` signs with a
+certificate of yours, and the permissions stay.
 
 ## Speed
 
-Measured by `vela --bench` on the machine it was built on (Apple silicon, 131 apps):
+Measured by `VELA_UNSEEN=1 vela --bench` on the machine it was built on (Apple silicon, 185 apps,
+panes and commands).
+The goals were set for the first version, which drew its window by hand on the CPU; the window is
+now drawn by [GPUI](https://www.gpui.rs), which costs some of them.
 
 | | Goal | Measured |
 |---|---|---|
-| Search per keystroke | p99 < 100 µs | p99 3 µs |
-| Search over 10,000 entries | p99 < 1 ms | p99 0.11 ms |
-| Keystroke → frame handed to the window server | p99 < 2 ms | p50 0.6–1.0 ms, p99 1.6–2.0 ms |
-| Hotkey → window on screen | p99 < 5 ms | p50 0.5–1.2 ms, p99 1.9–4.1 ms |
-| Hotkey → ready for typing | p99 < 5 ms | p50 1.7–3.0 ms, **p99 3.6–6.4 ms** (on the line) |
-| Launch → hotkey ready | < 50 ms | **62–89 ms** (missed: an empty AppKit app takes 52–60 ms here) |
-| Idle | no timers, < 30 MB | 0.0 % CPU, no wakeups, **30–31 MB** (just missed) |
-| Binary | < 1 MB | 0.67 MB |
+| Search per keystroke | p99 < 100 µs | p99 10 µs |
+| Search over 10,000 entries | p99 < 1 ms | p99 0.4–0.5 ms |
+| Keystroke → frame handed to the window server | p99 < 2 ms | p50 1.7–2.2 ms, **p99 3.1 ms** (missed) |
+| …the keystroke that makes the compact window grow | | **about 6 ms** |
+| Hotkey → window on screen | p99 < 5 ms | p50 0.7–1.0 ms, p99 1.2–3.3 ms |
+| Launch → hotkey ready | < 50 ms | **117–140 ms** (missed) |
+| Idle | no timers, < 30 MB | 0.0 % CPU, **2 wakeups a second** for the clipboard history, **34–41 MB** (missed) |
+| Binary | < 1 MB | **5.3 MB** (missed) |
+| Files for a query | | 0.1–0.6 s, in the background |
 
-The ranges are across runs; the upper ends come from runs while the machine was busy.
-Liquid Glass costs about 0.7 ms each time the window takes the keyboard, after it is already
-visible, and 1–2 MB of memory. Typing and searching do not touch the glass and cost what they did.
-`vela --bench 100` types with 100 ms pauses instead of 16 ms, which is harder: the CPU has gone
-to sleep in between.
+The ranges are across runs. Everything stays under one screen refresh (8 ms at 120 Hz). `vela --bench 100` types with 100 ms pauses instead of 16 ms,
+which is harder: the CPU has gone to sleep in between.
 
 How it gets there:
 
-- No text field. The view takes key events itself and draws the query; a field editor costs more
-  per keystroke than everything else combined. The price: the query is edited at its end only, and is
-  selected all or not at all.
-- No `drawRect:`. Each frame is drawn on the CPU straight into a buffer shared with the window
-  server (an IOSurface), so nothing is copied or converted on the way to the screen.
-- Everything that can be drawn twice is drawn once: icons, text lines, the selection and the
-  footer are cached as bitmaps or laid-out lines.
-- The window is built at launch and only ordered front on the hotkey; pixels first, keyboard focus after.
-- The blur is the system's: a glass view lies behind the drawing, and the window server does the
-  rest. Vela draws no pixel more for it.
-- Scrolling runs on a timer that exists only while the list moves. At rest there is no timer at all.
+- The window is built at launch and only ordered front on the hotkey.
+- After a key press the frame is drawn and handed over at once, not at the next screen refresh.
+- The query is set in 17 point type: from 18 points up macOS lays the system font out five times slower.
+- App icons are drawn once, on another thread, and kept; so are the icons for each type of file.
+- The names of apps and panes in each language are read once, at launch, on two threads; what
+  only macOS knows (permissions, "Open at login") is asked in the background after the window hides.
+- Spotlight is asked on another thread, 60 ms after the last key, and for everything it needs in one go.
+- The scroll animation asks for frames only while the list moves. The one timer at rest is the
+  clipboard history looking for something new twice a second; macOS does not announce copies.
 
 ## Code
 
 | File | |
 |---|---|
 | `src/main.rs` | startup |
-| `src/ui.rs` | the launcher window |
+| `src/ui.rs` | the launcher window and its search field |
 | `src/settings.rs` | settings window, menu bar icon |
-| `src/index.rs` | apps, commands, usage counts |
+| `src/native.rs` | what GPUI leaves to AppKit: the panel, its size, drawing a frame now |
+| `src/art.rs` | icons, symbols, the V |
+| `src/index.rs` | apps, System Settings panes, commands, opened files, their names in each language, ranking |
+| `src/learn.rs` | what is learned from use, and how it fades |
+| `src/access.rs` | permissions: which Vela has, asking for them, pasting |
+| `src/files.rs` | files and folders, through Spotlight |
+| `src/clipboard.rs` | the clipboard history |
 | `src/fuzzy.rs` | matching and ranking |
-| `src/calc.rs` | calculator |
-| `src/hotkey.rs` | the global hotkey |
+| `src/calc.rs` | calculator and unit conversion |
+| `src/hotkey.rs` | the two global hotkeys |
 | `src/config.rs` | the settings file |
 | `src/lang.rs`, `lang/*.txt` | translations, one `English = Translation` line each |
-| `src/bench.rs` | `--bench`, `--icon file.png`, and `--shot file.png [query\|settings] [language] [theme] [wallpaper]` for screenshots |
+| `src/bench.rs` | `--bench`, `--icon file.png`, and `--shot file.png [query\|clipboard:query\|settings] [language] [theme]` for screenshots |
 
-`--shot` shows its window where no screen is, so nothing flashes while you work. Glass is drawn a
-little lighter there than on a real desktop; `VELA_SEEN=1` takes the picture on screen instead.
+`--shot` and `VELA_UNSEEN=1 vela --bench` show their windows where no screen is, so nothing flashes
+while you work. `vela --files text` prints what the file search finds and how long it took,
+`vela --apps text [language]` the same for apps, panes, commands and the calculator.
 
-About 2,900 lines, with the `objc2` crates as the only dependencies. `cargo test` checks, among
-other things, that every text in the code has a translation in every language.
+About 4,800 lines on top of GPUI and the `objc2` crates. GPUI is built with its `runtime_shaders`
+feature, so Xcode's Metal toolchain is not needed; the shaders are compiled at launch instead, which
+is part of the launch time above. `cargo test` checks, among other things, that every text in the
+code has a translation in every language.

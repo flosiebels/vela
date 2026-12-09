@@ -1,5 +1,5 @@
 //! `vela --bench [gap in ms]`: measures the speed goals on this machine. The
-//! window flickers on screen while it runs.
+//! window flickers on screen while it runs, unless VELA_UNSEEN is set.
 //!
 //! Keys and hotkey presses are paced with an idle gap (16 ms unless given),
 //! because a CPU woken from idle is several times slower than one kept busy
@@ -7,6 +7,8 @@
 
 use crate::index::{Entry, Index, Kind};
 use crate::ui;
+use gpui::AsyncApp;
+use objc2_app_kit::NSEventModifierFlags;
 use std::time::{Duration, Instant};
 
 const QUERIES: &[&str] = &["safari", "term", "vsc", "chrome", "xcode", "einst", "calc", "sleep", "notion", "zzzz", "12*(3+4)"];
@@ -36,7 +38,47 @@ fn search(index: &Index, rounds: usize) -> Vec<Duration> {
     times
 }
 
-pub fn run(start: Instant, gap: Option<u64>) {
+/// A key event for each character that the current keyboard layout can type with one key,
+/// alone or with Shift: GPUI works out what a key types from its code, as the system does.
+struct Keyboard(Vec<(String, u16, bool)>);
+
+impl Keyboard {
+    fn new() -> Keyboard {
+        Keyboard((0..51).flat_map(|code| [false, true].map(|shift| (crate::hotkey::typed(code, shift), code, shift))).collect())
+    }
+
+    /// Presses the key that types `character`. False if no single key does.
+    fn press(&self, character: char) -> bool {
+        let text = character.to_string();
+        let named = [('↑', 126, "\u{f700}"), ('↓', 125, "\u{f701}"), ('←', 123, "\u{f702}"), ('→', 124, "\u{f703}"), ('⌫', 51, "\u{7f}"), ('↵', 36, "\r")];
+        if let Some((_, code, characters)) = named.iter().find(|key| key.0 == character) {
+            ui::press(characters, *code, NSEventModifierFlags::empty());
+            return true;
+        }
+        let (code, flags) = match character {
+            ' ' => (49, NSEventModifierFlags::empty()),
+            _ => match self.0.iter().find(|key| key.0 == text) {
+                Some((_, code, shift)) => (*code, if *shift { NSEventModifierFlags::Shift } else { NSEventModifierFlags::empty() }),
+                None => return false,
+            },
+        };
+        ui::press(&text, code, flags);
+        true
+    }
+
+    /// Presses Command and the key that types `character`.
+    fn command(&self, character: char) {
+        if let Some((text, code, _)) = self.0.iter().find(|key| !key.2 && key.0 == character.to_string()) {
+            ui::press(text, *code, NSEventModifierFlags::Command);
+        }
+    }
+}
+
+pub async fn run(cx: &mut AsyncApp, start: Instant, gap: Option<u64>) {
+    // With VELA_UNSEEN set the window stays where no screen is and never takes the keyboard:
+    // nothing flickers, but taking the keyboard, which costs the most, is not measured.
+    let unseen = std::env::var_os("VELA_UNSEEN").is_some();
+    crate::native::UNSEEN.store(unseen, std::sync::atomic::Ordering::Relaxed);
     println!("{:<34} {:.1?}", "start -> window built, index loaded", start.elapsed());
     let t = Instant::now();
     ui::warm();
@@ -47,11 +89,12 @@ pub fn run(start: Instant, gap: Option<u64>) {
 
     let words = ["Studio", "Pro", "Note", "Mail", "Code", "Player", "Chat", "Sync", "Draw", "Desk", "Cloud", "Term", "Zen", "Flow"];
     let name = |i: usize| format!("{} {} {}", words[i % 14], words[i / 14 % 14], i / 196);
-    let synthetic = Index::with((0..10_000).map(|i| Entry::new(name(i), "", Kind::App(String::new()))).collect());
+    let synthetic = Index::with((0..10_000).map(|i| Entry::new(name(i), &[], Kind::App(String::new()))).collect());
     report("search, 10000 synthetic entries", Duration::from_millis(1), search(&synthetic, 20));
 
     let gap = Duration::from_millis(gap.unwrap_or(16));
     let rounds = (8000 / gap.as_millis().max(1) as usize / keystrokes().count()).clamp(2, 9);
+    let (keyboard, wait) = (Keyboard::new(), cx.background_executor().clone());
 
     // Typed for real: key-down events sent to the window, as the system does.
     ui::show();
@@ -59,9 +102,9 @@ pub fn run(start: Instant, gap: Option<u64>) {
     for round in 0..rounds {
         for query in QUERIES {
             for key in query.chars() {
-                std::thread::sleep(gap);
+                wait.timer(gap).await;
                 let t = Instant::now();
-                ui::press(key.encode_utf8(&mut [0; 4]));
+                keyboard.press(key);
                 ui::flush();
                 if round == 0 { &mut first } else { &mut frames }.push(t.elapsed());
             }
@@ -79,7 +122,7 @@ pub fn run(start: Instant, gap: Option<u64>) {
     for _ in 0..50 {
         ui::hide();
         ui::flush();
-        std::thread::sleep(gap);
+        wait.timer(gap).await;
         let t = Instant::now();
         ui::present();
         visible.push(t.elapsed());
@@ -88,7 +131,9 @@ pub fn run(start: Instant, gap: Option<u64>) {
         ready.push(t.elapsed());
     }
     report("hotkey -> window on screen", Duration::from_millis(5), visible);
-    report("hotkey -> ready for typing", Duration::from_millis(5), ready);
+    if !unseen {
+        report("hotkey -> ready for typing", Duration::from_millis(5), ready);
+    }
 }
 
 #[link(name = "ImageIO", kind = "framework")]
@@ -102,36 +147,58 @@ unsafe extern "C" {
 }
 
 /// `vela --shot file.png [query | settings] [language] [theme] [backdrop.jpg]`: saves a picture
-/// of the launcher with `query` typed (`↓` presses the down arrow, `⌘a` Command-A), or of the
-/// settings window.
-pub fn shot(arguments: &[String]) {
+/// of the launcher with `query` typed (`↑ ↓ ← → ⌫ ↵` press those keys, `…` waits a second, `⌘a` Command-A; after
+/// `clipboard:` it is typed into the clipboard history), or of the settings window.
+pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
     use objc2::{class, msg_send, runtime::AnyObject};
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     let (Some(path), subject) = (arguments.first(), arguments.get(1).map_or("", String::as_str)) else { return };
+    let wait = cx.background_executor().clone();
     // Both windows are shown where no screen is, and neither takes the keyboard. With VELA_SEEN
     // set they appear on screen instead: only there does the system render glass exactly.
     let seen = std::env::var_os("VELA_SEEN").is_some();
-    let window = if subject == "settings" {
-        crate::settings::UNSEEN.store(!seen, std::sync::atomic::Ordering::Relaxed);
-        crate::settings::open();
-        crate::settings::window()
+    crate::native::UNSEEN.store(!seen, std::sync::atomic::Ordering::Relaxed);
+    let window = if let Some(clicks) = subject.strip_prefix("settings") {
+        let _ = cx.update(crate::settings::open);
+        wait.timer(Duration::from_millis(300)).await;
+        let window = crate::settings::window();
+        // "settings@380,277@k101,1835008" clicks that point, counted from the window's top left
+        // corner, then presses the key with code 101 while holding the modifiers with those flags.
+        for step in clicks.split('@').skip(1) {
+            let mut numbers = step.trim_start_matches('k').split(',').filter_map(|n| n.parse::<f64>().ok());
+            let (a, b) = (numbers.next().unwrap_or(0.0), numbers.next().unwrap_or(0.0));
+            if step.starts_with('k') { key(window, a as u16, b as usize) } else { click(window, a, b) }
+            wait.timer(Duration::from_millis(100)).await;
+            crate::settings::flush(); // what a click hits is what was last drawn
+        }
+        window
     } else {
-        if seen { ui::present() } else { ui::stage() }
-        let mut keys = subject.chars();
+        // "clipboard:text" types into the clipboard history instead of the search.
+        let clipboard = subject.strip_prefix("clipboard:");
+        if clipboard.is_some() {
+            ui::show_clipboard();
+        }
+        ui::present();
+        let (keyboard, mut keys) = (Keyboard::new(), clipboard.unwrap_or(subject).chars());
         while let Some(key) = keys.next() {
             match key {
-                '↓' => ui::press("\u{f701}"),
-                '⌘' => ui::press(&format!("⌘{}", keys.next().unwrap_or_default())),
-                key => ui::press(key.encode_utf8(&mut [0; 4])),
+                '⌘' => keyboard.command(keys.next().unwrap_or_default()),
+                '…' => {
+                    // A pause, long enough for Spotlight to answer.
+                    ui::flush();
+                    wait.timer(Duration::from_millis(900)).await;
+                }
+                key if keyboard.press(key) => {}
+                key => eprintln!("no key types {key:?}"),
             }
         }
+        ui::flush();
         ui::window()
     };
+    wait.timer(Duration::from_millis(700)).await;
+    ui::flush(); // app icons arrive during the first second
     // SAFETY: plain framework calls; the process exits right after, so nothing is released.
     unsafe {
-        let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
-        let until: *mut AnyObject = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.7f64];
-        let _: () = msg_send![run_loop, runUntilDate: until];
         // The window alone, or with a picture as fifth argument, the window in front of that
         // picture, which shows how translucent it is.
         let null = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0)); // "all of it"
@@ -151,8 +218,7 @@ pub fn shot(arguments: &[String]) {
             let _: () = msg_send![backdrop, setContentView: view];
             let _: () = msg_send![backdrop, setLevel: level];
             let _: () = msg_send![backdrop, orderWindow: -1isize, relativeTo: window];
-            let until: *mut AnyObject = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.5f64];
-            let _: () = msg_send![run_loop, runUntilDate: until];
+            wait.timer(Duration::from_millis(500)).await;
             // Just these two windows, put together the way the screen would show them.
             let number: isize = msg_send![backdrop, windowNumber];
             let both = [window as usize as *const std::ffi::c_void, number as usize as *const std::ffi::c_void];
@@ -166,9 +232,42 @@ pub fn shot(arguments: &[String]) {
     }
 }
 
+/// Screenshot hook: a click at (`x`, `y`) from the top left corner of the window numbered `window`.
+fn click(window: isize, x: f64, y: f64) {
+    use objc2::{MainThreadMarker, msg_send};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventType};
+    let Some(window) = MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).windowWithWindowNumber(window)) else { return };
+    let at = objc2_foundation::NSPoint::new(x, window.frame().size.height - y);
+    for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+        // SAFETY: NSEvent's constructor for mouse events, with the argument types of its declaration.
+        let event: Option<objc2::rc::Retained<NSEvent>> = unsafe {
+            msg_send![objc2::class!(NSEvent), mouseEventWithType: kind, location: at, modifierFlags: 0usize, timestamp: 0.0f64, windowNumber: window.windowNumber(),
+                context: std::ptr::null::<objc2::runtime::AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32]
+        };
+        if let Some(event) = event {
+            window.sendEvent(&event);
+        }
+    }
+}
+
+/// Screenshot hook: a key press for the window numbered `window`, put in the application's
+/// event queue so that it arrives the way a real one does.
+fn key(window: isize, code: u16, flags: usize) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventType};
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let none = objc2_foundation::ns_string!("");
+    let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, objc2_foundation::NSPoint::ZERO, NSEventModifierFlags(flags), 0.0, window, None, none, none, false, code,
+    );
+    if let Some(event) = event {
+        NSApplication::sharedApplication(mtm).postEvent_atStart(&event, true);
+    }
+}
+
 /// `vela --icon file.png`: saves the app icon, 1024 pixels wide, for `bundle.sh`.
 pub fn icon(path: &str) {
-    match ui::icon(512.0) {
+    match crate::art::icon(512.0) {
         // SAFETY: `image` is a CGImage that lives until the end of this function.
         Some(image) if unsafe { save(objc2_core_foundation::CFRetained::as_ptr(&image).as_ptr().cast(), path) } => {}
         _ => eprintln!("could not draw the icon"),

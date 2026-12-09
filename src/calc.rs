@@ -1,85 +1,322 @@
-//! Inline calculator: `+ - * / % ^`, parentheses, unary minus. Recursive descent.
+//! Inline calculator. Arithmetic with `+ - * / % ^ !`, parentheses, functions and
+//! constants; percentages ("120 + 19%", "20% of 80"); and conversions
+//! ("5 km in mi", "72 f in c", "255 in hex"). Recursive descent.
 
-struct Parser<'a> {
-    s: &'a [u8],
+use std::f64::consts::{E, PI, TAU};
+
+struct Parser {
+    s: Vec<char>,
     i: usize,
-    ops: u32,
+    ops: u32, // operators and function calls seen: without one, the text is no calculation
 }
 
-impl Parser<'_> {
-    fn peek(&mut self) -> Option<u8> {
-        while self.s.get(self.i) == Some(&b' ') {
+/// Words that multiply: "20% of 80".
+const OF: [&str; 8] = ["of", "von", "de", "di", "van", "av", "af", "x"];
+
+impl Parser {
+    fn peek(&mut self) -> Option<char> {
+        while self.s.get(self.i) == Some(&' ') {
             self.i += 1;
         }
         self.s.get(self.i).copied()
     }
 
-    /// Consumes the next byte if it is one of `set`.
-    fn eat(&mut self, set: &[u8]) -> Option<u8> {
-        let c = self.peek().filter(|c| set.contains(c))?;
-        self.i += 1;
-        self.ops += 1;
-        Some(c)
+    /// The word that starts at `from`, without taking it.
+    fn word_at(&self, from: usize) -> String {
+        self.s[from..].iter().take_while(|c| c.is_alphabetic()).collect()
+    }
+
+    /// Whether a value starts at `from`, as opposed to an operator or the end.
+    fn value_ahead(&self, from: usize) -> bool {
+        let from = from + self.s[from..].iter().take_while(|c| **c == ' ').count();
+        match self.s.get(from) {
+            Some(c) if c.is_ascii_digit() || "(.√π".contains(*c) => true,
+            Some(c) if c.is_alphabetic() => !OF.contains(&self.word_at(from).as_str()) && self.word_at(from) != "mod",
+            _ => false,
+        }
     }
 
     fn expr(&mut self) -> Option<f64> {
-        let mut v = self.term()?;
-        while let Some(op) = self.eat(b"+-") {
-            let r = self.term()?;
-            v = if op == b'+' { v + r } else { v - r };
+        let mut v = self.term()?.0;
+        while let Some(op) = self.peek().filter(|c| "+-−".contains(*c)) {
+            self.i += 1;
+            self.ops += 1;
+            let (r, percent) = self.term()?;
+            let r = if percent { v * r } else { r }; // "120 + 19%" adds 19 % of the 120
+            v = if op == '+' { v + r } else { v - r };
         }
         Some(v)
     }
 
-    fn term(&mut self) -> Option<f64> {
-        let mut v = self.unary()?;
-        while let Some(op) = self.eat(b"*/%") {
-            let r = self.unary()?;
+    /// A product, and whether it is nothing but a percentage.
+    fn term(&mut self) -> Option<(f64, bool)> {
+        let (mut v, mut percent) = self.unary()?;
+        loop {
+            let at = self.i;
+            let op = match self.peek() {
+                Some('*' | '×' | '·') => '*',
+                Some('/' | '÷' | ':') => '/',
+                Some('%') => '%',
+                Some('(' | 'π' | '√') => ' ', // "2(3+4)", "2π": multiplied without a sign
+                Some(c) if c.is_alphabetic() => match self.word_at(self.i).as_str() {
+                    "mod" => '%',
+                    word if OF.contains(&word) => '*',
+                    _ => ' ',
+                },
+                _ => break,
+            };
+            self.i += match op {
+                ' ' => 0,
+                _ if self.s[self.i].is_alphabetic() => self.word_at(self.i).chars().count(),
+                _ => 1,
+            };
+            let Some((r, _)) = self.unary() else {
+                self.i = at; // not a value after all: whatever is left decides
+                if op == ' ' {
+                    break;
+                }
+                return None;
+            };
+            self.ops += 1;
+            percent = false;
             v = match op {
-                b'*' => v * r,
-                b'/' => v / r,
-                _ => v % r,
+                '/' => v / r,
+                '%' => v % r,
+                _ => v * r,
             };
         }
-        Some(v)
+        Some((v, percent))
     }
 
-    fn unary(&mut self) -> Option<f64> {
-        if self.peek() == Some(b'-') {
-            self.i += 1; // a sign, not an operator: "-5" alone is no calculation
-            return Some(-self.unary()?);
+    fn unary(&mut self) -> Option<(f64, bool)> {
+        match self.peek()? {
+            '-' | '−' => {
+                self.i += 1; // a sign, not an operator: "-5" alone is no calculation
+                let (v, percent) = self.unary()?;
+                return Some((-v, percent));
+            }
+            '√' => {
+                self.i += 1;
+                self.ops += 1;
+                return Some((self.unary()?.0.sqrt(), false));
+            }
+            _ => {}
         }
-        let base = self.atom()?;
-        match self.eat(b"^") {
-            Some(_) => Some(base.powf(self.unary()?)), // right-associative
-            None => Some(base),
+        let (base, percent) = self.postfix()?;
+        let power = match (self.peek(), self.s.get(self.i + 1)) {
+            (Some('^'), _) => 1,
+            (Some('*'), Some('*')) => 2,
+            _ => return Some((base, percent)),
+        };
+        self.i += power;
+        self.ops += 1;
+        Some((base.powf(self.unary()?.0), false)) // right-associative
+    }
+
+    /// A value and what may follow it directly: `!`, `%`, `°`, `²`.
+    fn postfix(&mut self) -> Option<(f64, bool)> {
+        let (mut v, mut percent) = (self.atom()?, false);
+        loop {
+            v = match self.peek() {
+                Some('!') if v >= 0.0 && v <= 170.0 && v.fract() == 0.0 => (1..=v as u64).map(|n| n as f64).product(),
+                Some('°') => v.to_radians(),
+                Some('²') => v * v,
+                Some('³') => v * v * v,
+                // Between two values `%` is the remainder: "7 % 4".
+                Some('%') if !self.value_ahead(self.i + 1) => {
+                    percent = true;
+                    v / 100.0
+                }
+                _ => return Some((v, percent)),
+            };
+            self.i += 1;
+            self.ops += 1;
         }
     }
 
     fn atom(&mut self) -> Option<f64> {
-        if self.eat(b"(").is_some() {
-            let v = self.expr()?;
-            return self.eat(b")").map(|_| v);
+        match self.peek()? {
+            '(' => {
+                self.i += 1;
+                let v = self.expr()?;
+                (self.peek()? == ')').then(|| self.i += 1)?;
+                Some(v)
+            }
+            'π' => {
+                self.i += 1;
+                Some(PI)
+            }
+            c if c.is_ascii_digit() || c == '.' || c == ',' => self.number(),
+            c if c.is_alphabetic() => {
+                let word = self.word_at(self.i);
+                self.i += word.chars().count();
+                match word.as_str() {
+                    "pi" => return Some(PI),
+                    "tau" => return Some(TAU),
+                    "e" => return Some(E),
+                    _ => {}
+                }
+                // A function: its arguments in parentheses, separated by `;` or by `, `.
+                (self.peek()? == '(').then(|| self.i += 1)?;
+                let mut arguments = vec![self.expr()?];
+                while matches!(self.peek(), Some(';' | ',')) {
+                    self.i += 1;
+                    arguments.push(self.expr()?);
+                }
+                (self.peek()? == ')').then(|| self.i += 1)?;
+                self.ops += 1;
+                let x = arguments[0];
+                Some(match (word.as_str(), arguments.len()) {
+                    ("sqrt" | "wurzel", 1) => x.sqrt(),
+                    ("cbrt", 1) => x.cbrt(),
+                    ("abs", 1) => x.abs(),
+                    ("round", 1) => x.round(),
+                    ("floor", 1) => x.floor(),
+                    ("ceil", 1) => x.ceil(),
+                    ("sin", 1) => x.sin(),
+                    ("cos", 1) => x.cos(),
+                    ("tan", 1) => x.tan(),
+                    ("asin", 1) => x.asin(),
+                    ("acos", 1) => x.acos(),
+                    ("atan", 1) => x.atan(),
+                    ("ln", 1) => x.ln(),
+                    ("log" | "lg", 1) => x.log10(),
+                    ("log", 2) => x.log(arguments[1]),
+                    ("exp", 1) => x.exp(),
+                    ("round", 2) => (x * 10f64.powf(arguments[1])).round() / 10f64.powf(arguments[1]),
+                    ("min", _) => arguments.iter().copied().fold(f64::INFINITY, f64::min),
+                    ("max", _) => arguments.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    _ => return None,
+                })
+            }
+            _ => None,
         }
-        self.peek()?;
+    }
+
+    /// A number: "1.5", "1,5", "1.000.000", "1,000.50", "2.5e-3", "0xff", "0b1010".
+    fn number(&mut self) -> Option<f64> {
+        let radix = match (self.s[self.i], self.s.get(self.i + 1)) {
+            ('0', Some('x')) => 16,
+            ('0', Some('b')) => 2,
+            _ => 10,
+        };
+        if radix != 10 && self.s.get(self.i + 2).is_some_and(|c| c.is_digit(radix)) {
+            let digits: String = self.s[self.i + 2..].iter().take_while(|c| c.is_digit(radix)).collect();
+            self.i += 2 + digits.len();
+            return u64::from_str_radix(&digits, radix).ok().map(|v| v as f64);
+        }
         let start = self.i;
-        while matches!(self.s.get(self.i), Some(b'0'..=b'9' | b'.' | b',')) {
+        // A point or comma belongs to the number only between two digits, so "max(1, 5)" has two arguments.
+        while let Some(c) = self.s.get(self.i) {
+            let digit = |at: usize| self.s.get(at).is_some_and(char::is_ascii_digit);
+            if !(c.is_ascii_digit() || matches!(c, '.' | ',') && digit(self.i + 1) && (self.i == start || digit(self.i - 1))) {
+                break;
+            }
             self.i += 1;
         }
-        // A comma is a decimal separator too ("1,5").
-        std::str::from_utf8(&self.s[start..self.i]).ok()?.replace(',', ".").parse().ok()
+        let mut text: String = self.s[start..self.i].iter().collect();
+        let count = |mark: char| text.matches(mark).count();
+        // Of two kinds of marks the last one is the decimal one; a mark that repeats groups thousands.
+        let decimal = match (count('.'), count(',')) {
+            (0..=1, 0) => Some('.'),
+            (0, 1) => Some(','),
+            (0, _) | (_, 0) => None,
+            _ => text.rfind(['.', ',']).and_then(|at| text[at..].chars().next()),
+        };
+        text = text.chars().filter(|c| c.is_ascii_digit() || Some(*c) == decimal).map(|c| if c.is_ascii_digit() { c } else { '.' }).collect();
+        // "1e6", "2.5e-3": an exponent, if digits follow. Otherwise the `e` is Euler's number.
+        let signed = matches!(self.s.get(self.i + 1), Some('+' | '-')) as usize;
+        if self.s.get(self.i) == Some(&'e') && self.s.get(self.i + 1 + signed).is_some_and(char::is_ascii_digit) {
+            let exponent: String = self.s[self.i..].iter().enumerate().take_while(|(at, c)| *at <= signed || c.is_ascii_digit()).map(|(_, c)| *c).collect();
+            self.i += exponent.len();
+            text.push_str(&exponent);
+        }
+        text.parse().ok()
     }
 }
 
-/// Evaluates `s` if it is an arithmetic expression with at least one operator.
+/// Units by what they measure: every spelling, and how many of the first unit of its group one is.
+/// The first spelling is the one shown.
+#[rustfmt::skip]
+const UNITS: [(u8, &[&str], f64); 62] = [
+    (0, &["m", "meter", "metre", "meters"], 1.0), (0, &["mm"], 0.001), (0, &["cm"], 0.01), (0, &["km"], 1000.0),
+    (0, &["in", "inch", "inches", "zoll", "\""], 0.0254), (0, &["ft", "foot", "feet", "fuß", "'"], 0.3048), (0, &["yd", "yard", "yards"], 0.9144),
+    (0, &["mi", "mile", "miles", "meile", "meilen"], 1609.344), (0, &["nmi"], 1852.0),
+    (1, &["kg", "kilo"], 1.0), (1, &["mg"], 1e-6), (1, &["g", "gramm", "gram", "grams"], 0.001), (1, &["t", "tonne", "tonnen", "tonnes"], 1000.0),
+    (1, &["oz", "ounce", "ounces", "unze", "unzen"], 0.028349523125), (1, &["lb", "lbs", "pound", "pounds", "pfund"], 0.45359237), (1, &["st", "stone"], 6.35029318),
+    (2, &["l", "liter", "litre", "liters", "litres"], 1.0), (2, &["ml"], 0.001), (2, &["cl"], 0.01), (2, &["gal", "gallon", "gallons", "gallone", "gallonen"], 3.785411784),
+    (2, &["floz"], 0.0295735295625), (2, &["cup", "cups"], 0.2365882365), (2, &["pt", "pint", "pints"], 0.473176473),
+    (3, &["s", "sec", "secs", "second", "seconds", "sekunde", "sekunden"], 1.0), (3, &["ms"], 0.001), (3, &["min", "mins", "minute", "minutes", "minuten"], 60.0),
+    (3, &["h", "hr", "hrs", "hour", "hours", "std", "stunde", "stunden"], 3600.0), (3, &["d", "day", "days", "tag", "tage"], 86400.0),
+    (3, &["weeks", "w", "week", "woche", "wochen"], 604800.0), (3, &["years", "y", "yr", "year", "jahr", "jahre"], 31557600.0),
+    (4, &["B", "b", "byte", "bytes"], 1.0), (4, &["bit", "bits"], 0.125), (4, &["kB", "kb"], 1e3), (4, &["MB", "mb"], 1e6), (4, &["GB", "gb"], 1e9), (4, &["TB", "tb"], 1e12),
+    (4, &["KiB", "kib"], 1024.0), (4, &["MiB", "mib"], 1048576.0), (4, &["GiB", "gib"], 1073741824.0), (4, &["TiB", "tib"], 1099511627776.0),
+    (5, &["m/s"], 1.0), (5, &["km/h", "kmh", "kph"], 1.0 / 3.6), (5, &["mph"], 0.44704), (5, &["kn", "knot", "knots", "knoten"], 1852.0 / 3600.0),
+    (6, &["m²", "m2", "qm"], 1.0), (6, &["cm²", "cm2"], 1e-4), (6, &["km²", "km2"], 1e6), (6, &["ha", "hektar", "hectare", "hectares"], 1e4),
+    (6, &["ft²", "ft2", "sqft"], 0.09290304), (6, &["acres", "acre"], 4046.8564224),
+    (7, &["K", "k", "kelvin"], 1.0), (7, &["°C", "c", "°c", "celsius"], 1.0), (7, &["°F", "f", "°f", "fahrenheit"], 5.0 / 9.0),
+    (8, &["J", "j", "joule"], 1.0), (8, &["kJ", "kj"], 1e3), (8, &["cal"], 4.184), (8, &["kcal"], 4184.0), (8, &["Wh", "wh"], 3600.0), (8, &["kWh", "kwh"], 3.6e6),
+    (9, &["W", "w", "watt"], 1.0), (9, &["kW", "kw"], 1e3), (9, &["PS", "ps", "hp"], 735.49875),
+];
+
+/// What a temperature in a unit lies above absolute zero at its own zero, in that unit: 0 °C is 273.15 degrees up.
+fn zero(unit: &str) -> f64 {
+    match unit {
+        "°C" => 273.15,
+        "°F" => 459.67,
+        _ => 0.0,
+    }
+}
+
+fn unit(name: &str, group: Option<u8>) -> Option<(u8, &'static str, f64)> {
+    let known = UNITS.iter().find(|(kind, names, _)| names.contains(&name) && group.is_none_or(|group| group == *kind))?;
+    Some((known.0, known.1[0], known.2))
+}
+
+/// "5 km in mi", "(3+4) ft to m", "255 in hex": `left` in the unit or number system `target`.
+fn convert(left: &str, target: &str) -> Option<String> {
+    let mut p = Parser { s: left.chars().collect(), i: 0, ops: 0 };
+    let v = p.expr().filter(|v| v.is_finite())?;
+    p.peek();
+    let from: String = p.s[p.i..].iter().collect();
+    let whole = (from.is_empty() && v >= 0.0 && v.fract() == 0.0 && v < 1e15).then_some(v as u64);
+    match (target, whole) {
+        ("hex", Some(v)) => return Some(format!("0x{v:X}")),
+        ("bin" | "binary" | "binär", Some(v)) => return Some(format!("0b{v:b}")),
+        ("oct", Some(v)) => return Some(format!("0o{v:o}")),
+        ("dec", Some(v)) if p.ops == 0 && left.trim().starts_with('0') => return Some(v.to_string()), // "0xff in dec"
+        _ => {}
+    }
+    // The same spelling can be two units ("w" is watts and weeks): the pair has to measure the same thing.
+    let (to, from) = UNITS.iter().filter(|known| known.1.contains(&target)).find_map(|known| Some(((known.0, known.1[0], known.2), unit(from.trim(), Some(known.0))?)))?;
+    let base = (v + zero(from.1)) * from.2;
+    Some(format!("{} {}", shown(base / to.2 - zero(to.1), 6), to.1))
+}
+
+/// `v` with at most `digits` decimals, and never more than a number can hold: no "0.30000000000000004".
+fn shown(v: f64, digits: usize) -> String {
+    if v != 0.0 && (v.abs() >= 1e15 || v.abs() < 1e-9) {
+        return format!("{v:e}");
+    }
+    let text = format!("{v:.digits$}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    if text == "-0" { "0".into() } else { text.into() }
+}
+
+/// What `s` comes to, if it is a calculation or a conversion. A lone number or word is neither.
 pub fn eval(s: &str) -> Option<String> {
-    let mut p = Parser { s: s.as_bytes(), i: 0, ops: 0 };
+    let text = s.trim().to_lowercase();
+    for word in [" in ", " to ", " as ", " -> ", " → ", " nach ", " zu ", " en ", " a "] {
+        if let Some(result) = text.rsplit_once(word).and_then(|(left, target)| convert(left, target.trim())) {
+            return Some(result);
+        }
+    }
+    let mut p = Parser { s: text.chars().collect(), i: 0, ops: 0 };
     let v = p.expr()?;
     if p.peek().is_some() || p.ops == 0 || !v.is_finite() {
         return None;
     }
-    let text = format!("{v:.10}");
-    Some(text.trim_end_matches('0').trim_end_matches('.').to_string())
+    Some(shown(v, 10))
 }
 
 #[cfg(test)]
@@ -94,13 +331,63 @@ mod tests {
             ("(2+3)*4", "20"),
             ("10/4", "2.5"),
             ("2^10", "1024"),
+            ("2**10", "1024"),
             ("2^3^2", "512"),
             ("-2^2", "-4"),
             ("-(3-5)", "2"),
             ("1,5 * 2", "3"),
             ("0.1+0.2", "0.3"),
             ("7 % 4", "3"),
+            ("7 mod 4", "3"),
             ("100*1.19", "119"),
+            ("3 × 4 ÷ 2", "6"),
+            ("2(3+4)", "14"),
+            ("2pi", "6.2831853072"),
+            ("sqrt(16) + 1", "5"),
+            ("√16", "4"),
+            ("5!", "120"),
+            ("max(1; 5; 3)", "5"),
+            ("min(4, 2)", "2"),
+            ("round(2.567; 2)", "2.57"),
+            ("sin(90°)", "1"),
+            ("ln(e)", "1"),
+            ("log(1000)", "3"),
+            ("1.000.000 / 4", "250000"),
+            ("1,000.50 + 1", "1001.5"),
+            ("1e3 + 1", "1001"),
+            ("0xff + 1", "256"),
+            ("120 + 19%", "142.8"),
+            ("200 - 10%", "180"),
+            ("20% of 80", "16"),
+            ("15 % von 200", "30"),
+            ("50%", "0.5"),
+            ("3²", "9"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(eval(input).as_deref(), Some(want), "{input}");
+        }
+    }
+
+    #[test]
+    fn converts() {
+        let cases = [
+            ("5 km in mi", "3.106856 mi"),
+            ("1 mile to km", "1.609344 km"),
+            ("72 f in c", "22.222222 °C"),
+            ("100 c in f", "212 °F"),
+            ("0 c in k", "273.15 K"),
+            ("2 h in min", "120 min"),
+            ("1 gb in mb", "1000 MB"),
+            ("(1+1) kg in g", "2000 g"),
+            ("6 ft in cm", "182.88 cm"),
+            ("12 in in cm", "30.48 cm"),
+            ("100 km/h in mph", "62.137119 mph"),
+            ("2 w in d", "14 d"),
+            ("1 kw in w", "1000 W"),
+            ("255 in hex", "0xFF"),
+            ("5 in bin", "0b101"),
+            ("0xff in dec", "255"),
+            ("1,5 l in ml", "1500 ml"),
         ];
         for (input, want) in cases {
             assert_eq!(eval(input).as_deref(), Some(want), "{input}");
@@ -109,7 +396,8 @@ mod tests {
 
     #[test]
     fn rejects() {
-        for input in ["", "42", "safari", "1+", "(1+2", "1/0", "2 3", "1+a", "-5"] {
+        let inputs = ["", "42", "safari", "1+", "(1+2", "1/0", "2 3", "1+a", "-5", "e", "pi", "tan", "min", "max(", "x", "3d", "word in pages", "5 km in kg", "5 in cm", "c in f", "notes to self"];
+        for input in inputs {
             assert_eq!(eval(input), None, "{input}");
         }
     }

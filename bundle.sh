@@ -24,6 +24,9 @@ cat > Vela.app/Contents/Info.plist <<'PLIST'
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key><string>Vela</string>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleLocalizations</key>
+	<array><string>en</string><string>de</string><string>fr</string><string>es</string><string>it</string><string>pt-BR</string><string>pt-PT</string><string>nl</string><string>sv</string><string>da</string><string>nb</string><string>fi</string><string>pl</string></array>
 	<key>CFBundleIdentifier</key><string>local.vela</string>
 	<key>CFBundleExecutable</key><string>vela</string>
 	<key>CFBundleIconFile</key><string>Vela</string>
@@ -36,5 +39,10 @@ cat > Vela.app/Contents/Info.plist <<'PLIST'
 </dict>
 </plist>
 PLIST
-codesign --force --sign - Vela.app 2>/dev/null || true
+# macOS ties the permissions it gives (Accessibility, Full Disk Access) to the signature. Signed
+# for this Mac only ("-"), every build counts as a new app and has to be allowed again; with a
+# certificate of yours, VELA_SIGN="Apple Development: …" ./bundle.sh, the permissions stay.
+# Attributes that Finder or a synced folder hang on the files would make signing fail.
+xattr -cr Vela.app
+codesign --force --sign "${VELA_SIGN:--}" Vela.app 2>/dev/null || codesign --force --sign - Vela.app || echo "Vela.app is not signed: macOS will not remember its permissions"
 echo "Built $(pwd)/Vela.app"
