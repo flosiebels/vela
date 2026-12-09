@@ -99,15 +99,17 @@ pub fn check() {
 }
 
 /// Has macOS ask the user for what `wanted` says of Accessibility, if that was never asked.
-/// One question: being allowed to move windows comes with being allowed to press keys.
+/// One question at a time: being allowed to move windows usually comes with being allowed to
+/// press keys, so while the question about windows is open, none about keys is put next to it.
+/// Should macOS allow the windows and still not the keys, it is asked for those as well.
 pub fn ask_for_keys() {
     let wanted = wanted();
     if wanted & WINDOWS != 0 {
-        return ask_for_windows();
+        ask_for_windows();
     }
     // SAFETY: plain C calls without arguments.
     unsafe {
-        if wanted & KEYS != 0 && !CGPreflightPostEventAccess() {
+        if wanted & KEYS != 0 && !CGPreflightPostEventAccess() && (wanted & WINDOWS == 0 || AXIsProcessTrusted()) {
             CGRequestPostEventAccess();
         }
     }

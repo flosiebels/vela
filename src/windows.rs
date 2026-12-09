@@ -13,8 +13,9 @@ use objc2::{MainThreadMarker, msg_send};
 use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_foundation::{NSRect, NSString};
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, OnceLock};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -246,7 +247,8 @@ fn frame(window: &Element) -> Option<[f64; 4]> {
 }
 
 /// Does to the front window of the app with `pid` what the control of this `kind` is for.
-/// Every step is a question to that app, which may take its time: not for the main thread.
+/// Every step is a question to that app, which may take its time: not for the main thread,
+/// and for one thread only, `worker`'s, while Vela runs as the launcher.
 fn apply(kind: Kind, pid: i32, screens: &[Screen]) -> Option<()> {
     let window = front(pid)?;
     match kind {
@@ -296,9 +298,25 @@ pub fn act(at: usize) {
     let pid: i32 = unsafe { msg_send![&app, processIdentifier] };
     // The launcher never is the app in front; the settings can be, and they have one size and their own place.
     if pid != std::process::id() as i32 {
-        let (kind, screens) = (control.kind, screens(mtm));
-        std::thread::spawn(move || apply(kind, pid, &screens));
+        // Refused only if the worker is gone, which it is not while Vela runs.
+        let _ = worker().send((control.kind, pid, screens(mtm)));
     }
+}
+
+/// Where what is to be done to a window is handed in: one thread does it all, one after the
+/// other and in the order asked for. Two controls at once would each ask the window where it is
+/// and tell it where to go, and note where it was, in whichever order they got to it.
+fn worker() -> &'static Sender<(Kind, i32, Vec<Screen>)> {
+    static WORKER: OnceLock<Sender<(Kind, i32, Vec<Screen>)>> = OnceLock::new();
+    WORKER.get_or_init(|| {
+        let (hand_in, asked) = channel::<(Kind, i32, Vec<Screen>)>();
+        std::thread::spawn(move || {
+            for (kind, pid, screens) in asked {
+                apply(kind, pid, &screens);
+            }
+        });
+        hand_in
+    })
 }
 
 /// `vela --window [control [pid]]`: says where the front window of the app in front (or of the
