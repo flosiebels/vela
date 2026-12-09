@@ -26,7 +26,8 @@ Press the hotkey, type a few letters, press Return.
   into the app you are using (or to copy it, if Vela may not press keys there).
 - **Window controls**: put the window you are using on the left, right, top or bottom half of
   its screen, make it fill the screen or sit in its middle, or do what the three buttons in its
-  corner do: full screen, minimize, close. Each has a command in the launcher (`left half`,
+  corner do: full screen, minimize, close. Vela remembers where a window was before it put it
+  somewhere: ⌃ ⌥ ⌫ puts it back, and pressed again, back to where it was before that. Each has a command in the launcher (`left half`,
   `close window`, or just `window`) and can have a global shortcut; choose them in Settings.
 - **Commands**: Sleep, Turn Display Off, Restart, Shut Down, Log Out, Empty Trash, Toggle Dark Mode.
 - **Where you want it**: drag the search field (anywhere but on the text) to move Vela. It locks
@@ -62,6 +63,7 @@ Vela has no Dock icon. It lives behind its hotkey (⌥ Space by default) and a m
 | ⌃ ⌥ V | Show or hide the clipboard history (change it in Settings) |
 | ⌃ ⌥ ← → ↑ ↓ | Put the window in front on that half of its screen |
 | ⌃ ⌥ ↵, ⌃ ⌥ C | Make it fill the screen; put it in the middle |
+| ⌃ ⌥ ⌫ | Put it back where it was before; again goes further back |
 | ↑ ↓, Tab, Page Up/Down | Move the selection |
 | ↑ in the empty field | Bring back the last search, selected; ↑ again goes further back |
 | ↵ | Open the app, file or pane, run the command, switch the setting, copy the result, paste the copied text |
@@ -110,6 +112,7 @@ window_top = ctrl+alt+up
 window_bottom = ctrl+alt+down
 window_maximize = ctrl+alt+return
 window_center = ctrl+alt+c
+window_back = ctrl+alt+delete
 window_fullscreen =
 window_minimize =
 window_close =
@@ -157,6 +160,8 @@ of those folders: one permission, given once, instead of three questions.
 
 The window controls ask a window where it is and tell it where to go. Vela never reads what a
 window shows, and with the window controls switched off it does not ask about windows at all.
+Where windows were before Vela moved them (the last twenty places of the last forty windows) is
+kept in memory only, and gone when Vela quits.
 
 macOS ties these to the app's signature. `./bundle.sh` signs with the first "Apple Development"
 certificate in your keychain (or the one named in `VELA_SIGN`), so that a new build is the same
