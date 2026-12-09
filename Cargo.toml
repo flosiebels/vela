@@ -2,8 +2,31 @@
 name = "vela"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, private launcher for macOS"
 
+# The whole dependency tree is the objc2 bindings to system frameworks.
 [dependencies]
 objc2 = "0.6.5"
-objc2-app-kit = "0.3.2"
-objc2-foundation = "0.3.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSAttributedString", "NSDictionary", "NSFileManager", "NSGeometry", "NSObject",
+    "NSRange", "NSString", "NSThread", "NSURL", "NSValue", "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSAlert", "NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent",
+    "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPanel",
+    "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen",
+    "NSStringDrawing", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView",
+    "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics",
+] }
+
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
