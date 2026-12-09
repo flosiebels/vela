@@ -1,4 +1,5 @@
-//! The global hotkeys: one opens the launcher, one the clipboard history. They go
+//! The global hotkeys: one opens the launcher, one the clipboard history, and one for each
+//! window control that was given one. They go
 //! through Carbon, which needs no Accessibility permission and never sees any
 //! other key the user presses.
 //!
@@ -75,16 +76,50 @@ const NAMED: [(u32, &str, &str); 21] = [
 /// The hotkeys Vela listens for: what `set` and `clear` take as `slot`.
 pub const LAUNCHER: usize = 0;
 pub const CLIPBOARD: usize = 1;
+pub const WINDOWS: usize = 2; // the first of the window controls; the others follow in the order of `windows::CONTROLS`
 
-static REGISTERED: [AtomicPtr<c_void>; 2] = [AtomicPtr::new(std::ptr::null_mut()), AtomicPtr::new(std::ptr::null_mut())];
+const SLOTS: usize = WINDOWS + crate::windows::CONTROLS.len();
+
+static REGISTERED: [AtomicPtr<c_void>; SLOTS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS];
 static HANDLING: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn pressed(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32 {
     let mut id = EventHotKeyID { signature: 0, id: 0 };
     // SAFETY: asks the event for its hotkey id ('----' of type 'hkid'), which is what `id` has room for.
     unsafe { GetEventParameter(event, u32::from_be_bytes(*b"----"), u32::from_be_bytes(*b"hkid"), std::ptr::null_mut(), size_of::<EventHotKeyID>(), std::ptr::null_mut(), &mut id) };
-    if id.id as usize == CLIPBOARD + 1 { crate::ui::toggle_clipboard() } else { crate::ui::toggle() }
+    match (id.id as usize).wrapping_sub(1) {
+        LAUNCHER => crate::ui::toggle(),
+        CLIPBOARD => crate::ui::toggle_clipboard(),
+        slot => crate::windows::act(slot - WINDOWS),
+    }
     0
+}
+
+/// The hotkey the settings have for `slot`; empty if it has none.
+pub fn chosen(slot: usize) -> String {
+    let config = crate::config::get();
+    match slot {
+        LAUNCHER => config.hotkey.clone(),
+        CLIPBOARD => config.clipboard_hotkey.clone(),
+        slot => config.window_hotkeys.get(slot - WINDOWS).cloned().unwrap_or_default(),
+    }
+}
+
+/// Listens for the hotkey the settings have for `slot`. False if the system refuses it;
+/// a slot without a hotkey listens for nothing, and that is as it should be.
+pub fn listen(slot: usize) -> bool {
+    let hotkey = chosen(slot);
+    if hotkey.is_empty() {
+        clear(slot);
+    }
+    hotkey.is_empty() || set(slot, &hotkey)
+}
+
+/// Listens for the hotkeys of the window controls, or stops listening for them.
+pub fn windows(on: bool) {
+    for slot in WINDOWS..SLOTS {
+        if on { listen(slot); } else { clear(slot) } // doing without one that another app has
+    }
 }
 
 /// Parses a hotkey into a Carbon (key code, modifiers) pair.

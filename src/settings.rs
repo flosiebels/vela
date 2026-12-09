@@ -6,11 +6,11 @@ use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::ui::{self, Palette, is_dark, palette};
 use crate::index::Setting;
-use crate::{access, clipboard, config, hotkey, index};
+use crate::{access, clipboard, config, hotkey, index, windows};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, canvas, deferred, div, img, px, size, white,
+    App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions, canvas, deferred, div, img, px, size, white,
 };
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
@@ -18,6 +18,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel
 use objc2_app_kit::{NSApplication, NSEventType};
 use objc2_foundation::{NSObject, NSString};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -77,8 +78,14 @@ enum Tab {
     General,
     Search,
     Clipboard,
+    Windows,
     Privacy,
 }
+
+const TABS: [Tab; 5] = [Tab::General, Tab::Search, Tab::Clipboard, Tab::Windows, Tab::Privacy];
+
+/// Set while the settings are to open on their Privacy tab.
+static PRIVACY_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set while the settings are to open with the question for Full Disk Access on them.
 static ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -91,6 +98,7 @@ pub struct Settings {
     menu: Option<Menu>,       // the list that is open
     icon: Option<Sprite>,
     chevron: Option<Sprite>,
+    symbols: HashMap<&'static str, Option<Sprite>>, // of the window controls
     dark: bool,
     accent: Hsla,
 }
@@ -117,10 +125,15 @@ fn key_pressed() -> Option<(u16, usize)> {
     (event.r#type() == NSEventType::KeyDown).then(|| (event.keyCode(), event.modifierFlags().0))
 }
 
-/// The hotkey in `slot`, as the settings have it.
-fn hotkey_of(slot: usize) -> String {
-    let config = config::get();
-    if slot == hotkey::CLIPBOARD { config.clipboard_hotkey.clone() } else { config.hotkey.clone() }
+/// Writes down `new` as the hotkey in `slot`; empty for none.
+fn keep(slot: usize, new: String) {
+    config::update(|config| {
+        *match slot {
+            hotkey::LAUNCHER => &mut config.hotkey,
+            hotkey::CLIPBOARD => &mut config.clipboard_hotkey,
+            slot => &mut config.window_hotkeys[slot - hotkey::WINDOWS],
+        } = new
+    });
 }
 
 /// Whether one of the on/off settings is on.
@@ -134,6 +147,7 @@ pub fn state(setting: Setting) -> bool {
         Setting::Commands => config.commands,
         Setting::History => config.history,
         Setting::Drag => config.drag,
+        Setting::Windows => config.windows,
         Setting::Login => LOGIN.load(Ordering::Relaxed) == 2,
     }
 }
@@ -164,11 +178,18 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
             // Switched off, nothing is kept: what was recorded goes too.
             if on {
                 clipboard::load();
-                hotkey::set(hotkey::CLIPBOARD, &hotkey_of(hotkey::CLIPBOARD));
+                hotkey::listen(hotkey::CLIPBOARD);
                 access::ask_for_keys();
             } else {
                 clipboard::clear();
                 hotkey::clear(hotkey::CLIPBOARD);
+            }
+        }
+        Setting::Windows => {
+            config::update(|config| config.windows = on);
+            hotkey::windows(on);
+            if on {
+                access::ask_for_keys();
             }
         }
         Setting::Login => {
@@ -208,6 +229,7 @@ impl Settings {
         window.focus(&focus);
         cx.observe_window_appearance(window, |this, window, cx| {
             (this.dark, this.accent, this.chevron) = (is_dark(window), native::accent(), None);
+            this.symbols.clear();
             cx.notify();
         })
         .detach();
@@ -221,18 +243,19 @@ impl Settings {
         // Closed while recording: the old hotkey comes back.
         cx.on_release(|this, _| {
             if let Some(slot) = this.recording {
-                hotkey::set(slot, &hotkey_of(slot));
+                hotkey::listen(slot);
             }
         })
         .detach();
         Settings {
             focus,
-            tab: Tab::General,
+            tab: if PRIVACY_FIRST.swap(false, Ordering::Relaxed) { Tab::Privacy } else { Tab::General },
             recording: None,
             note: t("Click to record a new shortcut."),
             menu: None,
             icon: art::icon_sprite(64.0),
             chevron: None,
+            symbols: HashMap::new(),
             dark: is_dark(window),
             accent: native::accent(),
         }
@@ -256,7 +279,7 @@ impl Settings {
     /// Ends recording with the hotkey from the settings in force.
     fn finish(&mut self, note: &'static str) {
         let Some(slot) = self.recording.take() else { return };
-        self.note = match (hotkey::set(slot, &hotkey_of(slot)), note) {
+        self.note = match (hotkey::listen(slot), note) {
             (false, _) => t("That shortcut is not available."),
             (true, "") => t("Click to record a new shortcut."),
             (true, note) => note,
@@ -271,9 +294,14 @@ impl Settings {
                 let modified = flags & (1 << 17 | 1 << 18 | 1 << 19 | 1 << 20) != 0;
                 match hotkey::from_event(code, flags) {
                     _ if code == 53 && !modified => self.finish(""), // Escape cancels
-                    None => {}                                       // a plain key cannot be a hotkey: keep waiting
+                    // Delete leaves the slot without a hotkey. The launcher has to have one.
+                    _ if code == 51 && !modified && slot != hotkey::LAUNCHER => {
+                        keep(slot, String::new());
+                        self.finish("");
+                    }
+                    None => {} // a plain key cannot be a hotkey: keep waiting
                     Some(new) if hotkey::set(slot, &new) => {
-                        config::update(|config| *(if slot == hotkey::CLIPBOARD { &mut config.clipboard_hotkey } else { &mut config.hotkey }) = new);
+                        keep(slot, new);
                         self.finish("");
                     }
                     Some(_) => self.finish(t("That shortcut is not available.")),
@@ -314,7 +342,7 @@ impl Settings {
     }
 
     /// A push button.
-    fn button(&self, id: &'static str, title: impl Into<SharedString>, colors: &Palette) -> Stateful<Div> {
+    fn button(&self, id: impl Into<ElementId>, title: impl Into<SharedString>, colors: &Palette) -> Stateful<Div> {
         let hover = colors.primary.opacity(0.14);
         div()
             .id(id)
@@ -334,11 +362,17 @@ impl Settings {
 
     /// The button that shows a hotkey and, once clicked, takes the next key press as the new one.
     fn recorder(&self, slot: usize, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let title = if self.recording == Some(slot) { t("Press a shortcut…").to_string() } else { hotkey::label(&hotkey_of(slot)) };
-        self.button(if slot == hotkey::CLIPBOARD { "clipboard hotkey" } else { "hotkey" }, title, colors).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.finish(""); // of the other hotkey, should that be recording
+        let (chosen, recording) = (hotkey::chosen(slot), self.recording == Some(slot));
+        let title = match (recording, chosen.is_empty()) {
+            (true, _) => t("Press a shortcut…").to_string(),
+            (false, true) => t("None").to_string(),
+            (false, false) => hotkey::label(&chosen),
+        };
+        let button = self.button(("hotkey", slot), title, colors).when(chosen.is_empty() && !recording, |button| button.text_color(colors.secondary));
+        button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.finish(""); // of another hotkey, should that be recording
             hotkey::clear(slot); // or pressing the current hotkey would act instead of being recorded
-            (this.recording, this.note) = (Some(slot), "");
+            (this.recording, this.note) = (Some(slot), if slot == hotkey::LAUNCHER { "" } else { t("Press ⌫ to remove the shortcut.") });
             cx.notify();
         }))
     }
@@ -353,7 +387,8 @@ impl Settings {
         if !usable {
             return switch.opacity(0.4);
         }
-        switch.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+        switch.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.finish(""); // a hotkey still being recorded may be one this switches off
             set(setting, !on, cx);
             cx.notify();
         }))
@@ -485,8 +520,26 @@ impl Settings {
             .child(div().mt(px(14.0)).child(forget))
     }
 
+    /// The window controls, each with its shortcut.
+    fn windows(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let page = page()
+            .child(div().h(px(12.0)))
+            .child(card(vec![row(t("Window controls"), self.switch("windows", Setting::Windows, cx))], colors))
+            .child(remark(t("Arrange, minimize or close the window you are using, with a shortcut or from the search field."), colors));
+        if !config.windows {
+            return page;
+        }
+        let (dark, mut rows) = (self.dark, Vec::new());
+        for (at, control) in windows::CONTROLS.iter().enumerate() {
+            let symbol = self.symbols.entry(control.symbol).or_insert_with(|| art::glyph(control.symbol, 13.0, 18.0, dark, 0.75)).clone();
+            let symbol = div().size(px(18.0)).flex_none().children(symbol.map(|symbol| img(symbol).size(px(18.0))));
+            rows.push(row(div().flex().items_center().child(symbol).child(div().ml(px(9.0)).child(t(control.name))), self.recorder(hotkey::WINDOWS + at, colors, cx)).h(px(36.0)));
+        }
+        page.child(caption(t("Shortcuts"), colors)).child(card(rows, colors)).child(hint(self.note, colors))
+    }
+
     /// What Vela may do on this Mac, and what it does with that.
-    fn privacy(&mut self, colors: &Palette) -> Div {
+    fn privacy(&mut self, config: &config::Config, colors: &Palette) -> Div {
         let heading = div()
             .flex()
             .items_center()
@@ -504,10 +557,10 @@ impl Settings {
             true => row(title, div().text_size(px(12.0)).text_color(colors.secondary).child(t("Allowed"))),
             false => row(title, self.button(id, t("Allow…"), colors).on_click(move |_, _, _| access::open_settings(what))),
         };
-        // Only pasting presses keys.
-        let mut rows = vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK)];
-        if config::get().clipboard {
-            rows.push(access(t("Accessibility"), "ask keys", access::KEYS));
+        // Only pasting presses keys, and only the window controls move windows.
+        let (mut rows, wanted) = (vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK)], access::wanted());
+        if wanted != 0 {
+            rows.push(access(t("Accessibility"), "ask keys", wanted));
         }
         let does = [
             t("Reads the names of your apps and of the panes in System Settings."),
@@ -530,6 +583,7 @@ impl Settings {
             .child(card(rows, colors))
             .child(remark(t("Full Disk Access lets Vela find every file on this Mac. macOS grants it only in System Settings; Vela has to be reopened afterwards."), colors))
             .child(remark(t("Accessibility lets Vela paste a clipboard entry into the app you are using. Without it, the entry is only copied."), colors))
+            .children(config.windows.then(|| remark(t("Accessibility also lets the window controls move, resize and close the window you are using. Vela never reads what a window shows."), colors)))
             .child(caption(t("What Vela does"), colors))
             .child(list)
             .child(div().mt(px(16.0)).flex().child(folder).child(self.button("quit", t("Quit Vela"), colors).ml(px(8.0)).on_click(|_, _, cx| cx.quit())))
@@ -542,7 +596,7 @@ fn page() -> Div {
 }
 
 /// A setting: its name on the left, its control on the right.
-fn row(title: &'static str, control: impl IntoElement) -> Div {
+fn row(title: impl IntoElement, control: impl IntoElement) -> Div {
     div().h(px(40.0)).pl(px(14.0)).pr(px(12.0)).flex().items_center().justify_between().text_size(px(13.0)).child(title).child(control)
 }
 
@@ -576,16 +630,15 @@ fn hint(text: &'static str, colors: &Palette) -> Div {
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (colors, config) = (palette(self.dark), config::get().clone());
-        let tabs = [Tab::General, Tab::Search, Tab::Clipboard, Tab::Privacy];
-        let chosen = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        let chosen = TABS.iter().position(|tab| *tab == self.tab).unwrap_or(0);
         let bar = self.choice(
             "tab",
-            &[t("General"), t("Search"), t("Clipboard"), t("Privacy")],
+            &[t("General"), t("Search"), t("Clipboard"), t("Windows"), t("Privacy")],
             chosen,
             24.0,
             |this, tab, cx| {
                 this.finish("");
-                (this.tab, this.menu) = ([Tab::General, Tab::Search, Tab::Clipboard, Tab::Privacy][tab], None);
+                (this.tab, this.menu) = (TABS[tab], None);
                 this.look(cx);
             },
             &colors,
@@ -595,7 +648,8 @@ impl Render for Settings {
             Tab::General => self.general(&config, &colors, cx),
             Tab::Search => self.search(&colors, cx),
             Tab::Clipboard => self.clipboard(&config, &colors, cx),
-            Tab::Privacy => self.privacy(&colors),
+            Tab::Windows => self.windows(&config, &colors, cx),
+            Tab::Privacy => self.privacy(&config, &colors),
         };
 
         // How tall everything above came out, which is how tall the window has to be.
@@ -639,6 +693,16 @@ impl Render for Settings {
 pub fn ask(cx: &mut App) {
     let asked = STATE.with_borrow(|state| state.window).and_then(|window| window.update(cx, |this, window, cx| this.ask(window, cx)).ok());
     ASK.store(asked.is_none(), Ordering::Relaxed); // a window still to be opened asks once it is there
+    open(cx);
+}
+
+/// Opens the settings on the tab that says what Vela may do and does.
+pub fn open_privacy(cx: &mut App) {
+    PRIVACY_FIRST.store(true, Ordering::Relaxed);
+    let shown = STATE.with_borrow(|state| state.window).and_then(|window| window.update(cx, |this, _, cx| (this.tab = Tab::Privacy, cx.notify())).ok());
+    if shown.is_some() {
+        PRIVACY_FIRST.store(false, Ordering::Relaxed);
+    }
     open(cx);
 }
 
