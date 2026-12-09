@@ -1,7 +1,7 @@
 //! What can be launched: installed apps plus a few system commands, ranked by
 //! fuzzy score and by how often each one was launched before.
 
-use crate::config;
+use crate::{config, windows};
 use crate::fuzzy::{self, MAX_KEY};
 use crate::lang::{self, t};
 use crate::learn::{self, Learned};
@@ -33,6 +33,7 @@ pub enum Action {
     Toggle(Setting), // switches one of Vela's settings on or off
     Theme(u8),       // 0 follows the system, 1 light, 2 dark
     Center,          // puts the launcher back where it is by default
+    Window(usize),   // one of `windows::CONTROLS`, done to the window in front
 }
 
 /// The settings that are either on or off.
@@ -46,6 +47,7 @@ pub enum Setting {
     Commands,
     History,
     Drag,
+    Windows,
 }
 
 /// The colors macOS gives its own icons of this kind.
@@ -64,6 +66,12 @@ const fn command(name: &'static str, symbol: &'static str, color: u32, action: A
     Command { name, symbol, color, action }
 }
 
+/// The command for one of the window controls.
+const fn window(at: usize) -> Command {
+    let control = &windows::CONTROLS[at];
+    command(control.name, control.symbol, control.color, Action::Window(at))
+}
+
 /// Restart, shut down and log out go through loginwindow, which shows the
 /// system's own confirmation dialog first.
 pub static COMMANDS: &[Command] = &[
@@ -79,6 +87,16 @@ pub static COMMANDS: &[Command] = &[
     command("Learn from what I open", "sparkles", PURPLE, Action::Toggle(Setting::History)),
     command("Move by dragging", "arrow.up.and.down.and.arrow.left.and.right", TEAL, Action::Toggle(Setting::Drag)),
     command("Reset position", "scope", TEAL, Action::Center),
+    command("Window controls", "macwindow", BLUE, Action::Toggle(Setting::Windows)),
+    window(0),
+    window(1),
+    window(2),
+    window(3),
+    window(4),
+    window(5),
+    window(6),
+    window(7),
+    window(8),
     command("Automatic", "circle.lefthalf.filled", GRAY, Action::Theme(0)),
     command("Light", "sun.max.fill", YELLOW, Action::Theme(1)),
     command("Dark", "moon.fill", INDIGO, Action::Theme(2)),
@@ -360,6 +378,7 @@ impl Index {
         let offered = |command: &&Command| match command.action {
             Action::Shell(_) => config.commands,
             Action::Clipboard => config.clipboard,
+            Action::Window(_) => config.windows,
             _ => true,
         };
         let mut entries = Vec::new();
@@ -368,9 +387,12 @@ impl Index {
             // every further spelling also matches letters that were meant for something else.
             let all = titles(command);
             let mut names: Vec<String> = spoken.iter().filter_map(|language| lang::position(language)).map(|at| all[at].clone()).collect();
-            // Vela's own commands do not carry its name, but are found by it.
-            if !matches!(command.action, Action::Shell(_)) {
-                names.push(format!("Vela {}", all[0]));
+            // Vela's own commands do not carry its name, but are found by it; nor does every
+            // window control say that it is one.
+            match command.action {
+                Action::Shell(_) => {}
+                Action::Window(_) => names.extend(spoken.iter().filter_map(|language| lang::position(language)).map(|at| format!("{} {}", lang::every("Windows")[at], all[at]))),
+                _ => names.push(format!("Vela {}", all[0])),
             }
             entries.push(Entry::new(names[0].clone(), &names, Kind::Command(command)));
         }

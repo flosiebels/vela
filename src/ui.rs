@@ -9,7 +9,7 @@ use crate::index::{Action, Index, Kind};
 use crate::lang::t;
 use crate::native::{self, Native, later};
 use crate::lang;
-use crate::{access, calc, clipboard, config, settings};
+use crate::{access, calc, clipboard, config, hotkey, settings, windows};
 use gpui::prelude::*;
 use gpui::{
     App, AsyncApp, Bounds, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -113,6 +113,7 @@ pub struct Launcher {
     icons: Vec<Option<Sprite>>,               // per entry
     kinds: HashMap<String, Option<Sprite>>,   // per type of file
     stamps: HashMap<u64, SharedString>,       // when a text was copied, in words
+    shortcuts: HashMap<usize, SharedString>,  // of the window controls, as they are shown
     art: HashMap<&'static str, Option<Sprite>>, // fixed images: glyphs, the mark
     rendered: Receiver<(usize, Sprite)>,      // app icons arriving from the worker thread
     dark: bool,
@@ -191,6 +192,7 @@ impl Launcher {
             icons: Vec::new(),
             kinds: HashMap::new(),
             stamps: HashMap::new(),
+            shortcuts: HashMap::new(),
             art: HashMap::new(),
             rendered: channel().1,
             index: Index::with(Vec::new()),
@@ -515,6 +517,7 @@ impl Launcher {
     /// After the window was hidden: back to an empty search, so the next show has nothing to do.
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.files.clear();
+        self.shortcuts.clear(); // the settings may give them others meanwhile
         self.recalled = 0;
         self.enter(Mode::Search, cx);
     }
@@ -569,6 +572,12 @@ impl Launcher {
                         Action::Quit => cx.quit(),
                         Action::Clipboard => return self.enter(Mode::Clipboard, cx), // stays open, showing the history
                         Action::Center => return center(cx),                         // stays open, and is seen to go back
+                        Action::Window(at) => {
+                            // Once the launcher is gone: it is the window behind it that is meant.
+                            let at = *at;
+                            later(cx, hide);
+                            return later(cx, move || windows::act(at));
+                        }
                     },
                 }
             }
@@ -796,6 +805,11 @@ impl Launcher {
                     Kind::Command(command) => match command.action {
                         Action::Toggle(setting) => if settings::state(setting) { t("On") } else { t("Off") }.into(),
                         Action::Theme(theme) => if config::get().theme == theme { "✓" } else { "" }.into(),
+                        // A window control says which keys do the same.
+                        Action::Window(at) => {
+                            let shortcut = || Some(hotkey::chosen(hotkey::WINDOWS + at)).filter(|chosen| !chosen.is_empty()).map_or(t("Command").into(), |chosen| hotkey::label(&chosen).into());
+                            self.shortcuts.entry(at).or_insert_with(shortcut).clone()
+                        }
                         _ => t("Command").into(),
                     },
                 };

@@ -24,6 +24,10 @@ Press the hotkey, type a few letters, press Return.
   Files that programs keep for themselves (in a Library, a hidden folder, `node_modules`, inside an app) come last.
 - **Clipboard history**: the last 200 texts you copied. Search them, press Return to paste one
   into the app you are using (or to copy it, if Vela may not press keys there).
+- **Window controls**: put the window you are using on the left, right, top or bottom half of
+  its screen, make it fill the screen or sit in its middle, or do what the three buttons in its
+  corner do: full screen, minimize, close. Each has a command in the launcher (`left half`,
+  `close window`, or just `window`) and can have a global shortcut; choose them in Settings.
 - **Commands**: Sleep, Turn Display Off, Restart, Shut Down, Log Out, Empty Trash, Toggle Dark Mode.
 - **Where you want it**: drag the search field (anywhere but on the text) to move Vela. It locks
   in at the edges and in the middle of the screen, with a tick on a trackpad, and stays there.
@@ -56,6 +60,8 @@ Vela has no Dock icon. It lives behind its hotkey (⌥ Space by default) and a m
 |---|---|
 | ⌥ Space | Show or hide the launcher (change it in Settings) |
 | ⌃ ⌥ V | Show or hide the clipboard history (change it in Settings) |
+| ⌃ ⌥ ← → ↑ ↓ | Put the window in front on that half of its screen |
+| ⌃ ⌥ ↵, ⌃ ⌥ C | Make it fill the screen; put it in the middle |
 | ↑ ↓, Tab, Page Up/Down | Move the selection |
 | ↑ in the empty field | Bring back the last search, selected; ↑ again goes further back |
 | ↵ | Open the app, file or pane, run the command, switch the setting, copy the result, paste the copied text |
@@ -69,11 +75,17 @@ Vela has no Dock icon. It lives behind its hotkey (⌥ Space by default) and a m
 The search field also takes clicks, double clicks and dragging, dead keys and input methods.
 In the clipboard history, ⌫ in the empty field leads back to the normal search.
 
+The window shortcuts work in every app. Each can be changed or removed in Settings, under Windows,
+where full screen, minimize and close can be given shortcuts too: click one and press the new
+keys, or ⌫ for none.
+
 ![Clipboard history](docs/clipboard.png)
 
 ## Settings
 
 ![Settings](docs/settings.png)
+
+![The window controls and their shortcuts](docs/windows.png)
 
 Settings live in `~/Library/Application Support/Vela/settings`, a plain text file:
 
@@ -91,6 +103,16 @@ clipboard_hotkey = ctrl+alt+v
 asked_disk = yes          # Vela asked for Full Disk Access once
 drag = yes                # the search field can be dragged to move Vela
 position = 0.5000,0.8000  # the middle of its top edge, as parts of the screen's width and height from the bottom left
+windows = yes             # the window controls: their shortcuts and their commands in the launcher
+window_left = ctrl+alt+left         # a hotkey each, written like the one above; empty for none
+window_right = ctrl+alt+right
+window_top = ctrl+alt+up
+window_bottom = ctrl+alt+down
+window_maximize = ctrl+alt+return
+window_center = ctrl+alt+c
+window_fullscreen =
+window_minimize =
+window_close =
 ```
 
 ## Privacy
@@ -128,10 +150,13 @@ what it does with them.
 | Permission | What for | How it is given |
 |---|---|---|
 | Full Disk Access | finding files wherever macOS guards them | only by you, in System Settings; the Privacy tab leads there. Vela has to be reopened afterwards |
-| Accessibility | pressing ⌘V for you, to paste a clipboard entry | macOS asks at the first launch; without it the entry is copied |
+| Accessibility | pressing ⌘V for you, to paste a clipboard entry; moving, resizing and closing the window in front for the window controls | macOS asks at the first launch; without it the entry is copied, and the window controls lead to the Privacy tab instead of moving anything |
 
 Vela never looks into Desktop, Documents or Downloads itself, so macOS does not ask about each
 of those folders: one permission, given once, instead of three questions.
+
+The window controls ask a window where it is and tell it where to go. Vela never reads what a
+window shows, and with the window controls switched off it does not ask about windows at all.
 
 macOS ties these to the app's signature. `./bundle.sh` signs with the first "Apple Development"
 certificate in your keychain (or the one named in `VELA_SIGN`), so that a new build is the same
@@ -191,11 +216,12 @@ How it gets there:
 | `src/index.rs` | apps, System Settings panes, commands, opened files, their names in each language, ranking |
 | `src/learn.rs` | what is learned from use, and how it fades |
 | `src/access.rs` | permissions: which Vela has, asking for them, pasting |
+| `src/windows.rs` | the window controls: where a window goes, and telling it so |
 | `src/files.rs` | files and folders, through Spotlight |
 | `src/clipboard.rs` | the clipboard history |
 | `src/fuzzy.rs` | matching and ranking |
 | `src/calc.rs` | calculator and unit conversion |
-| `src/hotkey.rs` | the two global hotkeys |
+| `src/hotkey.rs` | the global hotkeys: the launcher's, the clipboard history's, one per window control |
 | `src/config.rs` | the settings file |
 | `src/lang.rs`, `lang/*.txt` | translations, one `English = Translation` line each |
 | `src/bench.rs` | `--bench`, `--icon file.png`, and `--shot file.png [query\|clipboard:query\|settings] [language] [theme]` for screenshots |
@@ -203,8 +229,10 @@ How it gets there:
 `--shot` and `VELA_UNSEEN=1 vela --bench` show their windows where no screen is, so nothing flashes
 while you work. `vela --files text [list]` prints how many files each of Spotlight's answers has and how long it took,
 `vela --apps text [language]` the same for apps, panes, commands and the calculator.
+`vela --window [control [pid]]` prints where the window in front is and where each control would put
+it, or does one of them (`left`, `maximize`, `close`…) to it.
 
-About 5,200 lines on top of GPUI and the `objc2` crates. GPUI is built with its `runtime_shaders`
+About 5,700 lines on top of GPUI and the `objc2` crates. GPUI is built with its `runtime_shaders`
 feature, so Xcode's Metal toolchain is not needed; the shaders are compiled at launch instead, which
 is part of the launch time above. `cargo test` checks, among other things, that every text in the
 code has a translation in every language.
