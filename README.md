@@ -9,6 +9,8 @@ Press the hotkey, type a few letters, press Return.
 - **Apps**: fuzzy search over everything in the Applications folders, most used first.
 - **Commands**: Sleep, Turn Display Off, Restart, Shut Down, Log Out, Empty Trash, Toggle Dark Mode.
 - **Calculator**: type `(12+30)*2`, press Return to copy the result.
+- **Glass**: the window is Liquid Glass on macOS 26 and later and frosted glass before that, so the
+  desktop shows through, blurred. The list scrolls smoothly, with the keys, the wheel and the trackpad.
 - **13 languages**: English, Deutsch, Français, Español, Italiano, Português (Brasil and Portugal),
   Nederlands, Svenska, Dansk, Norsk, Suomi, Polski. Commands are also found by their English names.
 
@@ -70,14 +72,16 @@ Measured by `vela --bench` on the machine it was built on (Apple silicon, 131 ap
 |---|---|---|
 | Search per keystroke | p99 < 100 µs | p99 3 µs |
 | Search over 10,000 entries | p99 < 1 ms | p99 0.11 ms |
-| Keystroke → frame handed to the window server | p99 < 2 ms | p50 1.0 ms, p99 1.6–1.8 ms |
-| Hotkey → window on screen | p99 < 5 ms | p50 0.5 ms, p99 1.2–3.3 ms |
-| Hotkey → ready for typing | p99 < 5 ms | p50 1.2–2.2 ms, p99 2.6–5.2 ms |
-| Launch → hotkey ready | < 50 ms | **55–70 ms** (missed: an empty AppKit app takes 52–60 ms here) |
-| Idle | no timers, < 30 MB | 0.0 % CPU, no wakeups, 29 MB |
-| Binary | < 1 MB | 0.66 MB |
+| Keystroke → frame handed to the window server | p99 < 2 ms | p50 0.6–1.0 ms, p99 1.6–2.0 ms |
+| Hotkey → window on screen | p99 < 5 ms | p50 0.5–1.2 ms, p99 1.9–4.1 ms |
+| Hotkey → ready for typing | p99 < 5 ms | p50 1.7–3.0 ms, **p99 3.6–6.4 ms** (on the line) |
+| Launch → hotkey ready | < 50 ms | **62–89 ms** (missed: an empty AppKit app takes 52–60 ms here) |
+| Idle | no timers, < 30 MB | 0.0 % CPU, no wakeups, **30–31 MB** (just missed) |
+| Binary | < 1 MB | 0.67 MB |
 
 The ranges are across runs; the upper ends come from runs while the machine was busy.
+Liquid Glass costs about 0.7 ms each time the window takes the keyboard, after it is already
+visible, and 1–2 MB of memory. Typing and searching do not touch the glass and cost what they did.
 `vela --bench 100` types with 100 ms pauses instead of 16 ms, which is harder: the CPU has gone
 to sleep in between.
 
@@ -91,6 +95,9 @@ How it gets there:
 - Everything that can be drawn twice is drawn once: icons, text lines, the selection and the
   footer are cached as bitmaps or laid-out lines.
 - The window is built at launch and only ordered front on the hotkey; pixels first, keyboard focus after.
+- The blur is the system's: a glass view lies behind the drawing, and the window server does the
+  rest. Vela draws no pixel more for it.
+- Scrolling runs on a timer that exists only while the list moves. At rest there is no timer at all.
 
 ## Code
 
@@ -105,7 +112,10 @@ How it gets there:
 | `src/hotkey.rs` | the global hotkey |
 | `src/config.rs` | the settings file |
 | `src/lang.rs`, `lang/*.txt` | translations, one `English = Translation` line each |
-| `src/bench.rs` | `--bench`, and `--shot file.png [query\|settings] [language] [theme]` for screenshots |
+| `src/bench.rs` | `--bench`, `--icon file.png`, and `--shot file.png [query\|settings] [language] [theme] [wallpaper]` for screenshots |
 
-About 2,400 lines, with the `objc2` crates as the only dependencies. `cargo test` checks, among
+`--shot` shows its window where no screen is, so nothing flashes while you work. Glass is drawn a
+little lighter there than on a real desktop; `VELA_SEEN=1` takes the picture on screen instead.
+
+About 2,900 lines, with the `objc2` crates as the only dependencies. `cargo test` checks, among
 other things, that every text in the code has a translation in every language.

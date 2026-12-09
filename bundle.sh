@@ -6,6 +6,18 @@ cargo build --release
 rm -rf Vela.app
 mkdir -p Vela.app/Contents/MacOS
 cp target/release/vela Vela.app/Contents/MacOS/vela
+
+# The icon, which Vela draws itself, in every size macOS asks for.
+mkdir -p Vela.app/Contents/Resources
+icons="$(mktemp -d)/Vela.iconset"
+mkdir "$icons"
+target/release/vela --icon "$icons/icon_512x512@2x.png"
+for size in 16 32 128 256 512; do
+	sips -z $size $size "$icons/icon_512x512@2x.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
+	[ $size = 512 ] || sips -z $((size * 2)) $((size * 2)) "$icons/icon_512x512@2x.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o Vela.app/Contents/Resources/Vela.icns
+
 cat > Vela.app/Contents/Info.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -14,6 +26,7 @@ cat > Vela.app/Contents/Info.plist <<'PLIST'
 	<key>CFBundleName</key><string>Vela</string>
 	<key>CFBundleIdentifier</key><string>local.vela</string>
 	<key>CFBundleExecutable</key><string>vela</string>
+	<key>CFBundleIconFile</key><string>Vela</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>0.1.0</string>
 	<key>CFBundleVersion</key><string>1</string>

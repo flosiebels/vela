@@ -94,23 +94,29 @@ pub fn run(start: Instant, gap: Option<u64>) {
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
     fn CGWindowListCreateImage(bounds: objc2_foundation::NSRect, option: u32, window: u32, image: u32) -> *mut std::ffi::c_void;
+    fn CGWindowListCreateImageFromArray(bounds: objc2_foundation::NSRect, windows: *const std::ffi::c_void, image: u32) -> *mut std::ffi::c_void;
+    fn CFArrayCreate(allocator: *const std::ffi::c_void, values: *const *const std::ffi::c_void, count: isize, callbacks: *const std::ffi::c_void) -> *const std::ffi::c_void;
     fn CGImageDestinationCreateWithURL(url: &objc2_foundation::NSURL, kind: &objc2_foundation::NSString, count: usize, options: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn CGImageDestinationAddImage(destination: *mut std::ffi::c_void, image: *mut std::ffi::c_void, properties: *const std::ffi::c_void);
     fn CGImageDestinationFinalize(destination: *mut std::ffi::c_void) -> bool;
 }
 
-/// `vela --shot file.png [query | settings] [language] [theme]`: saves a picture
+/// `vela --shot file.png [query | settings] [language] [theme] [backdrop.jpg]`: saves a picture
 /// of the launcher with `query` typed (`↓` presses the down arrow, `⌘a` Command-A), or of the
 /// settings window.
 pub fn shot(arguments: &[String]) {
     use objc2::{class, msg_send, runtime::AnyObject};
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
     let (Some(path), subject) = (arguments.first(), arguments.get(1).map_or("", String::as_str)) else { return };
+    // Both windows are shown where no screen is, and neither takes the keyboard. With VELA_SEEN
+    // set they appear on screen instead: only there does the system render glass exactly.
+    let seen = std::env::var_os("VELA_SEEN").is_some();
     let window = if subject == "settings" {
+        crate::settings::UNSEEN.store(!seen, std::sync::atomic::Ordering::Relaxed);
         crate::settings::open();
         crate::settings::window()
     } else {
-        ui::show();
+        if seen { ui::present() } else { ui::stage() }
         let mut keys = subject.chars();
         while let Some(key) = keys.next() {
             match key {
@@ -126,13 +132,59 @@ pub fn shot(arguments: &[String]) {
         let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), currentRunLoop];
         let until: *mut AnyObject = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.7f64];
         let _: () = msg_send![run_loop, runUntilDate: until];
-        let null = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
-        let image = CGWindowListCreateImage(null, 1 << 3, window as u32, 1 << 3);
+        // The window alone, or with a picture as fifth argument, the window in front of that
+        // picture, which shows how translucent it is.
+        let null = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0)); // "all of it"
+        let image;
+        if let Some(picture) = arguments.get(4) {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let shown: *mut AnyObject = msg_send![app, windowWithWindowNumber: window];
+            let (frame, level): (NSRect, isize) = (msg_send![shown, frame], msg_send![shown, level]);
+            let margin = 48.0;
+            let around = NSRect::new(NSPoint::new(frame.origin.x - margin, frame.origin.y - margin), NSSize::new(frame.size.width + 2.0 * margin, frame.size.height + 2.0 * margin));
+            let backdrop: *mut AnyObject = msg_send![class!(NSWindow), alloc];
+            let backdrop: *mut AnyObject = msg_send![backdrop, initWithContentRect: around, styleMask: 0usize, backing: 2usize, defer: false];
+            let image_file: *mut AnyObject = msg_send![class!(NSImage), alloc];
+            let image_file: *mut AnyObject = msg_send![image_file, initWithContentsOfFile: &*NSString::from_str(picture)];
+            let view: *mut AnyObject = msg_send![class!(NSImageView), imageViewWithImage: image_file];
+            let _: () = msg_send![view, setImageScaling: 1usize]; // fill, whatever the proportions
+            let _: () = msg_send![backdrop, setContentView: view];
+            let _: () = msg_send![backdrop, setLevel: level];
+            let _: () = msg_send![backdrop, orderWindow: -1isize, relativeTo: window];
+            let until: *mut AnyObject = msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 0.5f64];
+            let _: () = msg_send![run_loop, runUntilDate: until];
+            // Just these two windows, put together the way the screen would show them.
+            let number: isize = msg_send![backdrop, windowNumber];
+            let both = [window as usize as *const std::ffi::c_void, number as usize as *const std::ffi::c_void];
+            image = CGWindowListCreateImageFromArray(null, CFArrayCreate(std::ptr::null(), both.as_ptr(), 2, std::ptr::null()), 1 << 3);
+        } else {
+            image = CGWindowListCreateImage(null, 1 << 3, window as u32, 1 << 3);
+        }
+        if image.is_null() || !save(image, path) {
+            eprintln!("could not capture the window");
+        }
+    }
+}
+
+/// `vela --icon file.png`: saves the app icon, 1024 pixels wide, for `bundle.sh`.
+pub fn icon(path: &str) {
+    match ui::icon(512.0) {
+        // SAFETY: `image` is a CGImage that lives until the end of this function.
+        Some(image) if unsafe { save(objc2_core_foundation::CFRetained::as_ptr(&image).as_ptr().cast(), path) } => {}
+        _ => eprintln!("could not draw the icon"),
+    }
+}
+
+/// Writes a CGImage to a PNG file.
+unsafe fn save(image: *mut std::ffi::c_void, path: &str) -> bool {
+    use objc2_foundation::{NSString, NSURL};
+    // SAFETY: plain ImageIO calls on a valid image; the process exits right after, so nothing is released.
+    unsafe {
         let file = CGImageDestinationCreateWithURL(&NSURL::fileURLWithPath(&NSString::from_str(path)), &NSString::from_str("public.png"), 1, std::ptr::null());
-        if image.is_null() || file.is_null() {
-            return eprintln!("could not capture the window");
+        if file.is_null() {
+            return false;
         }
         CGImageDestinationAddImage(file, image, std::ptr::null());
-        CGImageDestinationFinalize(file);
+        CGImageDestinationFinalize(file)
     }
 }

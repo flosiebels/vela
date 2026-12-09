@@ -32,6 +32,9 @@ fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let mode = arguments.first().map_or("", String::as_str);
     let Some(mtm) = MainThreadMarker::new() else { return };
+    if mode == "--icon" {
+        return bench::icon(arguments.get(1).map_or("icon.png", String::as_str));
+    }
     let first_run = !config::dir().join("settings").exists();
     config::load();
 

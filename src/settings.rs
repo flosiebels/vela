@@ -6,9 +6,13 @@ use crate::{config, hotkey, index, ui};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask};
-use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString};
+use objc2_app_kit::{NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowStyleMask};
+use objc2_foundation::{NSArray, NSEdgeInsets, NSObject, NSPoint, NSRect, NSSize, NSString};
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Screenshot hook: when set, the window opens where no screen is and leaves the keyboard alone.
+pub static UNSEEN: AtomicBool = AtomicBool::new(false);
 
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
@@ -16,6 +20,7 @@ unsafe extern "C" {}
 /// The controls whose state is read back.
 #[derive(Clone)]
 struct Controls {
+    glass: Retained<NSView>, // the window's background
     hotkey: Retained<NSView>,
     note: Retained<NSView>,
     theme: Retained<NSView>,
@@ -111,6 +116,15 @@ define_class!(
             }
         }
 
+        /// AppKit moves a titled window back onto a screen. For screenshots it has to stay off all of them.
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain(&self, frame: NSRect, screen: Option<&AnyObject>) -> NSRect {
+            if UNSEEN.load(Ordering::Relaxed) {
+                return frame;
+            }
+            unsafe { msg_send![super(self), constrainFrameRect: frame, toScreen: screen] }
+        }
+
         /// Command shortcuts arrive here first. There is no menu bar to provide Cmd-W.
         #[unsafe(method(performKeyEquivalent:))]
         fn key_equivalent(&self, event: &NSEvent) -> bool {
@@ -133,6 +147,40 @@ define_class!(
                 finish(""); // the old hotkey comes back
             }
             let _: () = unsafe { msg_send![super(self), close] };
+        }
+    }
+);
+
+define_class!(
+    // SAFETY: NSView allows subclassing; Card has no ivars and no Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "VelaCard"]
+    struct Card;
+
+    /// A rounded pane that groups a few settings.
+    impl Card {
+        #[unsafe(method(drawRect:))]
+        fn draw(&self, _dirty: NSRect) {
+            let size = self.bounds().size;
+            let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                NSRect::new(NSPoint::new(0.5, 0.5), NSSize::new(size.width - 1.0, size.height - 1.0)),
+                11.0,
+                11.0,
+            );
+            NSColor::labelColor().colorWithAlphaComponent(0.05).setFill();
+            shape.fill();
+            NSColor::labelColor().colorWithAlphaComponent(0.09).setStroke();
+            shape.stroke();
+        }
+
+        /// Light or dark mode changed while the window is open.
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            let glass = STATE.with(|state| state.try_borrow().ok().and_then(|state| Some(state.controls.as_ref()?.glass.clone())));
+            if let Some(glass) = glass {
+                ui::tint(&glass);
+            }
         }
     }
 );
@@ -269,28 +317,34 @@ pub fn open() {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let (target, config) = (target(mtm), config::get().clone());
     let previous = STATE.with_borrow_mut(|state| (state.controls.take(), state.window.take()).1);
+    const WIDTH: f64 = 420.0;
 
     // SAFETY (to the end of the function): AppKit class constructors and setters,
     // called with the argument types of their declarations.
-    let label = |string: &str, small: bool| -> Retained<NSView> {
+    let label = |string: &str, size: f64, weight: f64, secondary: bool| -> Retained<NSView> {
         unsafe {
-            let label: Retained<NSView> = msg_send![class!(NSTextField), labelWithString: &*text(string)];
-            if small {
-                let font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: 11.0f64];
+            let label: Retained<NSView> = msg_send![class!(NSTextField), wrappingLabelWithString: &*text(string)];
+            let font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: size, weight: weight];
+            let _: () = msg_send![&label, setFont: &*font];
+            let _: () = msg_send![&label, setSelectable: false];
+            let _: () = msg_send![&label, setPreferredMaxLayoutWidth: WIDTH - 8.0];
+            if secondary {
                 let color: Retained<AnyObject> = msg_send![class!(NSColor), secondaryLabelColor];
-                let _: () = msg_send![&label, setFont: &*font];
                 let _: () = msg_send![&label, setTextColor: &*color];
             }
             label
         }
     };
-    let heading = |string: &str| label(&format!("{string}:"), false);
     let button = |string: &str, action: Sel| -> Retained<NSView> { unsafe { msg_send![class!(NSButton), buttonWithTitle: &*text(string), target: &*target, action: action] } };
-    let checkbox = |string: &str, on: bool| -> Retained<NSView> {
+    let switch = |on: bool| -> Retained<NSView> {
         unsafe {
-            let checkbox: Retained<NSView> = msg_send![class!(NSButton), checkboxWithTitle: &*text(string), target: &*target, action: sel!(changed:)];
-            let _: () = msg_send![&checkbox, setState: on as isize];
-            checkbox
+            let switch: Allocated<NSView> = msg_send![class!(NSSwitch), alloc];
+            let switch: Retained<NSView> = msg_send![switch, init];
+            let _: () = msg_send![&switch, setControlSize: 1usize]; // small
+            let _: () = msg_send![&switch, setState: on as isize];
+            let _: () = msg_send![&switch, setTarget: &*target];
+            let _: () = msg_send![&switch, setAction: sel!(changed:)];
+            switch
         }
     };
     let popup = |items: &[&str], selected: usize| -> Retained<NSView> {
@@ -306,78 +360,139 @@ pub fn open() {
             popup
         }
     };
+    // Views in a row or a column, `spacing` apart.
+    let stack = |views: &[Retained<NSView>], vertical: bool, spacing: f64| -> Retained<NSView> {
+        unsafe {
+            let stack: Retained<NSView> = msg_send![class!(NSStackView), stackViewWithViews: &*NSArray::from_retained_slice(views)];
+            let _: () = msg_send![&stack, setOrientation: vertical as isize];
+            let _: () = msg_send![&stack, setAlignment: if vertical { 5isize } else { 10isize }]; // leading edges, or centers
+            let _: () = msg_send![&stack, setSpacing: spacing];
+            stack
+        }
+    };
+    let fix = |view: &NSView, width: Option<f64>, height: Option<f64>| unsafe {
+        for (anchor, length) in [(sel!(widthAnchor), width), (sel!(heightAnchor), height)] {
+            if let Some(length) = length {
+                let anchor: Retained<AnyObject> = msg_send![view, performSelector: anchor];
+                let constraint: Retained<AnyObject> = msg_send![&anchor, constraintEqualToConstant: length];
+                let _: () = msg_send![&constraint, setActive: true];
+            }
+        }
+    };
+    // A setting: its name on the left, its control on the right.
+    let row = |title: &str, control: &Retained<NSView>| -> Retained<NSView> {
+        unsafe {
+            let row = stack(&[], false, 8.0);
+            let _: () = msg_send![&row, addView: &*label(title, 13.0, 0.0, false), inGravity: 1isize];
+            let _: () = msg_send![&row, addView: &**control, inGravity: 3isize];
+            let _: () = msg_send![&row, setEdgeInsets: NSEdgeInsets { top: 0.0, left: 14.0, bottom: 0.0, right: 12.0 }];
+            fix(&row, Some(WIDTH), Some(40.0));
+            row
+        }
+    };
+    // Settings that belong together, on a pane of their own with hairlines between them.
+    let card = |rows: &[Retained<NSView>]| -> Retained<NSView> {
+        unsafe {
+            let mut views = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                if i > 0 {
+                    let line: Allocated<NSView> = msg_send![class!(NSBox), alloc];
+                    let line: Retained<NSView> = msg_send![line, init];
+                    let _: () = msg_send![&line, setBoxType: 2usize]; // a separator
+                    fix(&line, Some(WIDTH - 28.0), None);
+                    views.push(line);
+                }
+                views.push(row.clone());
+            }
+            let inside = stack(&views, true, 0.0);
+            let _: () = msg_send![&inside, setAlignment: 9isize]; // centered, so that the hairlines are inset on both sides
+            let card: Retained<Card> = msg_send![Card::alloc(mtm), init];
+            let card: Retained<NSView> = Retained::into_super(card);
+            card.addSubview(&inside);
+            let _: () = msg_send![&inside, setTranslatesAutoresizingMaskIntoConstraints: false];
+            for anchor in [sel!(topAnchor), sel!(bottomAnchor), sel!(leadingAnchor), sel!(trailingAnchor)] {
+                let (inner, outer): (Retained<AnyObject>, Retained<AnyObject>) = (msg_send![&inside, performSelector: anchor], msg_send![&card, performSelector: anchor]);
+                let constraint: Retained<AnyObject> = msg_send![&inner, constraintEqualToAnchor: &*outer];
+                let _: () = msg_send![&constraint, setActive: true];
+            }
+            card
+        }
+    };
+    let caption = |string: &str| label(string, 12.0, 0.3, true);
 
     let mut languages = vec![t("System language")];
     languages.extend(lang::LANGUAGES.iter().map(|language| language.1));
     let language = lang::LANGUAGES.iter().position(|language| language.0 == config.language).map_or(0, |language| language + 1);
     let login = login_item();
+    let frame = NSRect::new(NSPoint::ZERO, NSSize::new(100.0, 100.0));
     let controls = Controls {
+        glass: ui::backdrop(mtm, frame, 0.0),
         hotkey: button(&hotkey::label(&config.hotkey), sel!(record:)),
-        note: label(t("Click to record a new shortcut."), true),
+        note: label(t("Click to record a new shortcut."), 11.0, 0.0, true),
         theme: popup(&[t("Automatic"), t("Light"), t("Dark")], config.theme as usize),
         language: popup(&languages, language),
-        login: checkbox(t("Open at login"), login.as_deref().is_some_and(opens_at_login)),
-        menu_icon: checkbox(t("Show icon in the menu bar"), config.menu_icon),
-        commands: checkbox(t("Show system commands"), config.commands),
-        history: checkbox(t("Show what I open most first"), config.history),
+        login: switch(login.as_deref().is_some_and(opens_at_login)),
+        menu_icon: switch(config.menu_icon),
+        commands: switch(config.commands),
+        history: switch(config.history),
     };
-    let privacy: Retained<NSView> = unsafe {
-        let privacy: Retained<NSView> = msg_send![
-            class!(NSTextField),
-            wrappingLabelWithString: &*text(t("Vela never connects to the internet. All it stores is how often you open each app, and that stays on this Mac."))
-        ];
-        let _: () = msg_send![&privacy, setPreferredMaxLayoutWidth: 300.0f64];
+    let (root, size) = unsafe {
         let _: () = msg_send![&controls.login, setEnabled: login.is_some()];
-        privacy
-    };
-    let empty = || -> Retained<NSView> { unsafe { msg_send![class!(NSGridCell), emptyContentView] } };
-    let rows = [
-        [heading(t("Hotkey")), controls.hotkey.clone()],
-        [empty(), controls.note.clone()],
-        [heading(t("Appearance")), controls.theme.clone()],
-        [heading(t("Language")), controls.language.clone()],
-        [heading(t("General")), controls.login.clone()],
-        [empty(), controls.menu_icon.clone()],
-        [heading(t("Search")), controls.commands.clone()],
-        [empty(), controls.history.clone()],
-        [empty(), button(t("Clear history"), sel!(forget:))],
-        [heading(t("Privacy")), privacy],
-        [label(concat!("Vela ", env!("CARGO_PKG_VERSION")), true), button(t("Quit Vela"), sel!(terminate:))],
-    ];
-    let rows: Vec<Retained<NSArray<NSView>>> = rows.iter().map(|row| NSArray::from_retained_slice(row)).collect();
-    let (grid, size) = unsafe {
-        let grid: Retained<NSView> = msg_send![class!(NSGridView), gridViewWithViews: &*NSArray::from_retained_slice(&rows)];
-        let _: () = msg_send![&grid, setRowSpacing: 9.0f64];
-        let _: () = msg_send![&grid, setColumnSpacing: 10.0f64];
-        let _: () = msg_send![&grid, setRowAlignment: 2isize]; // first baseline
-        let headings: Retained<AnyObject> = msg_send![&grid, columnAtIndex: 0isize];
-        let _: () = msg_send![&headings, setXPlacement: 3isize]; // trailing
-        for (row, space) in [(1, -4.0), (2, 10.0), (4, 10.0), (6, 10.0), (9, 10.0), (10, 12.0)] {
-            let row: Retained<AnyObject> = msg_send![&grid, rowAtIndex: row as isize];
-            let _: () = msg_send![&row, setTopPadding: space as f64];
+        // The icon, the name and the version.
+        let mut heading = Vec::new();
+        if let Some(icon) = ui::icon(64.0) {
+            let icon: Retained<NSView> = msg_send![class!(NSImageView), imageViewWithImage: &*ui::picture(icon, 64.0)];
+            fix(&icon, Some(64.0), Some(64.0));
+            heading.push(icon);
         }
-        // The Quit button sends its action to the application itself.
-        let quit: Retained<AnyObject> = msg_send![&rows[10], objectAtIndex: 1usize];
-        let _: () = msg_send![&quit, setTarget: &*NSApplication::sharedApplication(mtm)];
-        // Both menus as wide as the wider one. Only possible now that they share a parent view.
-        let (theme, language): (Retained<AnyObject>, Retained<AnyObject>) = (msg_send![&controls.theme, widthAnchor], msg_send![&controls.language, widthAnchor]);
-        let equal: Retained<AnyObject> = msg_send![&theme, constraintEqualToAnchor: &*language];
-        let _: () = msg_send![&equal, setActive: true];
-        let size: NSSize = msg_send![&grid, fittingSize];
-        (grid, size)
+        heading.push(stack(&[label("Vela", 22.0, 0.4, false), label(env!("CARGO_PKG_VERSION"), 12.0, 0.0, true)], true, 2.0));
+        let quit = button(t("Quit Vela"), sel!(terminate:));
+        let _: () = msg_send![&quit, setTarget: &*NSApplication::sharedApplication(mtm)]; // the application itself quits
+        let clear = stack(&[button(t("Clear history"), sel!(forget:))], false, 0.0);
+        let _: () = msg_send![&clear, setEdgeInsets: NSEdgeInsets { top: 0.0, left: 8.0, bottom: 0.0, right: 12.0 }];
+        fix(&clear, Some(WIDTH), Some(44.0));
+        let sections = [
+            (stack(&heading, false, 12.0), 18.0),
+            (card(&[row(t("Hotkey"), &controls.hotkey), row(t("Appearance"), &controls.theme), row(t("Language"), &controls.language)]), 6.0),
+            (controls.note.clone(), 18.0),
+            (caption(t("General")), 6.0),
+            (card(&[row(t("Open at login"), &controls.login), row(t("Show icon in the menu bar"), &controls.menu_icon)]), 18.0),
+            (caption(t("Search")), 6.0),
+            (card(&[row(t("Show system commands"), &controls.commands), row(t("Show what I open most first"), &controls.history), clear]), 18.0),
+            (caption(t("Privacy")), 4.0),
+            (label(t("Vela never connects to the internet. All it stores is how often you open each app, and that stays on this Mac."), 12.0, 0.0, true), 16.0),
+            (quit, 0.0),
+        ];
+        let views: Vec<Retained<NSView>> = sections.iter().map(|section| section.0.clone()).collect();
+        let root = stack(&views, true, 0.0);
+        for (view, space) in &sections {
+            let _: () = msg_send![&root, setCustomSpacing: *space, afterView: &**view];
+        }
+        // Room for the title bar's buttons above, and a margin all around.
+        let _: () = msg_send![&root, setEdgeInsets: NSEdgeInsets { top: 44.0, left: 24.0, bottom: 24.0, right: 24.0 }];
+        let size: NSSize = msg_send![&root, fittingSize];
+        (root, NSSize::new(WIDTH + 48.0, size.height))
     };
 
-    let margin = 24.0;
-    let frame = NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 2.0 * margin, size.height + 2.0 * margin));
-    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+    let frame = NSRect::new(NSPoint::ZERO, size);
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::FullSizeContentView;
     let window: Retained<Window> =
         unsafe { msg_send![Window::alloc(mtm), initWithContentRect: frame, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false] };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&text(t("Vela Settings")));
-    grid.setFrame(NSRect::new(NSPoint::new(margin, margin), size));
-    if let Some(content) = window.contentView() {
-        content.addSubview(&grid);
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+    window.setMovableByWindowBackground(true);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    // Glass behind, the settings on top of it: the same build as the launcher.
+    let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    for view in [&controls.glass, &root] {
+        view.setFrame(frame);
+        content.addSubview(view);
     }
+    window.setContentView(Some(&content));
+    ui::tint(&controls.glass);
     match &previous {
         // The new window takes the old one's place.
         Some(previous) => {
@@ -389,6 +504,10 @@ pub fn open() {
     STATE.with_borrow_mut(|state| (state.controls, state.window) = (Some(controls), Some(window.clone())));
     if let Some(previous) = previous {
         previous.close();
+    }
+    if UNSEEN.load(Ordering::Relaxed) {
+        window.setFrameOrigin(ui::FAR);
+        return window.orderFrontRegardless();
     }
     #[allow(deprecated)] // `activate` needs macOS 14
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
@@ -421,9 +540,7 @@ pub fn status_item() {
         let item: Retained<AnyObject> = msg_send![&bar, statusItemWithLength: -2.0f64]; // square
         let button: Option<Retained<AnyObject>> = msg_send![&item, button];
         if let Some(button) = button {
-            let sail: Option<Retained<AnyObject>> =
-                msg_send![class!(NSImage), imageWithSystemSymbolName: &*text("sailboat.fill"), accessibilityDescription: &*text("Vela")];
-            match sail {
+            match ui::mark_image(18.0) {
                 Some(sail) => {
                     let _: () = msg_send![&button, setImage: &*sail];
                 }

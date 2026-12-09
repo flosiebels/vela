@@ -13,11 +13,11 @@ use crate::index::{Action, Index, Kind};
 use crate::lang::t;
 use crate::{calc, config, settings};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent,
-    NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSEvent,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightMedium, NSFontWeightRegular, NSGraphicsContext, NSImage, NSImageSymbolConfiguration,
     NSPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSScreen, NSTextInputClient, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
     NSWorkspace,
@@ -34,6 +34,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
 // Layout, in points. `y` grows downward from the top of the window.
 const W: f64 = 680.0;
@@ -49,6 +50,7 @@ const ICON: f64 = 32.0;
 const TEXT_X: f64 = 52.0; // left edge of the query text
 const CARET_H: f64 = 26.0;
 const TITLE_W: f64 = W - 260.0; // room for a row's title
+const RADIUS: f64 = 20.0; // of the window's corners
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -178,8 +180,8 @@ unsafe extern "C" {
 /// A font, as text attributes. The color is left to whoever draws.
 type Attrs = Retained<NSDictionary<NSString, AnyObject>>;
 
-fn font(size: f64) -> Attrs {
-    let (font, yes): (&AnyObject, &AnyObject) = (&NSFont::systemFontOfSize(size), &NSNumber::new_bool(true));
+fn font(size: f64, weight: f64) -> Attrs {
+    let (font, yes): (&AnyObject, &AnyObject) = (&NSFont::systemFontOfSize_weight(size, weight), &NSNumber::new_bool(true));
     // SAFETY: the attribute name constants are valid for the process lifetime.
     NSDictionary::from_slices(&unsafe { [NSFontAttributeName, kCTForegroundColorFromContextAttributeName] }, &[font, yes])
 }
@@ -222,10 +224,33 @@ fn put(context: &CGContext, line: &Line, color: &NSColor, x: f64, bottom: f64, h
     unsafe { CTLineDraw(&line.line, context) };
 }
 
+/// Vela's mark, a mainsail and a jib over a hull, filled with the current color
+/// in a square of `side` points whose bottom left corner is `origin`.
+pub fn mark(origin: NSPoint, side: f64) {
+    let at = |x: f64, y: f64| NSPoint::new(origin.x + x * side / 24.0, origin.y + y * side / 24.0);
+    let path = NSBezierPath::bezierPath();
+    path.moveToPoint(at(12.6, 22.0)); // mainsail
+    path.curveToPoint_controlPoint1_controlPoint2(at(21.2, 7.6), at(17.8, 18.6), at(20.6, 12.6));
+    path.lineToPoint(at(12.6, 7.6));
+    path.closePath();
+    path.moveToPoint(at(10.6, 18.4)); // jib
+    path.curveToPoint_controlPoint1_controlPoint2(at(3.4, 7.6), at(8.8, 14.4), at(6.2, 10.4));
+    path.lineToPoint(at(10.6, 7.6));
+    path.closePath();
+    path.moveToPoint(at(2.4, 5.6)); // hull
+    path.lineToPoint(at(21.6, 5.6));
+    path.curveToPoint_controlPoint1_controlPoint2(at(16.4, 2.0), at(20.6, 3.4), at(18.6, 2.0));
+    path.lineToPoint(at(7.6, 2.0));
+    path.curveToPoint_controlPoint1_controlPoint2(at(2.4, 5.6), at(5.4, 2.0), at(3.4, 3.4));
+    path.closePath();
+    path.fill();
+}
+
 struct Ui {
     mtm: MainThreadMarker,
     panel: Retained<Panel>,
     canvas: Retained<Canvas>,
+    glass: Retained<NSView>, // the window's background
     large: Attrs,  // the query
     medium: Attrs, // row titles
     small: Attrs,  // row details, footer
@@ -240,8 +265,10 @@ struct Model {
     hits: Vec<(i32, u32)>, // (score, entry index), best first
     calc: Option<String>,  // shown as an extra first row
     sel: usize,
-    top: usize,                                 // first visible row
-    scroll: f64,                                // fraction of a row the scroll wheel has moved so far
+    offset: f64,                                // how far the list is scrolled, in points
+    target: f64,                                // where it is gliding to
+    bar: f64,                                   // opacity of the scrollbar, which shows while scrolling
+    scrolled: Option<Instant>,                  // when the list was last scrolled
     hover: Option<Option<usize>>,               // the row the pointer was last seen on; unknown after showing
     icons: Vec<Option<Image>>,                  // per entry
     titles: Vec<Option<Line>>,                  // per entry
@@ -302,14 +329,32 @@ impl Model {
             hits: Vec::new(),
             calc: None,
             sel: 0,
-            top: 0,
-            scroll: 0.0,
+            offset: 0.0,
+            target: 0.0,
+            bar: 0.0,
+            scrolled: None,
             hover: None,
         }
     }
 
     fn rows(&self) -> usize {
         self.hits.len() + self.calc.is_some() as usize
+    }
+
+    /// The farthest the list can be scrolled.
+    fn limit(&self) -> f64 {
+        self.rows().saturating_sub(ROWS) as f64 * ROW_H
+    }
+
+    /// Moves the list `dt` seconds closer to its target: fast at first, then easing in.
+    /// Returns whether anything changed on screen, and whether everything has come to rest.
+    fn step(&mut self, dt: f64) -> (bool, bool) {
+        let before = (self.offset, self.bar);
+        let gap = self.target - self.offset;
+        self.offset = if gap.abs() < 0.3 { self.target } else { self.offset + gap * (1.0 - (-dt / 0.055).exp()) };
+        let resting = self.offset == self.target && self.scrolled.is_none_or(|at| at.elapsed().as_secs_f64() > 0.8);
+        self.bar = if resting { (self.bar - dt / 0.25).max(0.0) } else { 1.0 };
+        (before != (self.offset, self.bar), resting && self.bar == 0.0)
     }
 
     fn row(&self, row: usize) -> Option<Row> {
@@ -345,6 +390,7 @@ thread_local! {
     static UI: OnceCell<Ui> = const { OnceCell::new() };
     static MODEL: RefCell<Model> = RefCell::new(Model::new(Index::with(Vec::new())));
     static FRAMES: RefCell<Frames> = const { RefCell::new(Frames { scale: 0.0, pool: Vec::new(), front: 0 }) };
+    static TIMER: RefCell<Option<(Retained<AnyObject>, Instant)>> = const { RefCell::new(None) }; // while the list glides: the timer, and its last tick
 }
 
 fn with_ui(f: impl FnOnce(&Ui)) {
@@ -422,7 +468,23 @@ define_class!(
                 }
                 m.art.clear();
             });
+            with_ui(|ui| tint(&ui.glass));
             self.setNeedsDisplay(true);
+        }
+
+        /// One step of the scroll animation, called by the timer once per screen refresh.
+        #[unsafe(method(tick:))]
+        fn tick(&self, timer: &AnyObject) {
+            // Timers fire late now and then, so the step is as long as the time that really passed.
+            let passed = TIMER.with_borrow_mut(|timer| timer.as_mut().map(|(_, last)| std::mem::replace(last, Instant::now()).elapsed().as_secs_f64()));
+            let (changed, done) = MODEL.with_borrow_mut(|m| m.step(passed.unwrap_or(0.0).min(0.05)));
+            if changed {
+                self.setNeedsDisplay(true);
+            }
+            if done {
+                let _: () = unsafe { msg_send![timer, invalidate] }; // nothing runs while nothing moves
+                TIMER.set(None);
+            }
         }
 
         #[unsafe(method(redraw))]
@@ -511,17 +573,22 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            // A trackpad reports points, a wheel reports lines.
-            let rows = if event.hasPreciseScrollingDeltas() { event.scrollingDeltaY() / ROW_H } else { event.scrollingDeltaY() };
+            let (precise, delta) = (event.hasPreciseScrollingDeltas(), event.scrollingDeltaY());
             MODEL.with_borrow_mut(|m| {
-                m.scroll -= rows;
-                let whole = m.scroll.trunc();
-                m.scroll -= whole;
-                if m.rows() > 0 {
-                    m.top = (m.top as f64 + whole).clamp(0.0, m.rows().saturating_sub(ROWS) as f64) as usize;
-                    m.sel = m.sel.clamp(m.top, (m.top + ROWS - 1).min(m.rows() - 1));
+                if precise {
+                    // A trackpad reports points and eases by itself: follow it exactly.
+                    m.target = (m.target - delta).clamp(0.0, m.limit());
+                    m.offset = m.target;
+                } else {
+                    // A wheel reports rows: glide there.
+                    m.target = (m.target - delta * ROW_H).clamp(0.0, m.limit());
                 }
+                // The selection stays among the rows that are fully in view.
+                let (first, end) = ((m.target / ROW_H).ceil() as usize, ((m.target + LIST_H) / ROW_H) as usize);
+                m.sel = m.sel.clamp(first, end.saturating_sub(1).max(first)).min(m.rows().saturating_sub(1));
+                m.scrolled = Some(Instant::now());
             });
+            animate();
             self.setNeedsDisplay(true);
         }
     }
@@ -632,8 +699,8 @@ define_class!(
 impl Canvas {
     /// The result row under the pointer.
     fn row_at(&self, event: &NSEvent) -> Option<usize> {
-        let slot = ((self.convertPoint_fromView(event.locationInWindow(), None).y - LIST_Y) / ROW_H).floor();
-        MODEL.with_borrow(|m| (0.0..ROWS as f64).contains(&slot).then(|| m.top + slot as usize).filter(|row| *row < m.rows()))
+        let y = self.convertPoint_fromView(event.locationInWindow(), None).y - LIST_Y;
+        MODEL.with_borrow(|m| (0.0..LIST_H).contains(&y).then(|| ((y + m.offset) / ROW_H) as usize).filter(|row| *row < m.rows()))
     }
 }
 
@@ -663,6 +730,49 @@ pub fn init(mtm: MainThreadMarker, index: std::thread::JoinHandle<Index>) {
     panel.setAcceptsMouseMovedEvents(true);
     unsafe { panel.setReleasedWhenClosed(false) };
 
+    let glass = backdrop(mtm, frame, RADIUS);
+
+    // The canvas lies on top of the glass, not inside it: views inside a visual effect view
+    // get its "vibrant" appearance, whose colors are too faint when drawn without vibrancy.
+    let canvas: Retained<Canvas> = unsafe { msg_send![Canvas::alloc(mtm), initWithFrame: frame] };
+    let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
+    content.setWantsLayer(true);
+    // SAFETY: CALayer properties, set with the types they are declared with.
+    unsafe {
+        // Rounds everything, including the shape the window's shadow is cast from.
+        let layer: Option<Retained<AnyObject>> = msg_send![&content, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&layer, setCornerRadius: RADIUS];
+            let _: () = msg_send![&layer, setMasksToBounds: true];
+        }
+    }
+    content.addSubview(&glass);
+    content.addSubview(&canvas);
+    panel.setContentView(Some(&content));
+    panel.makeFirstResponder(Some(&canvas));
+
+    // SAFETY: the font weight constants are valid for the process lifetime.
+    let (regular, medium) = unsafe { (NSFontWeightRegular, NSFontWeightMedium) };
+    let ui = Ui { mtm, panel, canvas, glass, large: font(22.0, regular), medium: font(15.0, medium), small: font(12.0, regular) };
+    UI.with(|cell| cell.set(ui).ok());
+    theme();
+    with_ui(|ui| tint(&ui.glass));
+    MODEL.set(Model::new(index.join().unwrap_or_else(|_| Index::load())));
+    refresh();
+}
+
+/// A translucent background for a window: Liquid Glass where the system has it
+/// (macOS 26 and later), frosted glass elsewhere. A `radius` rounds its corners.
+pub fn backdrop(mtm: MainThreadMarker, frame: NSRect, radius: f64) -> Retained<NSView> {
+    if let Some(class) = AnyClass::get(c"NSGlassEffectView") {
+        // SAFETY: an NSView subclass, with its corner radius as a CGFloat.
+        return unsafe {
+            let glass: Allocated<NSView> = msg_send![class, alloc];
+            let glass: Retained<NSView> = msg_send![glass, initWithFrame: frame];
+            let _: () = msg_send![&glass, setCornerRadius: radius];
+            glass
+        };
+    }
     let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame);
     glass.setMaterial(NSVisualEffectMaterial::Popover);
     glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
@@ -671,8 +781,8 @@ pub fn init(mtm: MainThreadMarker, index: std::thread::JoinHandle<Index>) {
     // SAFETY: CALayer properties, set with the types they are declared with.
     unsafe {
         let layer: Option<Retained<AnyObject>> = msg_send![&glass, layer];
-        if let Some(layer) = layer {
-            let _: () = msg_send![&layer, setCornerRadius: 14.0f64];
+        if let Some(layer) = layer.filter(|_| radius > 0.0) {
+            let _: () = msg_send![&layer, setCornerRadius: radius];
             let _: () = msg_send![&layer, setMasksToBounds: true];
             // A hairline that sets the window off against any background, light or dark.
             let edge: *const CGColor = msg_send![&NSColor::colorWithWhite_alpha(0.5, 0.35), CGColor];
@@ -680,21 +790,79 @@ pub fn init(mtm: MainThreadMarker, index: std::thread::JoinHandle<Index>) {
             let _: () = msg_send![&layer, setBorderWidth: 0.5f64];
         }
     }
+    Retained::into_super(glass)
+}
 
-    // The canvas lies on top of the glass, not inside it: views inside a visual effect view
-    // get its "vibrant" appearance, whose colors are too faint when drawn without vibrancy.
-    let canvas: Retained<Canvas> = unsafe { msg_send![Canvas::alloc(mtm), initWithFrame: frame] };
-    let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    content.setWantsLayer(true);
-    content.addSubview(&glass);
-    content.addSubview(&canvas);
-    panel.setContentView(Some(&content));
-    panel.makeFirstResponder(Some(&canvas));
+/// Tints Liquid Glass so that text stays readable on it: nearly black in dark
+/// mode, white in light mode. Frosted glass does that by itself.
+pub fn tint(glass: &NSView) {
+    // SAFETY: the appearance names are valid for the process lifetime, and the tint of an NSGlassEffectView is an NSColor.
+    unsafe {
+        if msg_send![glass, respondsToSelector: sel!(setTintColor:)] {
+            let names = NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]);
+            // Glass picks its own appearance from what lies behind it, so the view around it is asked.
+            let around = glass.superview();
+            let appearance = around.as_deref().unwrap_or(glass).effectiveAppearance();
+            let dark = appearance.bestMatchFromAppearancesWithNames(&names).is_some_and(|name| &*name == NSAppearanceNameDarkAqua);
+            let tint = if dark { NSColor::colorWithWhite_alpha(0.06, 0.5) } else { NSColor::colorWithWhite_alpha(1.0, 0.45) };
+            let _: () = msg_send![glass, setTintColor: &*tint];
+        }
+    }
+}
 
-    UI.with(|ui| ui.set(Ui { mtm, panel, canvas, large: font(22.0), medium: font(15.0), small: font(12.0) }).ok());
-    theme();
-    MODEL.set(Model::new(index.join().unwrap_or_else(|_| Index::load())));
-    refresh();
+/// Vela's icon: the mark in white on a rounded square that runs from deep blue up to cyan.
+pub fn icon(side: f64) -> Option<Image> {
+    bake(side, side, |_| {
+        let margin = side * 0.1; // macOS icons leave this much room around their shape
+        let body = NSRect::new(NSPoint::new(margin, margin), NSSize::new(side - 2.0 * margin, side - 2.0 * margin));
+        let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, body.size.width * 0.225, body.size.width * 0.225);
+        let (deep, bright) = (NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.13, 0.42, 1.0), NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.66, 0.90, 1.0));
+        // SAFETY: NSGradient's initializer and drawing method, with two colors, a path and an angle in degrees.
+        unsafe {
+            let gradient: Allocated<AnyObject> = msg_send![class!(NSGradient), alloc];
+            let gradient: Option<Retained<AnyObject>> = msg_send![gradient, initWithStartingColor: &*deep, endingColor: &*bright];
+            if let Some(gradient) = gradient {
+                let _: () = msg_send![&gradient, drawInBezierPath: &*shape, angle: 90.0f64];
+            }
+        }
+        NSColor::whiteColor().setFill();
+        let sail = body.size.width * 0.62;
+        mark(NSPoint::new(margin + (body.size.width - sail) / 2.0, margin + (body.size.width - sail) / 2.0), sail);
+    })
+}
+
+/// The mark alone, as an image that takes the color of wherever it is shown.
+pub fn mark_image(side: f64) -> Option<Retained<NSImage>> {
+    let image = picture(bake(side, side, |_| {
+        NSColor::blackColor().setFill();
+        mark(NSPoint::ZERO, side);
+    })?, side);
+    image.setTemplate(true);
+    Some(image)
+}
+
+/// An image of `side` points for AppKit to show.
+pub fn picture(image: Image, side: f64) -> Retained<NSImage> {
+    NSImage::initWithCGImage_size(NSImage::alloc(), &image, NSSize::new(side, side))
+}
+
+/// Starts the timer that moves the list to where it should be, one step per
+/// screen refresh. It exists only while something moves: at rest Vela has no timer of any kind.
+fn animate() {
+    with_ui(|ui| {
+        TIMER.with_borrow_mut(|timer| {
+            timer.get_or_insert_with(|| {
+                let rate = ui.panel.screen().map_or(60, |screen| screen.maximumFramesPerSecond()).max(30) as f64;
+                // SAFETY: a repeating NSTimer that calls `tick:` on the canvas, scheduled on the main run loop.
+                let timer: Retained<AnyObject> = unsafe {
+                    msg_send![class!(NSTimer), timerWithTimeInterval: 1.0 / rate, target: &*ui.canvas, selector: sel!(tick:), userInfo: std::ptr::null::<AnyObject>(), repeats: true]
+                };
+                let main: Retained<AnyObject> = unsafe { msg_send![class!(NSRunLoop), mainRunLoop] };
+                let _: () = unsafe { msg_send![&main, addTimer: &*timer, forMode: ns_string!("kCFRunLoopCommonModes")] };
+                (timer, Instant::now())
+            });
+        });
+    });
 }
 
 /// Applies the light, dark or automatic appearance from the settings to every window.
@@ -780,16 +948,25 @@ fn refresh() {
     MODEL.with_borrow_mut(|m| {
         m.index.search(&m.query, &mut m.hits);
         m.calc = calc::eval(&m.query);
-        (m.sel, m.top) = (0, 0);
+        (m.sel, m.offset, m.target, m.bar, m.scrolled) = (0, 0.0, 0.0, 0.0, None); // no animation while typing
     });
     with_ui(|ui| ui.canvas.setNeedsDisplay(true));
 }
 
 fn move_selection(by: isize) {
-    MODEL.with_borrow_mut(|m| {
+    let scrolls = MODEL.with_borrow_mut(|m| {
         m.sel = m.sel.saturating_add_signed(by).min(m.rows().saturating_sub(1));
-        m.top = m.top.clamp(m.sel.saturating_sub(ROWS - 1), m.sel);
+        // The selection moves at once; the list glides after it when it has left the view.
+        let (top, before) = (m.sel as f64 * ROW_H, m.target);
+        m.target = m.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, m.limit());
+        if m.target != before {
+            m.scrolled = Some(Instant::now());
+        }
+        m.target != before
     });
+    if scrolls {
+        animate();
+    }
     with_ui(|ui| ui.canvas.setNeedsDisplay(true));
 }
 
@@ -800,24 +977,25 @@ fn footer(ui: &Ui, action: &'static str, finder: bool) -> Option<Image> {
     let hints: [(&str, &[&str]); 3] =
         [(action, &["↵"]), (if finder { t("Show in Finder") } else { "" }, &["⌘", "↵"]), (t("Settings"), &["⌘", ","])];
     bake(W, FOOTER_H, |context| {
+        // A band a shade darker than the glass.
+        NSColor::blackColor().colorWithAlphaComponent(0.1).setFill();
+        NSBezierPath::fillRect(NSRect::new(NSPoint::ZERO, NSSize::new(W, FOOTER_H)));
         NSColor::separatorColor().setFill();
         NSBezierPath::fillRect(NSRect::new(NSPoint::new(0.0, FOOTER_H - 1.0), NSSize::new(W, 1.0)));
-        let mut x = 16.0;
-        if let Some(sail) = glyph("sailboat.fill", 12.0, &secondary) {
-            let size = sail.size();
-            sail.drawInRect(NSRect::new(NSPoint::new(x, (FOOTER_H - size.height) / 2.0), size));
-            x += size.width + 7.0;
-        }
-        if let Some(name) = Line::new("Vela", &ui.small, W) {
-            put(context, &name, &secondary, x, 0.0, FOOTER_H);
+
+        secondary.setFill();
+        mark(NSPoint::new(18.0, (FOOTER_H - 15.0) / 2.0), 15.0);
+        // SAFETY: the font weight constant is valid for the process lifetime.
+        if let Some(name) = Line::new("Vela", &font(12.0, unsafe { NSFontWeightMedium }), W) {
+            put(context, &name, &secondary, 40.0, 0.0, FOOTER_H);
         }
         // Laid out from the right edge leftward.
-        let mut x = W - 12.0;
+        let mut x = W - 14.0;
         for (text, keys) in hints.iter().rev().filter(|hint| !hint.0.is_empty()) {
             for key in keys.iter().rev() {
                 x -= 20.0;
-                primary.colorWithAlphaComponent(0.09).setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(x, (FOOTER_H - 20.0) / 2.0), NSSize::new(20.0, 20.0)), 5.0, 5.0)
+                primary.colorWithAlphaComponent(0.1).setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::new(x, (FOOTER_H - 20.0) / 2.0), NSSize::new(20.0, 20.0)), 6.0, 6.0)
                     .fill();
                 if let Some(key) = Line::new(key, &ui.small, W) {
                     put(context, &key, &secondary, x + (20.0 - key.width) / 2.0, 0.0, FOOTER_H);
@@ -853,6 +1031,7 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
     // Draws a line from `x`, centered vertically in the band of `height` below `y`.
     let text = |line: &Line, color: &NSColor, x: f64, y: f64, height: f64| put(context, line, color, x, H - y - height, height);
     let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
+    let quiet = primary.colorWithAlphaComponent(0.4); // for what need not be read: the placeholder, the kind of a row
 
     // The query, with the end of a long one kept in view.
     let shown = format!("{}{}", m.query, m.marked);
@@ -865,7 +1044,7 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
     }
     match &line {
         Some(line) if !shown.is_empty() => text(line, &primary, TEXT_X + shift, 0.0, INPUT_H),
-        _ => text(label(&mut m.labels, t("Search apps and commands, or calculate"), &ui.large), &NSColor::placeholderTextColor(), TEXT_X, 0.0, INPUT_H),
+        _ => text(label(&mut m.labels, t("Search apps and commands, or calculate"), &ui.large), &quiet, TEXT_X, 0.0, INPUT_H),
     }
     m.caret = TEXT_X + shift + end + if shown.is_empty() { -3.0 } else { 1.0 }; // clear of the placeholder's first letter
     if !m.all {
@@ -874,19 +1053,33 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
     fill(&primary, rect(TEXT_X + shift + typed, INPUT_H / 2.0 + 14.0, end - typed, 1.0)); // underlines a composition
     let magnifier = m.art("magnifier", || glyph("magnifyingglass", 18.0, &secondary).and_then(|symbol| centered(&symbol, 28.0)));
     CGContext::clear_rect(Some(context), rect(0.0, 0.0, TEXT_X - 6.0, INPUT_H)); // a long query, shifted left, ends here
-    copy(rect(15.0, (INPUT_H - 28.0) / 2.0, 28.0, 28.0), magnifier);
+    copy(rect(17.0, (INPUT_H - 28.0) / 2.0, 28.0, 28.0), magnifier);
     fill(&NSColor::separatorColor(), rect(0.0, INPUT_H, W, 1.0));
 
+    // The list, scrolled by whole pixels and cut off at its edges.
+    let offset = (m.offset * 2.0).round() / 2.0;
+    CGContext::save_g_state(Some(context));
+    CGContext::clip_to_rect(Some(context), rect(0.0, LIST_Y, W, LIST_H));
     let mut waiting = false;
-    for (slot, row) in (m.top..m.rows()).take(ROWS).enumerate() {
-        let y = LIST_Y + slot as f64 * ROW_H;
+    for row in (offset / ROW_H) as usize..m.rows() {
+        let y = LIST_Y + row as f64 * ROW_H - offset;
+        if y >= LIST_Y + LIST_H {
+            break;
+        }
         if row == m.sel {
             // Filling a rounded path is the slowest thing a frame could do, so it is done once.
-            let (width, radius) = (W - 2.0 * PAD, 9.0);
+            let (width, radius) = (W - 2.0 * PAD, RADIUS - PAD);
             let selection = m.art("selection", || {
                 bake(width, ROW_H, |_| {
-                    NSColor::labelColor().colorWithAlphaComponent(0.1).setFill();
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(NSRect::new(NSPoint::ZERO, NSSize::new(width, ROW_H)), radius, radius).fill();
+                    let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        NSRect::new(NSPoint::new(0.25, 0.25), NSSize::new(width - 0.5, ROW_H - 0.5)),
+                        radius,
+                        radius,
+                    );
+                    NSColor::labelColor().colorWithAlphaComponent(0.1).set();
+                    pill.fill();
+                    pill.setLineWidth(0.5);
+                    pill.stroke(); // a rim, as on a pane of glass
                 })
             });
             copy(rect(PAD, y, width, ROW_H), selection);
@@ -905,22 +1098,28 @@ fn draw(ui: &Ui, m: &mut Model, context: &CGContext) {
                 (calc.as_ref(), t("Calculator"), icon.as_deref())
             }
         };
-        let area = rect(PAD + 10.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
+        let area = rect(PAD + 12.0, y + (ROW_H - ICON) / 2.0, ICON, ICON);
         if row == m.sel { CGContext::draw_image(Some(context), area, icon) } else { copy(area, icon) }
         if let Some(title) = title {
-            text(title, &primary, PAD + 54.0, y, ROW_H);
+            text(title, &primary, PAD + 56.0, y, ROW_H);
         }
         let detail = label(&mut m.labels, detail, &ui.small);
-        text(detail, &secondary, W - PAD - 14.0 - detail.width, y, ROW_H);
+        text(detail, if row == m.sel { &secondary } else { &quiet }, W - PAD - 14.0 - detail.width, y, ROW_H);
     }
+    CGContext::restore_g_state(Some(context));
+
     if m.rows() == 0 && !shown.is_empty() {
+        let lens = m.art("nothing", || glyph("magnifyingglass", 30.0, &NSColor::tertiaryLabelColor()).and_then(|symbol| centered(&symbol, 48.0)));
+        copy(rect((W - 48.0) / 2.0, LIST_Y + LIST_H * 0.4 - 48.0, 48.0, 48.0), lens);
         let nothing = label(&mut m.labels, t("No results"), &ui.medium);
-        text(nothing, &secondary, (W - nothing.width) / 2.0, LIST_Y, LIST_H * 0.8);
+        text(nothing, &secondary, (W - nothing.width) / 2.0, LIST_Y + LIST_H * 0.4 + 6.0, 24.0);
     }
-    if m.rows() > ROWS {
-        // How far down the list the visible rows are.
-        let (length, offset) = (LIST_H * ROWS as f64 / m.rows() as f64, LIST_H * m.top as f64 / m.rows() as f64);
-        fill(&primary.colorWithAlphaComponent(0.22), rect(W - 5.0, LIST_Y + offset, 3.0, length.max(20.0).min(LIST_H - offset)));
+    if m.bar > 0.0 && m.rows() > ROWS {
+        // Where the visible rows are in the whole list. Only drawn while scrolling.
+        let length = (LIST_H * ROWS as f64 / m.rows() as f64).max(24.0);
+        let start = (LIST_H - length) * offset / m.limit();
+        primary.colorWithAlphaComponent(0.3 * m.bar).setFill();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(W - 6.0, LIST_Y + start, 3.0, length), 1.5, 1.5).fill();
     }
 
     let (action, finder) = match m.row(m.sel) {
@@ -1001,7 +1200,7 @@ pub fn present() {
     if MODEL.with_borrow(|m| m.index.stale()) {
         reload(); // an app was installed or removed
     }
-    MODEL.with_borrow_mut(|m| (m.hover, m.scroll) = (None, 0.0));
+    MODEL.with_borrow_mut(|m| m.hover = None);
     with_ui(|ui| {
         // Appear on the screen the pointer is on, in its upper third.
         let mouse = NSEvent::mouseLocation();
@@ -1062,6 +1261,19 @@ pub fn press(key: &str) {
         }
     });
 }
+
+/// Screenshot hook: shows the window far off every screen and without the
+/// keyboard, so that taking its picture disturbs nobody.
+pub fn stage() {
+    with_ui(|ui| {
+        ui.panel.setFrameOrigin(FAR);
+        ui.panel.orderFrontRegardless();
+    });
+    flush();
+}
+
+/// A place no screen shows.
+pub const FAR: NSPoint = NSPoint::new(-20000.0, -20000.0);
 
 /// Benchmark hook: the window's number in the window server.
 pub fn window() -> isize {
