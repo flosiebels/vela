@@ -15,8 +15,9 @@ use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -34,6 +35,10 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(object: *mut c_void);
+}
+
+unsafe extern "C" {
+    fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
 }
 
 /// Whether this build renews itself.
@@ -490,25 +495,58 @@ fn replace() -> Option<()> {
     let app = bundle()?;
     let folder = app.parent()?;
     let (new, old) = (folder.join(".Vela.new.app"), folder.join(".Vela.old.app"));
-    let _ = (std::fs::remove_dir_all(&new), std::fs::remove_dir_all(&old));
-    // Beside the app first, which a rename cannot do from another disk. From there on, both steps
-    // are renames within one folder: at no moment is there half an app.
+    // What is beside the app is left over from an earlier try and goes: except this app itself,
+    // should that try have moved it aside and not got it back (see `swap`). That goes back.
+    let tidy = || {
+        if !app.exists() {
+            let _ = std::fs::rename(&old, &app);
+        }
+        let _ = std::fs::remove_dir_all(&new);
+        if app.exists() {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+    };
+    tidy();
+    // Beside the app first, which a rename cannot do from another disk. From there on, nothing
+    // is copied any more: at no moment is there half an app.
     if std::fs::rename(staged(), &new).is_err() {
         run("/usr/bin/ditto", &[&staged().to_string_lossy(), &new.to_string_lossy()]);
     }
     // What is installed is what was checked: checked here, where it now is.
-    let moved = verified(&new).is_some() && std::fs::rename(&app, &old).is_ok();
-    if moved && std::fs::rename(&new, &app).is_err() {
-        let _ = std::fs::rename(&old, &app);
-    }
-    let _ = (std::fs::remove_dir_all(&new), std::fs::remove_dir_all(&old));
-    if !moved || !app.join("Contents/MacOS/vela").exists() {
+    let installed = verified(&new).is_some() && swap(&new, &app, &old);
+    tidy();
+    if !installed || !app.join("Contents/MacOS/vela").exists() {
         return None;
     }
     clear();
     // A new instance, since this one is still running, told to wait until it is not.
     Command::new("/usr/bin/open").args(["-n", &app.to_string_lossy(), "--args", "--updated"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
     Some(())
+}
+
+/// Puts the app at `new` in the place of the one at `app`. True if it is there now; if not, the
+/// one that was there still is, or, should even putting it back have failed, waits at `old`.
+fn swap(new: &Path, app: &Path, old: &Path) -> bool {
+    if exchange(new, app) {
+        return true;
+    }
+    // Where the disk cannot do it in one step, in two: for a moment there is no app at its place.
+    if std::fs::rename(app, old).is_err() {
+        return false;
+    }
+    if std::fs::rename(new, app).is_ok() {
+        return true;
+    }
+    let _ = std::fs::rename(old, app);
+    false
+}
+
+/// Has two files or folders on one disk take each other's place, in a single step that
+/// happens or does not. False if it did not, which is so on disks that have no such step.
+fn exchange(one: &Path, other: &Path) -> bool {
+    let (Ok(one), Ok(other)) = (CString::new(one.as_os_str().as_bytes()), CString::new(other.as_os_str().as_bytes())) else { return false };
+    // SAFETY: two C strings that live through the call; 2 is RENAME_SWAP.
+    unsafe { renamex_np(one.as_ptr(), other.as_ptr(), 2) == 0 }
 }
 
 fn open(page: &str) {
@@ -637,6 +675,36 @@ pub fn try_out(archive: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swapping() {
+        let at = std::env::temp_dir().join(format!("vela-swap-{}", std::process::id()));
+        let (new, app, old) = (at.join("new"), at.join("app"), at.join("old"));
+        let fresh = || {
+            let _ = std::fs::remove_dir_all(&at);
+            for (folder, what) in [(&new, "new"), (&app, "app")] {
+                std::fs::create_dir_all(folder).unwrap();
+                std::fs::write(folder.join("is"), what).unwrap();
+            }
+        };
+        let is = |folder: &Path| std::fs::read_to_string(folder.join("is")).unwrap_or_default();
+        // In one step: each is where the other was.
+        fresh();
+        assert!(exchange(&new, &app));
+        assert_eq!((is(&new), is(&app)), ("app".into(), "new".into()));
+        assert!(!exchange(&new, &at.join("nothing")) && is(&new) == "app");
+        // Either way the new one ends up in the app's place, and the app beside it.
+        fresh();
+        assert!(swap(&new, &app, &old));
+        assert_eq!(is(&app), "new");
+        assert!(is(&new) == "app" || is(&old) == "app");
+        // Nothing to put there: the app stays, and nothing is left beside it.
+        fresh();
+        std::fs::remove_dir_all(&new).unwrap();
+        assert!(!swap(&new, &app, &old));
+        assert!(is(&app) == "app" && !old.exists());
+        let _ = std::fs::remove_dir_all(&at);
+    }
 
     #[test]
     fn versions() {
