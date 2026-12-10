@@ -506,8 +506,9 @@ fn replace() -> Option<()> {
         return None;
     }
     clear();
-    // A new instance, since this one is still running, told to wait until it is not.
-    Command::new("/usr/bin/open").args(["-n", &app.to_string_lossy(), "--args", "--updated"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
+    // A new instance, since this one is still running, told to wait until it is not. In the
+    // background (-g): it shows no window, and is not to take the keyboard from the app in use.
+    Command::new("/usr/bin/open").args(["-g", "-n", &app.to_string_lossy(), "--args", "--updated"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
     Some(())
 }
 
