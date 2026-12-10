@@ -150,8 +150,9 @@ fn render_icons(index: &Index) -> Receiver<(usize, Sprite)> {
     let (sender, receiver) = channel();
     std::thread::spawn(move || {
         for (_, i, path) in apps {
-            let sent = objc2::rc::autoreleasepool(|_| sender.send((i, art::file_icon(&path, ICON as f64)?)).ok());
-            if sent.is_none() {
+            // One that cannot be drawn is done without; the others still come.
+            let sent = objc2::rc::autoreleasepool(|_| art::file_icon(&path, ICON as f64).is_none_or(|icon| sender.send((i, icon)).is_ok()));
+            if !sent {
                 break; // the index was reloaded and this batch is no longer wanted
             }
         }
