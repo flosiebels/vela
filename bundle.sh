@@ -6,8 +6,9 @@
 #                           rustup target add aarch64-apple-darwin x86_64-apple-darwin)
 #   VELA_SIGN="..."         signs it with that certificate (see below)
 set -e
+# Where to, found before leaving the folder that a path like "." is meant from.
+to="$(cd "${1:-$(dirname "$0")}" && pwd)"
 cd "$(dirname "$0")"
-to="${1:-$(pwd)}"
 # The version is said once, in Cargo.toml.
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 # Put together and signed where nothing else touches it: a synced folder (Desktop, iCloud) hangs
