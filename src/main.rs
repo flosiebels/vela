@@ -48,6 +48,9 @@ fn main() {
     if mode == "--icon" {
         return bench::icon(arguments.get(1).map_or("icon.png", String::as_str));
     }
+    if mode == "--backdrop" {
+        return bench::backdrop(&arguments[1..]);
+    }
     let first_run = !config::dir().join("settings").exists();
     config::load();
 

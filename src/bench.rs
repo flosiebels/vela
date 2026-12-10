@@ -267,10 +267,24 @@ fn key(window: isize, code: u16, flags: usize) {
 
 /// `vela --icon file.png`: saves the app icon, 1024 pixels wide, for `bundle.sh`.
 pub fn icon(path: &str) {
-    match crate::art::icon(512.0) {
+    picture(crate::art::icon(512.0), path);
+}
+
+/// `vela --backdrop file.png width height x y`: saves what is behind the icons in the window of
+/// Vela.dmg, at two pixels per point, for `dmg.sh`, which says how large it is and where its arrow is.
+pub fn backdrop(arguments: &[String]) {
+    let numbers: Vec<f64> = arguments.iter().skip(1).filter_map(|number| number.parse().ok()).collect();
+    match (arguments.first(), &numbers[..]) {
+        (Some(path), &[width, height, x, y]) => picture(crate::art::backdrop(width, height, x, y), path),
+        _ => eprintln!("vela --backdrop file.png width height x y"),
+    }
+}
+
+fn picture(image: Option<crate::art::Image>, path: &str) {
+    match image {
         // SAFETY: `image` is a CGImage that lives until the end of this function.
         Some(image) if unsafe { save(objc2_core_foundation::CFRetained::as_ptr(&image).as_ptr().cast(), path) } => {}
-        _ => eprintln!("could not draw the icon"),
+        _ => eprintln!("could not draw {path}"),
     }
 }
 
