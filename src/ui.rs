@@ -21,7 +21,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPopUpMenuWindowLevel, NSScreen, NSWindowAnimationBehavior, NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace};
-use objc2_foundation::{NSArray, NSPoint, NSString, NSURL};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -46,6 +46,7 @@ const TEXT_SIZE: f32 = 17.0; // no larger: from 18 points up the system lays its
 const CARET_H: f32 = 22.0;
 const ROOM: f32 = 4.0; // around the query text, for the caret at either end
 const RADIUS: f32 = 14.0; // of the window's corners
+const LIFT: f32 = 4.0; // how far the pointer has to move with a result it holds before it carries it off
 
 /// The colors of a window, light or dark.
 pub struct Palette {
@@ -96,6 +97,7 @@ pub struct Launcher {
     shift: f32,                   // how far a query too long for the field is moved to the left
     dragging: bool,               // the pointer is selecting text
     moving: Option<(NSPoint, NSPoint)>, // the pointer is moving the window: where it took hold, and where the window's top left corner was then
+    held: Option<(String, Point<Pixels>)>, // the pointer holds a result that can be carried off, and has neither moved nor let go yet: its path, and where it was pressed
     recalled: usize,              // how many searches back ↑ has gone
     hits: Vec<(i32, u32)>,        // (score, entry index), best first
     good: usize,                  // how many of them match well: those are listed before the files, the others after
@@ -214,6 +216,7 @@ impl Launcher {
             shift: 0.0,
             dragging: false,
             moving: None,
+            held: None,
             recalled: 0,
             hits: Vec::new(),
             good: 0,
@@ -603,7 +606,7 @@ impl Launcher {
         if self.notice != self.wanting() || self.update != self.known() || self.arrived != self.renewed() {
             self.refresh(cx); // Full Disk Access was given, or taken away; or there is a newer version, or this is one
         }
-        (self.hover, self.dragging, self.moving) = (None, false, None);
+        (self.hover, self.dragging, self.moving, self.held) = (None, false, None, None);
     }
 
     /// After the window was hidden: back to an empty search, so the next show has nothing to do.
@@ -691,16 +694,21 @@ impl Launcher {
         later(cx, hide);
     }
 
+    /// Where the app, file or folder in `row` is on the disk. Nothing else that is listed is anywhere.
+    fn path(&self, row: usize) -> Option<&str> {
+        match self.row(row)? {
+            Row::File(at) => Some(&self.files[at].path),
+            Row::Entry(i) => match &self.index.entries[i].kind {
+                Kind::App(path) | Kind::File(path) => Some(path),
+                Kind::Pane { .. } | Kind::Command(_) => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Shows the selected app or file in Finder.
     fn reveal(&mut self, cx: &mut Context<Self>) {
-        let path = match self.row(self.sel) {
-            Some(Row::File(at)) => &self.files[at].path,
-            Some(Row::Entry(i)) => match &self.index.entries[i].kind {
-                Kind::App(path) | Kind::File(path) => path,
-                _ => return,
-            },
-            _ => return,
-        };
+        let Some(path) = self.path(self.sel) else { return };
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(path))]));
         later(cx, hide);
     }
@@ -788,6 +796,21 @@ impl Launcher {
             }
             self.let_go(cx); // the button came up where the window did not see it
         }
+        if let Some(from) = self.held.as_ref().map(|held| held.1) {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.held = None; // the same
+            } else {
+                // Moved far enough to mean it, the pointer takes the result along, out of the window.
+                let moved = f32::from(event.position.x - from.x).hypot(f32::from(event.position.y - from.y));
+                if moved >= LIFT && let Some(moving) = native::dragged() && let Some((path, _)) = self.held.take() {
+                    // What is seen to go along is its icon, from where that lies in its row.
+                    let top = LIST_Y + ((f32::from(from.y) - LIST_Y + self.offset) / ROW_H).floor() * ROW_H - self.offset + (ROW_H - ICON) / 2.0;
+                    let icon = NSRect::new(NSPoint::new((PAD + 12.0) as f64, top as f64), NSSize::new(ICON as f64, ICON as f64));
+                    later(cx, move || carry(&path, icon, &moving));
+                }
+                return;
+            }
+        }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
         }
@@ -803,7 +826,13 @@ impl Launcher {
     fn click(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.row_at(event.position) {
             self.sel = row;
-            self.activate(cx);
+            // What is somewhere on the disk can be dragged out of the list. Whether this is a click
+            // or the start of that shows when the pointer moves or lets go; anything else runs now.
+            match self.path(row).map(String::from) {
+                Some(path) => self.held = Some((path, event.position)),
+                None => return self.activate(cx),
+            }
+            cx.notify();
         } else if f32::from(event.position.y) < INPUT_H {
             // In the search field: once puts the caret there, twice selects the word, three times everything.
             let at = self.place_at(event.position);
@@ -821,9 +850,16 @@ impl Launcher {
         }
     }
 
-    fn release(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.dragging = false;
         self.let_go(cx);
+        // Let go of where it was pressed, a result that could have been dragged away was clicked.
+        if let Some((path, _)) = self.held.take() {
+            if let Some(row) = self.row_at(event.position).filter(|row| self.path(*row) == Some(&path)) {
+                self.sel = row;
+                self.activate(cx);
+            }
+        }
     }
 
     /// Ends moving the window: where it is now is where it will be from now on.
@@ -1175,6 +1211,7 @@ pub fn adopt(cx: &mut AsyncApp, launcher: WindowHandle<Launcher>) -> Option<()> 
     window.setAnimationBehavior(NSWindowAnimationBehavior::None);
     window.setAcceptsMouseMovedEvents(true);
     window.makeFirstResponder(Some(&view));
+    window.unregisterDraggedTypes(); // GPUI takes files dropped on its windows: the launcher has no use for any, least of all for its own results
     let native = native::adopt(view, RADIUS as f64)?;
     STAGE.with(|stage| stage.set(Stage { cx: cx.clone(), launcher, native }).ok())
 }
@@ -1399,6 +1436,18 @@ fn drag((from, corner): (NSPoint, NSPoint)) {
             }
         }
         window.setFrameOrigin(NSPoint::new(x, top - window.frame().size.height));
+    });
+}
+
+/// Has the pointer carry the app, file or folder at `path` out of the window, as its icon,
+/// which lay at `icon` in the window: `event` is what moved the pointer with it. Dropped
+/// where it is taken, in the Dock for one, the launcher has done its part and goes. Let go
+/// of anywhere else, the icon comes back and the launcher stays.
+fn carry(path: &str, icon: NSRect, event: &NSEvent) {
+    with_stage(|stage| {
+        if let Some(image) = art::file_image(path) {
+            native::carry(&stage.native, path, &image, icon, event, hide);
+        }
     });
 }
 
