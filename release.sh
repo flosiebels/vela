@@ -29,6 +29,8 @@ app="$out/Vela.app"
 # bundle.sh falls back to signing for this Mac only. That is no release.
 codesign --verify --deep --strict "$app"
 codesign -dvv "$app" 2>&1 | grep -q "^Authority=Developer ID Application" || stop "Vela.app is not signed with the Developer ID certificate"
+# Nor is one without Apple's timestamp, which bundle.sh leaves out when it cannot be had.
+codesign -dvv "$app" 2>&1 | grep -q "^Timestamp=" || stop "Vela.app's signature has no timestamp: Apple's server for them was not reached"
 
 # Apple takes an archive and gives back a ticket, which is stapled to the app: what is
 # published is made after that, so that the app in it has it.
