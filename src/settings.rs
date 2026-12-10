@@ -658,7 +658,7 @@ impl Settings {
             false => detailed(title, why, self.button(id, t("Allow…"), colors).on_click(move |_, _, _| access::open_settings(what)), colors),
         };
         // Only pasting presses keys, and only the window controls move windows.
-        let (mut allowed, wanted) = (vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK, t("Lets Vela find every file on this Mac. Reopen Vela after allowing it.").into())], access::wanted());
+        let (mut allowed, wanted) = (vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK, format!("{}. {}", t("Needed for reliable results that include all your files"), t("Reopen Vela after allowing it.")))], access::wanted());
         if wanted != 0 {
             let pasting = config.clipboard.then(|| t("Lets Vela paste a clipboard entry into the app you are using."));
             let moving = config.windows.then(|| t("Lets the window controls move, resize and close the window you are using. Vela never reads what a window shows."));
