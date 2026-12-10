@@ -342,7 +342,8 @@ impl Settings {
                         self.finish(false);
                     }
                     None => {} // a plain key cannot be a hotkey: keep waiting
-                    Some(new) if hotkey::set(slot, &new) => {
+                    // One that another row has is not to be had, also while that row's section is switched off.
+                    Some(new) if !hotkey::taken(slot, &new) && hotkey::set(slot, &new) => {
                         keep(slot, new);
                         self.finish(false);
                     }
