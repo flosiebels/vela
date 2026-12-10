@@ -9,8 +9,8 @@ use crate::index::Setting;
 use crate::{access, clipboard, config, hotkey, index, update, windows};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowOptions, canvas, deferred, div, img, px, size, white,
+    App, Bounds, ClickEvent, Context, Corner, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, ScrollHandle, SharedString, Stateful,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, anchored, canvas, deferred, div, fill, img, point, px, rgb, size, transparent_black, white,
 };
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
@@ -20,13 +20,17 @@ use objc2_foundation::{NSObject, NSString};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
 
-const WIDTH: f32 = 440.0; // of a card
-const MARGIN: f32 = 24.0;
+// Layout, in points.
+const SIDE: f32 = 192.0; // the tabs, down the left: room for the longest name of one, "Área de transferência"
+const WIDTH: f32 = 460.0; // of a card
+const MARGIN: f32 = 24.0; // around a page
+const TOP: f32 = 36.0; // above a page and above the tabs: the window's title bar lies there, and the clicks are its
+const GAP: f32 = 20.0; // between cards
+const HEIGHT: f32 = 540.0; // of the window: a page with more to it than that scrolls
 
 #[derive(Default)]
 struct State {
@@ -77,13 +81,28 @@ enum Menu {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     General,
+    Appearance,
     Search,
     Clipboard,
     Windows,
     Privacy,
 }
 
-const TABS: [Tab; 5] = [Tab::General, Tab::Search, Tab::Clipboard, Tab::Windows, Tab::Privacy];
+const TABS: [Tab; 6] = [Tab::General, Tab::Appearance, Tab::Search, Tab::Clipboard, Tab::Windows, Tab::Privacy];
+
+impl Tab {
+    /// Its name, and the symbol and color of its icon: a tile like those System Settings gives its pages.
+    fn look(self) -> (&'static str, &'static str, u32) {
+        match self {
+            Tab::General => (t("General"), "gearshape.fill", 0x8e8e93),
+            Tab::Appearance => (t("Appearance"), "paintbrush.fill", 0x5e5ce6),
+            Tab::Search => (t("Search"), "magnifyingglass", 0x0a84ff),
+            Tab::Clipboard => (t("Clipboard"), "doc.on.clipboard.fill", 0xff9500),
+            Tab::Windows => (t("Windows"), "macwindow", 0x34c759),
+            Tab::Privacy => (t("Privacy"), "hand.raised.fill", 0x0a84ff),
+        }
+    }
+}
 
 /// Set while the settings are to open on their Privacy tab.
 static PRIVACY_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -94,12 +113,15 @@ static ASK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(f
 pub struct Settings {
     focus: FocusHandle,
     tab: Tab,
+    scroll: ScrollHandle,     // how far its page is scrolled
     recording: Option<usize>, // the next key press becomes this hotkey (see `hotkey::LAUNCHER`)
-    note: &'static str,       // shown under the hotkey
+    note: &'static str,       // how recording a hotkey goes, said under its card; mostly nothing
+    about: usize,             // the hotkey it is about
+    warn: bool,               // it says that something went wrong
     menu: Option<Menu>,       // the list that is open
-    icon: Option<Sprite>,
     chevron: Option<Sprite>,
     symbols: HashMap<&'static str, Option<Sprite>>, // of the window controls
+    tiles: HashMap<&'static str, Option<Sprite>>,   // the icons of the tabs
     dark: bool,
     accent: Hsla,
 }
@@ -261,12 +283,15 @@ impl Settings {
         Settings {
             focus,
             tab: if PRIVACY_FIRST.swap(false, Ordering::Relaxed) { Tab::Privacy } else { Tab::General },
+            scroll: ScrollHandle::new(),
             recording: None,
-            note: t("Click to record a new shortcut."),
+            note: "",
+            about: hotkey::LAUNCHER,
+            warn: false,
             menu: None,
-            icon: art::icon_sprite(64.0),
             chevron: None,
             symbols: HashMap::new(),
+            tiles: HashMap::new(),
             dark: is_dark(window),
             accent: native::accent(),
         }
@@ -281,20 +306,26 @@ impl Settings {
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 access::open_settings(access::FULL_DISK);
-                let _ = this.update(cx, |this, cx| (this.tab = Tab::Privacy, cx.notify()));
+                let _ = this.update(cx, |this, cx| this.show(Tab::Privacy, cx));
             }
         })
         .detach();
     }
 
-    /// Ends recording with the hotkey from the settings in force.
-    fn finish(&mut self, note: &'static str) {
+    /// Turns to another page, from its top.
+    fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.finish(false);
+        (self.tab, self.menu) = (tab, None);
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+        self.look(cx);
+        cx.notify();
+    }
+
+    /// Ends recording with the hotkey from the settings in force. `failed` if what was pressed cannot be one.
+    fn finish(&mut self, failed: bool) {
         let Some(slot) = self.recording.take() else { return };
-        self.note = match (hotkey::listen(slot), note) {
-            (false, _) => t("That shortcut is not available."),
-            (true, "") => t("Click to record a new shortcut."),
-            (true, note) => note,
-        };
+        self.warn = !hotkey::listen(slot) || failed;
+        self.note = if self.warn { t("That shortcut is not available.") } else { "" };
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,18 +335,18 @@ impl Settings {
             if let Some((code, flags)) = key_pressed() {
                 let modified = flags & (1 << 17 | 1 << 18 | 1 << 19 | 1 << 20) != 0;
                 match hotkey::from_event(code, flags) {
-                    _ if code == 53 && !modified => self.finish(""), // Escape cancels
+                    _ if code == 53 && !modified => self.finish(false), // Escape cancels
                     // Delete leaves the slot without a hotkey. The launcher has to have one.
                     _ if code == 51 && !modified && slot != hotkey::LAUNCHER => {
                         keep(slot, String::new());
-                        self.finish("");
+                        self.finish(false);
                     }
                     None => {} // a plain key cannot be a hotkey: keep waiting
                     Some(new) if hotkey::set(slot, &new) => {
                         keep(slot, new);
-                        self.finish("");
+                        self.finish(false);
                     }
-                    Some(_) => self.finish(t("That shortcut is not available.")),
+                    Some(_) => self.finish(true),
                 }
             }
         } else if key == "escape" && self.menu.is_some() {
@@ -335,7 +366,7 @@ impl Settings {
             config::update(|config| config.language = code.into());
             lang::choose(code);
             // Every label changes, here and everywhere else.
-            self.note = t("Click to record a new shortcut.");
+            (self.note, self.warn) = ("", false);
             window.set_window_title(t("Vela Settings"));
             ui::reload(cx);
             later(cx, status_item);
@@ -385,13 +416,7 @@ impl Settings {
             update::State::Checking | update::State::Downloading(_) => self.button("update", t("Check Now"), colors).opacity(0.4),
             _ => self.button("update", t("Check Now"), colors).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check(cx))),
         };
-        div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .child(caption(t("Updates"), colors))
-            .child(card(vec![row(t("New versions"), mode), row(div().text_color(colors.secondary).child(status), next)], colors))
-            .child(remark(t("To look for a newer version, Vela asks GitHub which one is the latest. Nothing about you or this Mac is sent."), colors))
+        card(vec![row(t("Updates"), mode), row(div().text_color(colors.secondary).child(status), next)], colors)
     }
 
     /// Finds out again what macOS allows Vela, without holding up the window.
@@ -432,9 +457,10 @@ impl Settings {
         };
         let button = self.button(("hotkey", slot), title, colors).when(chosen.is_empty() && !recording, |button| button.text_color(colors.secondary));
         button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.finish(""); // of another hotkey, should that be recording
+            this.finish(false); // of another hotkey, should that be recording
             hotkey::clear(slot); // or pressing the current hotkey would act instead of being recorded
-            (this.recording, this.note) = (Some(slot), if slot == hotkey::LAUNCHER { "" } else { t("Press ⌫ to remove the shortcut.") });
+            (this.recording, this.about, this.warn) = (Some(slot), slot, false);
+            this.note = if slot == hotkey::LAUNCHER { "" } else { t("Press ⌫ to remove the shortcut.") };
             cx.notify();
         }))
     }
@@ -450,18 +476,18 @@ impl Settings {
             return switch.opacity(0.4);
         }
         switch.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.finish(""); // a hotkey still being recorded may be one this switches off
+            this.finish(false); // a hotkey still being recorded may be one this switches off
             set(setting, !on, cx);
             cx.notify();
         }))
     }
 
-    /// A few choices side by side, one of them chosen. `height` is that of one choice.
-    fn choice(&self, id: &'static str, titles: &[&'static str], chosen: usize, height: f32, action: fn(&mut Self, usize, &mut Context<Self>), colors: &Palette, cx: &mut Context<Self>) -> Div {
+    /// A few choices side by side, one of them chosen.
+    fn choice(&self, id: &'static str, titles: &[&'static str], chosen: usize, action: fn(&mut Self, usize, &mut Context<Self>), colors: &Palette, cx: &mut Context<Self>) -> Div {
         let lit = if self.dark { white().opacity(0.2) } else { white() };
-        let mut row = div().flex().flex_none().p(px(2.0)).rounded(px(8.0)).bg(colors.faint).text_size(px(if height > 22.0 { 13.0 } else { 12.0 }));
+        let mut row = div().flex().flex_none().p(px(2.0)).rounded(px(8.0)).bg(colors.faint).text_size(px(12.0));
         for (i, title) in titles.iter().enumerate() {
-            let part = div().id((id, i)).h(px(height)).px(px(height / 2.0)).flex().items_center().rounded(px(6.0)).child(*title);
+            let part = div().id((id, i)).h(px(22.0)).px(px(11.0)).flex().items_center().rounded(px(6.0)).child(*title);
             let part = if i == chosen { part.bg(lit).shadow_sm() } else { part.text_color(colors.secondary) };
             row = row.child(part.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 action(this, i, cx);
@@ -488,9 +514,6 @@ impl Settings {
         if self.menu == Some(menu) {
             let accent = self.accent;
             let mut list = div()
-                .absolute()
-                .top(px(28.0))
-                .right_0()
                 .w(px(200.0))
                 .py(px(5.0))
                 .flex()
@@ -513,22 +536,44 @@ impl Settings {
                     }),
                 ));
             }
-            holder = holder.child(deferred(list));
+            // Under the button, its right edge on the button's; moved up as far as it takes to fit in the window.
+            let fitted = anchored().anchor(Corner::TopRight).snap_to_window_with_margin(px(8.0)).child(list);
+            holder = holder.child(div().absolute().top(px(28.0)).right_0().child(deferred(fitted)));
         }
         holder
     }
 
-    /// Shortcut, looks, and how Vela sits in the system.
+    /// A card, and under it how recording one of its hotkeys goes, if that is what `here` says the
+    /// note is about. The note stands in the gap to whatever comes next, which is a little wider
+    /// for it: nothing moves when it comes and goes.
+    fn noted(&self, card: Div, here: bool, colors: &Palette) -> Div {
+        let color = if self.warn { rgb(if self.dark { 0xff6961 } else { 0xd70015 }).into() } else { colors.secondary };
+        let note = div().absolute().top(px(3.0)).left(px(2.0)).whitespace_nowrap().text_size(px(11.0)).text_color(color).child(if here { self.note } else { "" });
+        div().flex().flex_col().child(card).child(div().relative().h(px(6.0)).child(note))
+    }
+
+    /// The launcher's hotkey, and how Vela sits in the system.
     fn general(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let theme = self.choice("theme", &[t("Automatic"), t("Light"), t("Dark")], config.theme as usize, 22.0, |_, theme, cx| set_theme(theme as u8, cx), colors, cx);
         let mut languages = vec![t("System language")];
         languages.extend(lang::LANGUAGES.iter().map(|language| language.1));
         let language = lang::LANGUAGES.iter().position(|language| language.0 == config.language).map_or(0, |language| language + 1);
         let language =
             self.dropdown(Menu::Language, languages, language, |this, language, window, cx| this.set_language(if language == 0 { "" } else { lang::LANGUAGES[language - 1].0 }, window, cx), colors, cx);
+        let updates = update::ENABLED.then(|| self.updates(config, colors, cx));
+        let system = vec![row(t("Open at login"), self.switch("login", Setting::Login, cx)), row(t("Menu bar icon"), self.switch("menu icon", Setting::MenuIcon, cx)), row(t("Language"), language)];
+        page()
+            .child(self.noted(card(vec![row(t("Hotkey"), self.recorder(hotkey::LAUNCHER, colors, cx))], colors), self.about == hotkey::LAUNCHER, colors))
+            .child(card(system, colors))
+            .children(updates)
+            .child(self.button("quit", t("Quit Vela"), colors).on_click(|_, _, cx| cx.quit()))
+    }
+
+    /// How the launcher looks, and where it is.
+    fn appearance(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let theme = self.choice("theme", &[t("Automatic"), t("Light"), t("Dark")], config.theme as usize, |_, theme, cx| set_theme(theme as u8, cx), colors, cx);
+        let layouts = div().flex().gap(px(16.0)).child(self.layout(true, config.compact, colors, cx)).child(self.layout(false, !config.compact, colors, cx));
         // Only something that was moved can be put back.
         let reset = self.button("reset", t("Reset position"), colors);
-        let updates = update::ENABLED.then(|| self.updates(config, colors, cx));
         let reset = match config.position == config::PLACE {
             true => reset.opacity(0.4),
             false => reset.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -536,20 +581,30 @@ impl Settings {
                 cx.notify();
             })),
         };
-        page()
-            .child(div().h(px(12.0)))
-            .child(card(vec![row(t("Hotkey"), self.recorder(hotkey::LAUNCHER, colors, cx))], colors))
-            .child(hint(self.note, colors))
-            .child(caption(t("Appearance"), colors))
-            .child(card(vec![row(t("Theme"), theme), row(t("Language"), language), row(t("Compact mode"), self.switch("compact", Setting::Compact, cx))], colors))
-            .child(hint(t("Shows results only once you type."), colors))
-            .child(caption(t("System"), colors))
-            .child(card(vec![row(t("Open at login"), self.switch("login", Setting::Login, cx)), row(t("Show icon in the menu bar"), self.switch("menu icon", Setting::MenuIcon, cx))], colors))
-            .children(updates)
-            .child(caption(t("Position"), colors))
-            .child(card(vec![row(t("Move by dragging"), self.switch("drag", Setting::Drag, cx))], colors))
-            .child(remark(t("Drag the search field to move Vela. It locks in at the edges and in the middle of the screen."), colors))
-            .child(div().mt(px(12.0)).child(reset))
+        let drag = detailed(t("Move by dragging"), t("Drag the search field. It snaps to the edges and the middle of the screen."), self.switch("drag", Setting::Drag, cx), colors);
+        page().child(card(vec![row(t("Theme"), theme)], colors)).child(layouts).child(card(vec![drag], colors)).child(reset)
+    }
+
+    /// One of the two ways the launcher opens, as a picture of it to pick: only its search field,
+    /// or with results under it from the start.
+    fn layout(&self, compact: bool, chosen: bool, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (title, detail) = if compact { (t("Compact"), t("Shows results only once you type.")) } else { (t("Expanded"), t("Always shows results.")) };
+        let ring = if chosen { self.accent } else { transparent_black() };
+        let picture = div().h(px(124.0)).flex().items_start().justify_center().rounded(px(10.0)).bg(colors.faint).border_2().border_color(ring).child(small(!compact, colors));
+        div()
+            .id(("layout", compact as usize))
+            .w(px((WIDTH - 16.0) / 2.0))
+            .flex()
+            .flex_col()
+            .child(picture)
+            .child(div().mt(px(8.0)).ml(px(2.0)).text_size(px(13.0)).when(chosen, |title| title.font_weight(FontWeight::MEDIUM)).child(title))
+            .child(div().ml(px(2.0)).text_size(px(11.0)).text_color(colors.secondary).child(detail))
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                if state(Setting::Compact) != compact {
+                    set(Setting::Compact, compact, cx);
+                }
+                cx.notify();
+            }))
     }
 
     /// What is searched, and what is remembered about it.
@@ -558,17 +613,14 @@ impl Settings {
             index::forget();
             ui::reload(cx);
         }));
-        page()
-            .child(caption(t("Results"), colors))
-            .child(card(vec![row(t("Search files and folders"), self.switch("files", Setting::Files, cx)), row(t("Show system commands"), self.switch("commands", Setting::Commands, cx))], colors))
-            .child(caption(t("History"), colors))
-            .child(card(vec![row(t("Learn from what I open"), self.switch("history", Setting::History, cx))], colors))
-            .child(remark(t("Vela remembers what you open and what you typed to find it, and shows that first. ↑ in the empty search field brings back earlier searches."), colors))
-            .child(div().mt(px(12.0)).child(forget))
+        let commands = format!("{}, {}, {} …", t("Sleep"), t("Restart"), t("Empty Trash"));
+        let results = vec![row(t("Files and folders"), self.switch("files", Setting::Files, cx)), detailed(t("System commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];
+        let learn = t("Shows what you use most first. ↑ in the empty search field brings back earlier searches.");
+        page().child(card(results, colors)).child(card(vec![detailed(t("Learn from what I open"), learn, self.switch("history", Setting::History, cx), colors)], colors)).child(forget)
     }
 
     fn clipboard(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut rows = vec![row(t("Keep clipboard history"), self.switch("clipboard", Setting::Clipboard, cx))];
+        let mut rows = vec![detailed(t("Clipboard history"), t("Keeps the last 200 texts you copied. Text from password managers is left out."), self.switch("clipboard", Setting::Clipboard, cx), colors)];
         if config.clipboard {
             rows.push(row(t("Hotkey"), self.recorder(hotkey::CLIPBOARD, colors, cx)));
         }
@@ -576,20 +628,13 @@ impl Settings {
             clipboard::clear();
             ui::redraw(cx);
         }));
-        page()
-            .child(caption(t("Clipboard History"), colors))
-            .child(card(rows, colors))
-            .child(hint(if config.clipboard { self.note } else { "" }, colors))
-            .child(remark(t("Text copied from password managers is left out. The history stays on this Mac."), colors))
-            .child(div().mt(px(14.0)).child(forget))
+        page().child(self.noted(card(rows, colors), self.about == hotkey::CLIPBOARD, colors)).child(forget)
     }
 
     /// The window controls, each with its shortcut.
     fn windows(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let page = page()
-            .child(div().h(px(12.0)))
-            .child(card(vec![row(t("Window controls"), self.switch("windows", Setting::Windows, cx))], colors))
-            .child(remark(t("Arrange, minimize or close the window you are using, with a shortcut or from the search field."), colors));
+        let what = t("Arrange, minimize or close the window you are using, with a shortcut or from the search field.");
+        let page = page().child(card(vec![detailed(t("Window controls"), what, self.switch("windows", Setting::Windows, cx), colors)], colors));
         if !config.windows {
             return page;
         }
@@ -599,73 +644,78 @@ impl Settings {
             let symbol = div().size(px(18.0)).flex_none().children(symbol.map(|symbol| img(symbol).size(px(18.0))));
             rows.push(row(div().flex().items_center().child(symbol).child(div().ml(px(9.0)).child(t(control.name))), self.recorder(hotkey::WINDOWS + at, colors, cx)).h(px(36.0)));
         }
-        page.child(caption(t("Shortcuts"), colors)).child(card(rows, colors)).child(hint(self.note, colors))
+        page.child(self.noted(card(rows, colors), self.about >= hotkey::WINDOWS, colors))
     }
 
-    /// What Vela may do on this Mac, and what it does with that.
+    /// What macOS lets Vela do, and where everything Vela comes to know goes: out to the internet,
+    /// into its folder on this Mac, or nowhere.
     fn privacy(&mut self, config: &config::Config, colors: &Palette) -> Div {
-        let heading = div()
-            .flex()
-            .items_center()
-            .child(div().size(px(48.0)).flex_none().children(self.icon.clone().map(|icon| img(icon).size(px(48.0)))))
-            .child(
-                div()
-                    .ml(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(18.0)).font_weight(FontWeight::BOLD).child("Vela"))
-                    .child(div().text_size(px(12.0)).text_color(colors.secondary).child(env!("CARGO_PKG_VERSION"))),
-            );
-        // Each permission: whether Vela has it, and for those only the user can give, the way to where.
-        let access = |title: &'static str, id: &'static str, what: u8| match access::allowed(what) {
-            true => row(title, div().text_size(px(12.0)).text_color(colors.secondary).child(t("Allowed"))),
-            false => row(title, self.button(id, t("Allow…"), colors).on_click(move |_, _, _| access::open_settings(what))),
+        let quiet = |text: &'static str| div().flex_none().text_size(px(12.0)).text_color(colors.secondary).child(text);
+        let on = |on: bool| quiet(if on { t("On") } else { t("Off") });
+        // Each permission: that Vela has it, or what it is for and the way to where only the user can give it.
+        let access = |title: &'static str, id: &'static str, what: u8, why: String| match access::allowed(what) {
+            true => row(title, quiet(t("Allowed"))),
+            false => detailed(title, why, self.button(id, t("Allow…"), colors).on_click(move |_, _, _| access::open_settings(what)), colors),
         };
         // Only pasting presses keys, and only the window controls move windows.
-        let (mut rows, wanted) = (vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK)], access::wanted());
+        let (mut allowed, wanted) = (vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK, format!("{}. {}", t("Needed for reliable results that include all your files"), t("Reopen Vela after allowing it.")))], access::wanted());
         if wanted != 0 {
-            rows.push(access(t("Accessibility"), "ask keys", wanted));
+            let pasting = config.clipboard.then(|| t("Lets Vela paste a clipboard entry into the app you are using."));
+            let moving = config.windows.then(|| t("Lets the window controls move, resize and close the window you are using. Vela never reads what a window shows."));
+            allowed.push(access(t("Accessibility"), "ask keys", wanted, [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ")));
         }
-        let does = [
-            t("Reads the names of your apps and of the panes in System Settings."),
-            t("Asks Spotlight for files whose names match what you type. It opens a file only when you press Return."),
-            t("Looks at the clipboard twice a second while the clipboard history is on."),
-            // A release looks for newer versions of itself; a copy built from source does not even do that.
-            match update::ENABLED {
-                true => t("Vela connects to the internet for one thing only: to look for a newer version of itself on GitHub, and to download it. What it stores stays on this Mac: what you open, what you typed to find it and, if you keep one, your clipboard history."),
-                false => t("Vela never connects to the internet. What it stores stays on this Mac: what you open, what you typed to find it and, if you keep one, your clipboard history."),
-            },
-        ];
-        let mut list = div().w(px(WIDTH)).flex().flex_col().text_size(px(12.0)).text_color(colors.secondary);
-        for text in does {
-            list = list.child(div().mt(px(5.0)).w_full().flex().child(div().w(px(14.0)).flex_none().child("•")).child(div().w(px(WIDTH - 14.0)).child(text)));
-        }
-        let folder = self.button("folder", t("Show Vela's files in Finder"), colors).on_click(|_, _, _| {
+        // A release looks for newer versions of itself, and that is all; a copy built from source does not even do that.
+        let nothing = t("No analytics, no crash reports, no account.");
+        let sent = match update::ENABLED {
+            true => {
+                let when = match config.updates >= update::CHECK {
+                    true => t("Vela asks GitHub for the latest version when it starts and once an hour, and downloads it from there."),
+                    false => t("Vela asks GitHub for the latest version only when you tell it to, and downloads it from there."),
+                };
+                let seen = t("GitHub sees your IP address, as any website does. Nothing else about you or this Mac is sent.");
+                vec![detailed(t("Updates"), format!("{when} {seen}"), div(), colors), detailed(t("Nothing else"), nothing, div(), colors)]
+            }
+            false => vec![detailed(t("Nothing"), format!("{} {nothing}", t("This copy of Vela never connects to the internet.")), div(), colors)],
+        };
+        let folder = self.button("folder", t("Show in Finder"), colors).on_click(|_, _, _| {
             let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
             objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);
         });
+        let stored = vec![
+            detailed(t("Search history"), t("What you open and what you typed to find it."), on(config.history), colors),
+            detailed(t("Clipboard history"), t("Keeps the last 200 texts you copied. Text from password managers is left out."), on(config.clipboard), colors),
+            row(quiet("~/Library/Application Support/Vela"), folder),
+        ];
+        // What Vela looks at to do its work, and keeps none of.
+        let read = vec![
+            row(t("Apps"), quiet(t("Names and icons"))),
+            row(t("Files"), quiet(t("Names and folders, from Spotlight"))),
+            row(t("Clipboard"), quiet(t("Twice a second, while its history is on"))),
+            row(t("Windows"), quiet(t("Position and size, never what they show"))),
+        ];
         page()
-            .child(div().h(px(12.0)))
-            .child(heading)
-            .child(caption(t("Access"), colors))
-            .child(card(rows, colors))
-            .child(remark(t("Full Disk Access lets Vela find every file on this Mac. macOS grants it only in System Settings; Vela has to be reopened afterwards."), colors))
-            .child(remark(t("Accessibility lets Vela paste a clipboard entry into the app you are using. Without it, the entry is only copied."), colors))
-            .children(config.windows.then(|| remark(t("Accessibility also lets the window controls move, resize and close the window you are using. Vela never reads what a window shows."), colors)))
-            .child(caption(t("What Vela does"), colors))
-            .child(list)
-            .child(div().mt(px(16.0)).flex().child(folder).child(self.button("quit", t("Quit Vela"), colors).ml(px(8.0)).on_click(|_, _, cx| cx.quit())))
+            .child(section(t("Permissions"), card(allowed, colors), colors))
+            .child(section(t("Sent over the internet"), card(sent, colors), colors))
+            .child(section(t("Stored on this Mac"), card(stored, colors), colors))
+            .child(section(t("Read on this Mac"), card(read, colors), colors))
     }
 }
 
 /// What a tab shows, from the top down.
 fn page() -> Div {
-    div().w(px(WIDTH)).flex().flex_col().items_start()
+    div().w(px(WIDTH)).flex().flex_col().items_start().gap(px(GAP))
 }
 
 /// A setting: its name on the left, its control on the right.
 fn row(title: impl IntoElement, control: impl IntoElement) -> Div {
     div().h(px(40.0)).pl(px(14.0)).pr(px(12.0)).flex().items_center().justify_between().text_size(px(13.0)).child(title).child(control)
+}
+
+/// A setting with a sentence under its name, for what the name alone does not say.
+fn detailed(title: &'static str, detail: impl Into<SharedString>, control: impl IntoElement, colors: &Palette) -> Div {
+    let detail = div().mt(px(1.0)).text_size(px(12.0)).line_height(px(17.0)).text_color(colors.secondary).child(detail.into());
+    let text = div().flex_1().min_w_0().flex().flex_col().child(div().line_height(px(18.0)).child(title)).child(detail);
+    div().py(px(9.0)).pl(px(14.0)).pr(px(12.0)).flex().items_center().text_size(px(13.0)).child(text).child(div().ml(px(14.0)).flex_none().child(control))
 }
 
 /// Settings that belong together, on a card of their own with hairlines between them.
@@ -680,64 +730,91 @@ fn card(rows: Vec<Div>, colors: &Palette) -> Div {
     card
 }
 
-/// The name of a group of settings, above its card.
-fn caption(text: &'static str, colors: &Palette) -> Div {
-    div().mt(px(16.0)).mb(px(6.0)).ml(px(2.0)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors.secondary).child(text)
+/// A card under the name of what is on it.
+fn section(title: &'static str, card: Div, colors: &Palette) -> Div {
+    let title = div().mb(px(6.0)).ml(px(2.0)).text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors.secondary).child(title);
+    div().flex().flex_col().child(title).child(card)
 }
 
-/// A sentence or two of explanation, as wide as a card.
-fn remark(text: &'static str, colors: &Palette) -> Div {
-    div().mt(px(6.0)).ml(px(2.0)).w(px(WIDTH - 4.0)).text_size(px(12.0)).text_color(colors.secondary).child(text)
-}
-
-/// A remark under a card.
-fn hint(text: &'static str, colors: &Palette) -> Div {
-    div().mt(px(6.0)).ml(px(2.0)).min_h(px(14.0)).text_size(px(11.0)).text_color(colors.secondary).child(text)
+/// The launcher in small, in the colors it has: its search field, and if `expanded`, results under it.
+fn small(expanded: bool, colors: &Palette) -> Div {
+    let bar = |width: f32, height: f32, color: Hsla| div().w(px(width)).h(px(height)).flex_none().rounded(px(height / 2.0)).bg(color);
+    let lens = div().size(px(7.0)).flex_none().rounded_full().border_1().border_color(colors.secondary);
+    let field = div().h(px(20.0)).px(px(7.0)).flex().items_center().child(lens).child(bar(64.0, 4.0, colors.quiet).ml(px(6.0)));
+    let window = div().mt(px(14.0)).w(px(176.0)).flex().flex_none().flex_col().rounded(px(6.0)).bg(colors.window).border_1().border_color(colors.line).shadow_md().child(field);
+    if !expanded {
+        return window;
+    }
+    // A few results, the first of them selected: an icon, a name and what kind of thing it is.
+    let mut list = div().p(px(3.0)).flex().flex_col();
+    for (at, (tint, name, kind)) in [(0x0a84ff, 48.0, 26.0), (0xff9500, 66.0, 26.0), (0x34c759, 40.0, 34.0), (0x8e8e93, 58.0, 26.0)].into_iter().enumerate() {
+        let result = div()
+            .h(px(14.0))
+            .px(px(4.0))
+            .flex()
+            .items_center()
+            .rounded(px(3.0))
+            .when(at == 0, |result| result.bg(colors.faint))
+            .child(div().size(px(8.0)).flex_none().rounded(px(2.0)).bg(rgb(tint)))
+            .child(bar(name, 4.0, colors.primary.opacity(0.5)).ml(px(5.0)))
+            .child(div().flex_1())
+            .child(bar(kind, 3.0, colors.quiet));
+        list = list.child(result);
+    }
+    let footer = div().h(px(10.0)).px(px(7.0)).flex().items_center().justify_end().child(bar(16.0, 3.0, colors.quiet)).child(bar(16.0, 3.0, colors.quiet).ml(px(5.0)));
+    window.child(div().h(px(1.0)).bg(colors.line)).child(list).child(div().h(px(1.0)).bg(colors.line)).child(footer)
 }
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (colors, config) = (palette(self.dark), config::get().clone());
-        let chosen = TABS.iter().position(|tab| *tab == self.tab).unwrap_or(0);
-        let bar = self.choice(
-            "tab",
-            &[t("General"), t("Search"), t("Clipboard"), t("Windows"), t("Privacy")],
-            chosen,
-            24.0,
-            |this, tab, cx| {
-                this.finish("");
-                (this.tab, this.menu) = (TABS[tab], None);
-                this.look(cx);
-            },
-            &colors,
-            cx,
-        );
         let page = match self.tab {
             Tab::General => self.general(&config, &colors, cx),
+            Tab::Appearance => self.appearance(&config, &colors, cx),
             Tab::Search => self.search(&colors, cx),
             Tab::Clipboard => self.clipboard(&config, &colors, cx),
             Tab::Windows => self.windows(&config, &colors, cx),
             Tab::Privacy => self.privacy(&config, &colors),
         };
 
-        // How tall everything above came out, which is how tall the window has to be.
-        let fit = canvas(
-            |bounds, window, _| {
-                let height = bounds.top() + px(MARGIN);
-                if (window.viewport_size().height - height).abs() > px(0.5) {
-                    window.resize(size(px(WIDTH + 2.0 * MARGIN), height));
+        // The tabs, down the left, and under them which Vela this is.
+        let (lit, hover) = (colors.primary.opacity(0.1), colors.primary.opacity(0.05));
+        let mut side = div().w(px(SIDE)).h_full().pt(px(TOP + 10.0)).px(px(10.0)).flex().flex_none().flex_col().bg(colors.faint.opacity(0.5)).border_r_1().border_color(colors.line).text_size(px(13.0));
+        for (at, tab) in TABS.into_iter().enumerate() {
+            let (title, symbol, color) = tab.look();
+            let tile = self.tiles.entry(symbol).or_insert_with(|| art::tile(symbol, color, 22.0)).clone();
+            let tile = div().size(px(22.0)).flex_none().children(tile.map(|tile| img(tile).size(px(22.0))));
+            let item = div().id(("tab", at)).h(px(30.0)).mb(px(2.0)).px(px(6.0)).flex().flex_none().items_center().rounded(px(7.0)).child(tile).child(div().ml(px(7.0)).min_w_0().truncate().child(title));
+            let item = if tab == self.tab { item.bg(lit) } else { item.hover(move |style| style.bg(hover)) };
+            side = side.child(item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show(tab, cx))));
+        }
+        let side = side.child(div().flex_1()).child(div().mb(px(14.0)).ml(px(8.0)).text_size(px(11.0)).text_color(colors.quiet).child(concat!("Vela ", env!("CARGO_PKG_VERSION"))));
+
+        // The page, which scrolls if it is taller than the window, and then shows how far.
+        let scrolling = div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().pt(px(TOP)).pb(px(MARGIN)).px(px(MARGIN)).child(page));
+        let (scroll, thumb) = (self.scroll.clone(), colors.primary.opacity(0.22));
+        let bar = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                // Asked while drawing: only now is it known how tall the page came out.
+                let (more, view) = (f32::from(scroll.max_offset().height), f32::from(bounds.size.height));
+                if more > 0.5 {
+                    let length = (view * view / (view + more)).max(32.0);
+                    let top = 4.0 + (view - length - 8.0) * (-f32::from(scroll.offset().y) / more).clamp(0.0, 1.0);
+                    window.paint_quad(fill(Bounds::new(point(bounds.right() - px(7.0), bounds.top() + px(top)), size(px(4.0), px(length))), thumb).corner_radii(px(2.0)));
                 }
             },
-            |_, _, _, _| (),
         )
-        .h(px(0.0));
+        .absolute()
+        .top_0()
+        .right_0()
+        .w(px(10.0))
+        .h_full();
 
         div()
             .track_focus(&self.focus)
             .size_full()
             .flex()
-            .flex_col()
-            .items_center()
             .bg(colors.window)
             .text_color(colors.primary)
             .on_key_down(cx.listener(Self::key))
@@ -749,11 +826,8 @@ impl Render for Settings {
                     }
                 }),
             )
-            // The title bar is the window's own, to drag it by; the tabs come below it, where clicks are the content's.
-            .child(div().h(px(30.0)).w_full().flex().flex_none().items_center().justify_center().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(colors.secondary).child(t("Vela Settings")))
-            .child(div().h(px(40.0)).flex().flex_none().items_center().child(bar))
-            .child(page)
-            .child(fit)
+            .child(side)
+            .child(div().relative().flex_1().h_full().child(scrolling).child(bar))
     }
 }
 
@@ -767,7 +841,7 @@ pub fn ask(cx: &mut App) {
 /// Opens the settings on the tab that says what Vela may do and does.
 pub fn open_privacy(cx: &mut App) {
     PRIVACY_FIRST.store(true, Ordering::Relaxed);
-    let shown = STATE.with_borrow(|state| state.window).and_then(|window| window.update(cx, |this, _, cx| (this.tab = Tab::Privacy, cx.notify())).ok());
+    let shown = STATE.with_borrow(|state| state.window).and_then(|window| window.update(cx, |this, _, cx| this.show(Tab::Privacy, cx)).ok());
     if shown.is_some() {
         PRIVACY_FIRST.store(false, Ordering::Relaxed);
     }
@@ -781,10 +855,10 @@ pub fn open(cx: &mut App) {
         return later(cx, raise);
     }
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(WIDTH + 2.0 * MARGIN), px(520.0)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(SIDE + WIDTH + 2.0 * MARGIN), px(HEIGHT)), cx))),
         titlebar: Some(TitlebarOptions { title: Some(t("Vela Settings").into()), appears_transparent: true, traffic_light_position: None }),
         focus: false,
-        show: false, // until it has its size
+        show: false, // until it is drawn
         is_resizable: false,
         is_minimizable: false,
         ..Default::default()
@@ -794,9 +868,7 @@ pub fn open(cx: &mut App) {
     cx.spawn(async move |cx| {
         let Some(native) = window.update(cx, |_, window, _| native::view(window)).ok().flatten().and_then(|view| native::adopt(view, 0.0)) else { return };
         native.window.setMovableByWindowBackground(true);
-        native::flush(&native); // lays the window out, which tells how tall it has to be
-        cx.background_executor().timer(Duration::from_millis(2)).await; // GPUI resizes it a moment later
-        native::flush(&native);
+        native::flush(&native); // drawn before it is seen
         STATE.with_borrow_mut(|state| state.native = Some(native.clone()));
         if native::UNSEEN.load(Ordering::Relaxed) {
             native.window.setFrameOrigin(ui::FAR);
@@ -819,11 +891,11 @@ fn raise() {
     native.window.makeKeyAndOrderFront(None);
 }
 
-/// Shows a message under the hotkey of the open settings window.
+/// Says under the launcher's hotkey, in the open settings window, that something is wrong with it.
 pub fn note(cx: &mut App, message: &'static str) {
     if let Some(window) = STATE.with_borrow(|state| state.window) {
         let _ = window.update(cx, |this, _, cx| {
-            this.note = message;
+            (this.note, this.about, this.warn) = (message, hotkey::LAUNCHER, true);
             cx.notify();
         });
     }
@@ -833,6 +905,16 @@ pub fn note(cx: &mut App, message: &'static str) {
 pub fn flush() {
     if let Some(native) = STATE.with_borrow(|state| state.native.clone()) {
         native::flush(&native);
+    }
+}
+
+/// Screenshot hook: scrolls the page of the settings window `by` points down from its top.
+pub fn scroll(cx: &mut App, by: f32) {
+    if let Some(window) = STATE.with_borrow(|state| state.window) {
+        let _ = window.update(cx, |this, _, cx| {
+            this.scroll.set_offset(point(px(0.0), px(-by)));
+            cx.notify();
+        });
     }
 }
 
