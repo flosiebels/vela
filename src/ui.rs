@@ -1363,7 +1363,8 @@ fn screen_at(point: NSPoint) -> Option<Retained<NSScreen>> {
     let mtm = objc2::MainThreadMarker::new()?;
     let inside = |screen: &Retained<NSScreen>| {
         let f = screen.frame();
-        point.x >= f.origin.x && point.x < f.origin.x + f.size.width && point.y >= f.origin.y && point.y < f.origin.y + f.size.height
+        // As AppKit's own `NSMouseInRect` has it: the pointer's row counts up from above the lower edge to the upper one.
+        point.x >= f.origin.x && point.x < f.origin.x + f.size.width && point.y > f.origin.y && point.y <= f.origin.y + f.size.height
     };
     NSScreen::screens(mtm).to_vec().into_iter().find(inside).or_else(|| NSScreen::mainScreen(mtm))
 }
