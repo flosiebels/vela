@@ -5,12 +5,13 @@
 #   VELA_SIGN="..."   signs the image with that certificate (see release.sh)
 # The Finder arranges the window, so macOS asks once whether the terminal may control it.
 set -e
+# Where the app is, found before leaving the folder that a path like "." is meant from.
+at="$(cd "${1:-$(dirname "$0")}" && pwd)"
 cd "$(dirname "$0")"
 stop() {
 	echo "$1" >&2
 	exit 1
 }
-at="${1:-$(pwd)}"
 app="$at/Vela.app"
 [ -d "$app" ] || stop "No Vela.app in $at: ./bundle.sh builds it"
 # The Finder finds the disk by its name, and a second Vela would be mounted as "Vela 1".
