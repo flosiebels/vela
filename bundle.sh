@@ -60,22 +60,37 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# macOS ties the permissions it gives (Accessibility, Full Disk Access, folders) to the signature.
-# Signed for this Mac only ("-"), every build is a new app to it and has to be allowed again.
-# Signed with a certificate, every build is the same app, and the permissions stay. So the
-# certificate named in VELA_SIGN is used, or else the first "Apple Development" one in the keychain.
-# A release is signed with a "Developer ID Application" one (see release.sh). Apple notarizes only
-# what runs hardened, and hardened, Vela has to be entitled to the commands it has osascript send.
+# macOS ties the permissions it gives (Accessibility, Full Disk Access, folders) to who signed
+# the app, and keeps one set of them per name (com.siebels.vela). Signed with two certificates,
+# Vela is two apps of that one name to it, and each loses what the other was given: a build
+# signed "Apple Development" put in the place of a release, which is signed "Developer ID
+# Application" (see release.sh), or run beside it. So every build is signed as a release is, if
+# the keychain has what that takes: with the certificate named in VELA_SIGN, or else the first
+# "Developer ID Application" one, or else the first "Apple Development" one. Signed for this Mac
+# only ("-"), every build is a new app to macOS and has to be allowed again.
+# Apple notarizes only what runs hardened and carries a timestamp of Apple's. Hardened, Vela has
+# to be entitled to the commands it has osascript send. The timestamp takes a connection: without
+# one the build is signed all the same, since it is the same app to macOS either way.
 xattr -cr "$app"
-identity="${VELA_SIGN:-$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1)}"
+certificate() {
+	security find-identity -v -p codesigning 2>/dev/null | sed -n "s/.*\"\($1: [^\"]*\)\".*/\1/p" | head -1
+}
+identity="${VELA_SIGN:-$(certificate "Developer ID Application")}"
+identity="${identity:-$(certificate "Apple Development")}"
 case "$identity" in
-"Developer ID Application"*) set -- --options runtime --timestamp --entitlements vela.entitlements ;;
+"Developer ID Application"*) set -- --options runtime --entitlements vela.entitlements --timestamp ;;
 *) set -- ;;
 esac
-if [ -n "$identity" ] && codesign --force "$@" --sign "$identity" "$app" 2>/dev/null; then
-	echo "Signed with a certificate: macOS keeps Vela's permissions across builds"
+if [ -n "$identity" ] && { codesign --force "$@" --sign "$identity" "$app" 2>/dev/null || codesign --force "$@" --timestamp=none --sign "$identity" "$app" 2>/dev/null; }; then
+	echo "Signed as $identity: macOS keeps Vela's permissions across builds"
 else
 	codesign --force --sign - "$app" && echo "Signed for this Mac only: macOS will ask for Vela's permissions again" || echo "Vela.app is not signed: macOS will not remember its permissions"
+fi
+# Said while the Vela that is there still is: whether macOS takes this one for the same app,
+# which is whether it meets what the signature of that one stands for.
+if [ -d "$to/Vela.app" ]; then
+	was="$(codesign -d -r- "$to/Vela.app" 2>/dev/null | sed -n 's/^designated => //p')"
+	[ -z "$was" ] || codesign --verify -R="$was" "$app" 2>/dev/null || echo "Not signed as the Vela it replaces: macOS will ask for its permissions again"
 fi
 rm -rf "$to/Vela.app"
 mv "$app" "$to/Vela.app"
