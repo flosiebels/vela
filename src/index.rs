@@ -475,7 +475,8 @@ impl Index {
             let want = fuzzy::mask(&needle);
             out.extend(self.entries.iter().enumerate().filter_map(|(i, e)| Some((e.score(&needle, want)? + e.warm, i as u32))));
         }
-        if out.is_empty() && needle.len() >= 4 {
+        // No name is longer than `MAX_KEY`, so no text much longer than that is one with a letter wrong.
+        if out.is_empty() && (4..=MAX_KEY + 1).contains(&needle.len()) {
             // Nothing matches: perhaps a letter is wrong, doubled or swapped with its neighbor.
             // Leaving out each letter in turn finds what was meant in all three cases.
             let without: Vec<Vec<u8>> = (0..needle.len()).map(|at| [&needle[..at], &needle[at + 1..]].concat()).collect();
@@ -613,5 +614,17 @@ mod tests {
         assert_eq!(first(&index, "st").as_deref(), Some("Steuer 2026.pdf"));
         assert_eq!(first(&index, "2026").as_deref(), Some("Steuer 2026.pdf"));
         assert_eq!(index.searched(), ["Sp", "steu"].get(1..).unwrap());
+    }
+
+    #[test]
+    fn mistyped() {
+        let index = index();
+        assert_eq!(first(&index, "safarii").as_deref(), Some("Safari")); // a letter doubled
+        assert_eq!(first(&index, "sfaari").as_deref(), Some("Safari")); // two swapped
+        // A text no name is as long as is not tried without each of its letters in turn: there
+        // is nothing to find that way, and for a pasted file it would take all the memory there is.
+        let began = std::time::Instant::now();
+        assert_eq!(first(&index, &"lorem ipsum ".repeat(20_000)), None);
+        assert!(began.elapsed().as_secs() < 5);
     }
 }
