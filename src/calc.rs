@@ -48,7 +48,11 @@ impl Parser {
             self.ops += 1;
             let (r, percent) = self.term()?;
             let r = if percent { v * r } else { r }; // "120 + 19%" adds 19 % of the 120
-            v = if op == '+' { v + r } else { v - r };
+            let sum = if op == '+' { v + r } else { v - r };
+            // What is left of two numbers that cancel is what they were not exact by: "0.1 + 0.2 - 0.3" is 0.
+            // Whole numbers are exact, and so is what is left of them.
+            let exact = v.fract() == 0.0 && r.fract() == 0.0;
+            v = if !exact && sum.abs() < 1e-15 * v.abs().max(r.abs()) { 0.0 } else { sum };
         }
         Some(v)
     }
@@ -179,6 +183,8 @@ impl Parser {
                 (self.peek()? == ')').then(|| self.i += 1)?;
                 self.ops += 1;
                 let x = arguments[0];
+                // π is not exactly π, so the sine of it is not exactly 0: what is as small as that difference is 0.
+                let round = |y: f64| if y.abs() < 4e-16 * x.abs().max(1.0) { 0.0 } else { y };
                 Some(match (word.as_str(), arguments.len()) {
                     ("sqrt" | "wurzel", 1) => x.sqrt(),
                     ("cbrt", 1) => x.cbrt(),
@@ -186,9 +192,9 @@ impl Parser {
                     ("round", 1) => x.round(),
                     ("floor", 1) => x.floor(),
                     ("ceil", 1) => x.ceil(),
-                    ("sin", 1) => x.sin(),
-                    ("cos", 1) => x.cos(),
-                    ("tan", 1) => x.tan(),
+                    ("sin", 1) => round(x.sin()),
+                    ("cos", 1) => round(x.cos()),
+                    ("tan", 1) => round(x.tan()),
                     ("asin", 1) => x.asin(),
                     ("acos", 1) => x.acos(),
                     ("atan", 1) => x.atan(),
@@ -306,14 +312,22 @@ fn convert(left: &str, target: &str) -> Option<String> {
     Some(format!("{} {}", shown(base / to.2 - zero(to.1), 6), to.1))
 }
 
-/// `v` with at most `digits` decimals, and never more than a number can hold: no "0.30000000000000004".
+/// `v` with at most `digits` decimals, and never more digits than a number can hold: no
+/// "0.30000000000000004". A small one has more decimals, so that six of its digits are left
+/// that say something: "0.000000621371", not "0.000001".
 fn shown(v: f64, digits: usize) -> String {
+    let trimmed = |text: &str| if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() };
     if v != 0.0 && (v.abs() >= 1e15 || v.abs() < 1e-9) {
-        return format!("{v:e}");
+        if v.fract() == 0.0 && v.abs() < 9e15 {
+            return format!("{v:.0}"); // a whole number that is still exact to the last digit
+        }
+        let text = format!("{v:.*e}", (digits + 4).min(14));
+        return text.split_once('e').map_or(text.clone(), |(digits, exponent)| format!("{}e{exponent}", trimmed(digits)));
     }
-    let text = format!("{v:.digits$}");
-    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-    if text == "-0" { "0".into() } else { text.into() }
+    let size = if v == 0.0 { 0 } else { v.abs().log10().floor() as i32 }; // 0 for 1 to 9, -3 for 0.001
+    let decimals = if size < 0 { digits.max(5 + -size as usize) } else { digits.min((14 - size).max(0) as usize) };
+    let text = trimmed(&format!("{v:.decimals$}"));
+    if text == "-0" { "0".into() } else { text }
 }
 
 /// What `s` comes to, if it is a calculation or a conversion. A lone number or word is neither.
@@ -375,6 +389,29 @@ mod tests {
             ("15 % von 200", "30"),
             ("50%", "0.5"),
             ("3²", "9"),
+            // Nothing is left of what cancels, or of what is as small as π is inexact.
+            ("0.1+0.2-0.3", "0"),
+            ("sqrt(2)^2-2", "0"),
+            ("sin(pi)", "0"),
+            ("cos(90°)", "0"),
+            ("tan(pi)", "0"),
+            ("1e-20*2", "2e-20"),
+            ("1.15*100-115", "0"),
+            // What is left of numbers that are exact is left.
+            ("100000000000001-100000000000000", "1"),
+            ("99999999999999.5-99999999999999", "0.5"),
+            ("1700000000000000-1699999999999990", "10"),
+            ("1e14+1-1e14", "1"),
+            ("9007199254740992-9007199254740991", "1"),
+            ("1000000.5-1000000.25", "0.25"),
+            // No more digits than a number holds.
+            ("1000000.1+0.2", "1000000.3"),
+            ("1e9+0.1", "1000000000.1"),
+            ("2e9/3", "666666666.666667"),
+            ("2^70", "1.18059162071741e21"),
+            ("1/30000000", "0.0000000333333"),
+            ("1e15+1", "1000000000000001"),
+            ("2^53", "9.00719925474099e15"),
         ];
         for (input, want) in cases {
             assert_eq!(eval(input).as_deref(), Some(want), "{input}");
@@ -409,6 +446,11 @@ mod tests {
             ("20 °c in k", "293.15 K"),
             ("100 hp in kw", "74.569987 kW"),
             ("100 ps in kw", "73.549875 kW"),
+            // Small results keep digits that say something.
+            ("1 b in gb", "0.000000001 GB"),
+            ("1 mm in mi", "0.000000621371 mi"),
+            ("1 ms in d", "0.0000000115741 d"),
+            ("1 mg in t", "1e-9 t"),
         ];
         for (input, want) in cases {
             assert_eq!(eval(input).as_deref(), Some(want), "{input}");
