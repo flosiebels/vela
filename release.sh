@@ -5,6 +5,7 @@
 #   - a "Developer ID Application" certificate in the keychain
 #   - xcrun notarytool store-credentials vela        (or another profile, named in VELA_NOTARY)
 #   - gh auth login
+#   - a yes when macOS asks whether the terminal may control the Finder (see dmg.sh)
 # Every release has to be signed with the same certificate's team: Vela installs nothing else.
 set -e
 cd "$(dirname "$0")"
@@ -29,16 +30,22 @@ app="$out/Vela.app"
 codesign --verify --deep --strict "$app"
 codesign -dvv "$app" 2>&1 | grep -q "^Authority=Developer ID Application" || stop "Vela.app is not signed with the Developer ID certificate"
 
-# Apple takes an archive and gives back a ticket, which is stapled to the app: the archive
-# that is published is made after that, so that it has it.
+# Apple takes an archive and gives back a ticket, which is stapled to the app: what is
+# published is made after that, so that the app in it has it.
 ditto -c -k --keepParent "$app" "$out/Vela.zip"
 xcrun notarytool submit "$out/Vela.zip" --keychain-profile "${VELA_NOTARY:-vela}" --wait
 xcrun stapler staple "$app"
 rm "$out/Vela.zip"
+# Two things are published. The archive is what a Vela that is out there downloads. The disk
+# image is what a person does: it opens as a window to drag Vela to Applications in, and being
+# the first thing of Vela's that macOS sees, it is signed and gets a ticket of its own.
 ditto -c -k --keepParent "$app" "$out/Vela.zip"
+VELA_SIGN="$identity" ./dmg.sh "$out"
+xcrun notarytool submit "$out/Vela.dmg" --keychain-profile "${VELA_NOTARY:-vela}" --wait
+xcrun stapler staple "$out/Vela.dmg"
 
 git tag "$tag"
 git push origin "$tag"
-gh release create "$tag" "$out/Vela.zip" --title "Vela $version" --generate-notes
+gh release create "$tag" "$out/Vela.dmg" "$out/Vela.zip" --title "Vela $version" --generate-notes
 rm -rf "$out"
 echo "Released Vela $version"
