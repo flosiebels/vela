@@ -719,6 +719,10 @@ impl Launcher {
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
         let (page, end, selected, select) = (ROWS as isize - 1, self.query.len(), self.selection(), held.shift);
+        // In compact mode there is no list before something is typed: nothing to choose from it or to open.
+        if !self.expanded() && (matches!(key, "enter" | "down" | "tab" | "pagedown" | "pageup") || held.control && matches!(key, "n" | "p")) {
+            return cx.stop_propagation();
+        }
         match (held.platform, key) {
             (true, "a") => {
                 self.anchor = 0;
