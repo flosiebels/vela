@@ -20,7 +20,8 @@ identity="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"
 [ -z "$(git status --porcelain)" ] || stop "There are changes that are not committed"
 [ "$(git branch --show-current)" = main ] || stop "Releases are made from main"
 git fetch --quiet --tags origin
-[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || stop "main is not what is on GitHub: push or pull first"
+commit="$(git rev-parse HEAD)"
+[ "$commit" = "$(git rev-parse origin/main)" ] || stop "main is not what is on GitHub: push or pull first"
 git rev-parse -q --verify "refs/tags/$tag" >/dev/null && stop "$tag exists already: raise the version in Cargo.toml"
 
 out="$(mktemp -d)"
@@ -46,7 +47,8 @@ VELA_SIGN="$identity" ./dmg.sh "$out"
 xcrun notarytool submit "$out/Vela.dmg" --keychain-profile "${VELA_NOTARY:-vela}" --wait
 xcrun stapler staple "$out/Vela.dmg"
 
-git tag "$tag"
+# The tag names what was checked and built above, whatever was committed while Apple took its time.
+git tag "$tag" "$commit"
 git push origin "$tag"
 gh release create "$tag" "$out/Vela.dmg" "$out/Vela.zip" --title "Vela $version" --generate-notes
 rm -rf "$out"
