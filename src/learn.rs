@@ -75,10 +75,12 @@ impl Learned {
     }
 
     fn parse(text: &str) -> Learned {
-        let mut learned = Learned::default();
+        // No heat is far above what a use just now makes it: a million uses are 20 above. A file
+        // that says otherwise is damaged, and what it says would count for more than a score can hold.
+        let (mut learned, most) = (Learned::default(), now() + 30.0);
         for line in text.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
-            let heat = fields.get(1).and_then(|heat| heat.parse::<f64>().ok()).filter(|heat| heat.is_finite());
+            let heat = fields.get(1).and_then(|heat| heat.parse::<f64>().ok()).filter(|heat| heat.is_finite()).map(|heat| heat.min(most));
             match (fields.as_slice(), heat) {
                 (["use", _, id], Some(heat)) => _ = learned.used.insert(id.to_string(), heat),
                 (["file", _, path], Some(heat)) => _ = learned.files.insert(path.to_string(), heat),
