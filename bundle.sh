@@ -20,11 +20,11 @@ if [ -n "$VELA_UNIVERSAL" ]; then
 	# One file with a part for each kind of Mac. A Mac runs its own part and never reads the
 	# other: measured, Vela starts and answers exactly as fast as built for that Mac alone.
 	for target in aarch64-apple-darwin x86_64-apple-darwin; do
-		cargo build --release --target "$target" ${VELA_FEATURES:+--features "$VELA_FEATURES"}
+		cargo build --release --locked --target "$target" ${VELA_FEATURES:+--features "$VELA_FEATURES"}
 	done
 	lipo -create -output "$app/Contents/MacOS/vela" target/aarch64-apple-darwin/release/vela target/x86_64-apple-darwin/release/vela
 else
-	cargo build --release ${VELA_FEATURES:+--features "$VELA_FEATURES"}
+	cargo build --release --locked ${VELA_FEATURES:+--features "$VELA_FEATURES"}
 	cp target/release/vela "$app/Contents/MacOS/vela"
 fi
 
