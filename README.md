@@ -26,7 +26,7 @@ Download `Vela.dmg` from the [latest release](https://github.com/flosiebels/vela
 
 ## Network
 
-One connection: Vela asks GitHub whether there is a newer version of it, when it starts and once an hour, and downloads the one it finds. Nothing about you or your Mac is sent. No telemetry, no crash reports.
+One connection: Vela asks GitHub whether there is a newer version of it, when it starts and every 15 minutes, and downloads the one it finds. If GitHub does not answer or the download fails, it tries again, sooner at first and then less often. Nothing about you or your Mac is sent. No telemetry, no crash reports.
 
 How much of that happens on its own is yours to say, in Settings under Updates:
 

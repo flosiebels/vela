@@ -102,6 +102,7 @@ pub struct Launcher {
     calc: Option<String>,         // shown as an extra first row
     notice: bool,                 // Full Disk Access is missing: the row above the results says so
     update: State,                // what is known of a newer version: one there is to have is the row above all others
+    arrived: bool,                // this version is the newer one, since it started: the same row says so, once
     files: Vec<Found>,            // what Spotlight found, shown after the hits
     asked: u64,                   // counts searches, so that Spotlight's answer to an older query is dropped
     pending: bool,                // Spotlight has not answered the current query yet
@@ -126,6 +127,7 @@ pub struct Launcher {
 /// What a result row shows.
 enum Row {
     Update, // not a result: there is a newer version of Vela, and this gets it
+    Updated, // not a result: this Vela took the place of the one before it, and this leads to what is new in it
     Access, // not a result: Vela lacks Full Disk Access, and this leads to where it is given
     Calc,
     Entry(usize),
@@ -218,6 +220,7 @@ impl Launcher {
             calc: None,
             notice: false,
             update: State::Idle,
+            arrived: false,
             files: Vec::new(),
             asked: 0,
             pending: false,
@@ -279,7 +282,7 @@ impl Launcher {
     /// Whether the window shows results. In compact mode it is only the search field until something
     /// is typed, unless there is a newer version to tell of: that is not to wait for a search.
     fn expanded(&self) -> bool {
-        self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact || self.update.offered().is_some()
+        self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact || self.first().is_some()
     }
 
     fn rows(&self) -> usize {
@@ -294,7 +297,7 @@ impl Launcher {
             return self.clips.get(row).map(|clip| Row::Clip(*clip));
         }
         if row < self.notices() {
-            return Some(if row == 0 && self.update.offered().is_some() { Row::Update } else { Row::Access });
+            return Some(self.first().filter(|_| row == 0).unwrap_or(Row::Access));
         }
         let Some(row) = row.checked_sub(self.above()) else { return Some(Row::Calc) };
         // Apps and commands that match well, then files, then whatever else matches loosely.
@@ -306,10 +309,16 @@ impl Launcher {
         }
     }
 
-    /// How many rows say something instead of being a result: that there is a newer version,
-    /// and that Full Disk Access is missing.
+    /// The row about versions of Vela, if there is something to say: that there is a newer one,
+    /// or else that this is one.
+    fn first(&self) -> Option<Row> {
+        if self.update.offered().is_some() { Some(Row::Update) } else { self.arrived.then_some(Row::Updated) }
+    }
+
+    /// How many rows say something instead of being a result: that one, and that Full Disk
+    /// Access is missing.
     fn notices(&self) -> usize {
-        self.update.offered().is_some() as usize + self.notice as usize
+        self.first().is_some() as usize + self.notice as usize
     }
 
     /// How many rows come before the results: those and a calculation.
@@ -329,12 +338,28 @@ impl Launcher {
         if self.mode == Mode::Search { update::state() } else { State::Idle }
     }
 
-    /// Something about a newer version changed: the list shows it, and stays as it is unless
-    /// the row about it comes or goes.
+    /// Whether to say that this version is the newer one: where a newer version would be told of.
+    fn renewed(&self) -> bool {
+        self.mode == Mode::Search && update::arrived()
+    }
+
+    /// Something about a newer version changed: the list shows it. If the row about it comes or
+    /// goes, what is selected stays selected, a row further down or up: this happens whenever
+    /// Vela finds out, which may be while a result is being chosen.
     fn news(&mut self, cx: &mut Context<Self>) {
         let before = self.notices();
-        self.update = self.known();
-        if before != self.notices() { self.refresh(cx) } else { cx.notify() }
+        (self.update, self.arrived) = (self.known(), self.renewed());
+        let after = self.notices();
+        if after != before {
+            // On a result, it moves along with it; on the row that went, it is on what took its place.
+            self.sel = if self.sel >= before { self.sel + after - before } else { self.sel.min(self.rows().saturating_sub(1)) };
+            // A list that was scrolled stays where it was to the eye; at its top, the row comes into view.
+            if self.target > 0.0 {
+                let moved = (after as f32 - before as f32) * ROW_H;
+                (self.target, self.offset) = ((self.target + moved).clamp(0.0, self.limit()), (self.offset + moved).max(0.0));
+            }
+        }
+        cx.notify();
     }
 
     /// What Return does with the row about a newer version: has it fetched if it is not here
@@ -390,7 +415,7 @@ impl Launcher {
     /// Re-runs the search for the current query.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
-        (self.notice, self.update) = (self.wanting(), self.known());
+        (self.notice, self.update, self.arrived) = (self.wanting(), self.known(), self.renewed());
         let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
         match self.mode {
             Mode::Search => {
@@ -575,8 +600,8 @@ impl Launcher {
         if self.index.stale() {
             self.load(Index::load(), cx); // an app was installed or removed
         }
-        if self.notice != self.wanting() || self.update != self.known() {
-            self.refresh(cx); // Full Disk Access was given, or taken away; or there is a newer version
+        if self.notice != self.wanting() || self.update != self.known() || self.arrived != self.renewed() {
+            self.refresh(cx); // Full Disk Access was given, or taken away; or there is a newer version, or this is one
         }
         (self.hover, self.dragging, self.moving) = (None, false, None);
     }
@@ -597,6 +622,8 @@ impl Launcher {
         match self.row(self.sel) {
             Some(Row::Update) if real => return self.upgrade(cx),
             Some(Row::Update) => {}
+            Some(Row::Updated) if real => update::open_notes(update::VERSION),
+            Some(Row::Updated) => {}
             Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
             Some(Row::Access) => {}
             Some(Row::Calc) => clipboard::copy(self.calc.as_deref().unwrap_or_default()),
@@ -910,10 +937,12 @@ impl Launcher {
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
                     State::Downloading(_) => status(&self.update).into(),
+                    State::Found(_) if update::held() => t("Download failed").into(),
                     state => format!("Vela {}", state.offered().unwrap_or_default()).into(),
                 };
                 (t("Update available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
             }
+            Some(Row::Updated) => (t("Vela was updated").into(), concat!("Vela ", env!("CARGO_PKG_VERSION")).into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
             _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
         };
         div()
@@ -941,6 +970,7 @@ impl Launcher {
             Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::Pane { .. }) => (t("Open"), false),
             Some(Row::Access) => (t("Open System Settings"), false),
             Some(Row::Update) => (if matches!(self.update, State::Ready(_)) { t("Install and Restart") } else if matches!(self.update, State::Found(_)) { t("Download and Install") } else { "" }, false),
+            Some(Row::Updated) => (t("What’s New"), false),
             Some(Row::Entry(_)) => (t("Run"), false),
             None => ("", false),
         };
@@ -1214,15 +1244,21 @@ pub fn updating(cx: &mut App, steps: &'static [fn()], then: bool) {
     cx.spawn(async move |cx| {
         for step in steps {
             cx.background_executor().spawn(async move { step() }).await;
-            update(|this, _, cx| this.news(cx));
-            flush(); // the window may have rows to show now that it had not
-            let _ = cx.update(settings::redraw);
+            update_changed(cx);
         }
         if then {
             let _ = cx.update(install);
         }
     })
     .detach();
+}
+
+/// Something about a newer version changed: the launcher and the settings show how it stands now.
+/// What Vela does about it unasked happens on a thread of its own, which cannot tell them (see `main`).
+pub fn update_changed(cx: &mut AsyncApp) {
+    update(|this, _, cx| this.news(cx));
+    flush(); // the window may have rows to show now that it had not
+    let _ = cx.update(settings::redraw);
 }
 
 /// Puts the newer version in this one's place and quits for it. If that cannot be done here, or
@@ -1392,11 +1428,18 @@ pub fn focus() {
 }
 
 pub fn hide() {
-    with_stage(|stage| {
-        if stage.native.window.isVisible() {
+    let shown = with_stage(|stage| {
+        let shown = stage.native.window.isVisible();
+        if shown {
             stage.native.window.orderOut(None);
         }
+        shown
     });
+    // That this version is the newer one was to be told once. It was if the row saying so was
+    // there to see: not in the clipboard history, and not under a still newer version on offer.
+    if shown == Some(true) && update(|this, _, _| matches!(this.first(), Some(Row::Updated))).unwrap_or(false) {
+        update::seen();
+    }
     // Reset now, off the critical path, so the next show has nothing to do.
     update(|this, _, cx| this.reset(cx));
     settle();

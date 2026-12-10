@@ -394,29 +394,69 @@ impl Settings {
         cx.notify();
     }
 
-    /// The newer versions of Vela: how much of getting one happens unasked, how it stands, and
-    /// the button for what is to do next.
+    /// The newer versions of Vela: how it stands with one, with the button for what is to do
+    /// next, and how much of getting one happens unasked.
     fn updates(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        use update::State;
         let modes = vec![t("Install automatically"), t("Download automatically"), t("Check automatically"), t("Check manually")];
-        let mode = self.dropdown(Menu::Updates, modes, (update::INSTALL - config.updates.min(update::INSTALL)) as usize, Self::set_updates, colors, cx);
-        let state = update::state();
-        let status: SharedString = match (state.offered(), ui::update_status(&state)) {
-            (Some(version), Some(status)) if !matches!(state, update::State::Downloading(_)) => format!("{status}: Vela {version}").into(),
-            (_, Some(status)) => status.into(),
-            (_, None) => concat!("Vela ", env!("CARGO_PKG_VERSION")).into(),
+        let chosen = (update::INSTALL - config.updates.min(update::INSTALL)) as usize;
+        let about = [
+            t("Vela downloads and installs them on its own, while none of its windows is open."),
+            t("Vela downloads them on its own. They wait at the top of the results until you press ↵."),
+            t("Vela only looks for them. One it finds waits at the top of the results, and ↵ downloads and installs it."),
+            t("Vela connects to nothing until you tell it to look."),
+        ][chosen];
+        let mode = self.dropdown(Menu::Updates, modes, chosen, Self::set_updates, colors, cx);
+
+        let (state, held) = (update::state(), update::held());
+        let named = |text: &str, version: &str| SharedString::from(text.replace("{}", version));
+        let headline = match &state {
+            State::Idle => concat!("Vela ", env!("CARGO_PKG_VERSION")).into(),
+            State::Checking => t("Checking…").into(),
+            State::Current => named(t("Vela {} is up to date"), update::VERSION),
+            State::Failed => t("GitHub did not answer").into(),
+            State::Found(version) if held => named(t("Vela {} could not be downloaded"), version),
+            State::Found(version) => named(t("Vela {} is available"), version),
+            State::Downloading(version) => named(t("Downloading Vela {}…"), version),
+            State::Ready(version) => named(t("Vela {} is ready to install"), version),
         };
+        // Under it, what else there is to know: when GitHub last answered, or what Vela does next
+        // without being asked, and where to read what a version brings.
+        let checked = || update::checked().map(|at| named(t("Last checked: {}"), &clipboard::stamp(at)));
+        let again = |from: u8| (config.updates >= from).then(|| SharedString::from(t("Vela will try again by itself.")));
+        let (note, news) = match &state {
+            State::Current => (checked(), update::updated().then_some(update::VERSION.to_string())),
+            State::Checking => (checked(), None),
+            State::Failed => (again(update::CHECK).or_else(checked), None),
+            State::Found(version) if held => (again(update::DOWNLOAD).filter(|_| update::retried()), Some(version.clone())),
+            State::Found(version) => (Some(named(t("You have Vela {}"), update::VERSION)), Some(version.clone())),
+            State::Ready(version) => (update::due().then(|| t("Installs by itself once this window is closed.").into()), Some(version.clone())),
+            State::Idle | State::Downloading(_) => (None, None),
+        };
+        // Side by side where both fit, and a sentence too long for the row breaks like any other.
+        let mut detail = div().flex().flex_wrap().gap_x(px(6.0)).children(note.map(|note| div().min_w_0().child(note)));
+        if let Some(version) = news {
+            let link = div().id("news").text_color(self.accent).hover(|style| style.opacity(0.7)).child(t("What’s New"));
+            detail = detail.child(link.on_click(move |_, _, _| update::open_notes(&version)));
+        }
         let next = match state {
-            update::State::Ready(_) => self.button("update", t("Install and Restart"), colors).on_click(|_, _, cx| ui::install(cx)),
-            update::State::Found(_) => self.button("update", t("Download and Install"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                if update::claim().is_some() {
-                    ui::updating(cx, &[update::download], true);
-                }
-                cx.notify();
-            })),
-            update::State::Checking | update::State::Downloading(_) => self.button("update", t("Check Now"), colors).opacity(0.4),
-            _ => self.button("update", t("Check Now"), colors).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check(cx))),
+            State::Ready(_) => self.button("update", t("Install and Restart"), colors).on_click(|_, _, cx| ui::install(cx)).into_any_element(),
+            State::Found(_) => self
+                .button("update", t("Download and Install"), colors)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    if update::claim().is_some() {
+                        ui::updating(cx, &[update::download], true);
+                    }
+                    cx.notify();
+                }))
+                .into_any_element(),
+            State::Checking => face(t("Check Now"), colors).opacity(0.4).into_any_element(), // it is doing so
+            State::Downloading(_) => div().into_any_element(),
+            _ => self.button("update", t("Check Now"), colors).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check(cx))).into_any_element(),
         };
-        card(vec![row(t("Updates"), mode), row(div().text_color(colors.secondary).child(status), next)], colors)
+        // As tall as it gets, whatever it says: the card does not twitch while Vela looks.
+        let status = detailed(headline, detail, next, colors).min_h(px(56.0));
+        section(t("Updates"), card(vec![status, detailed(t("New versions"), about, mode, colors)], colors), colors)
     }
 
     /// Finds out again what macOS allows Vela, without holding up the window.
@@ -431,20 +471,7 @@ impl Settings {
     /// A push button.
     fn button(&self, id: impl Into<ElementId>, title: impl Into<SharedString>, colors: &Palette) -> Stateful<Div> {
         let hover = colors.primary.opacity(0.14);
-        div()
-            .id(id)
-            .h(px(24.0))
-            .px(px(10.0))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(px(6.0))
-            .bg(colors.faint)
-            .border_1()
-            .border_color(colors.line)
-            .hover(move |style| style.bg(hover))
-            .text_size(px(13.0))
-            .child(title.into())
+        face(title, colors).id(id).hover(move |style| style.bg(hover))
     }
 
     /// The button that shows a hotkey and, once clicked, takes the next key press as the new one.
@@ -669,7 +696,7 @@ impl Settings {
         let sent = match update::ENABLED {
             true => {
                 let when = match config.updates >= update::CHECK {
-                    true => t("Vela asks GitHub for the latest version when it starts and once an hour, and downloads it from there."),
+                    true => t("Vela asks GitHub for the latest version when it starts and every 15 minutes, and downloads it from there."),
                     false => t("Vela asks GitHub for the latest version only when you tell it to, and downloads it from there."),
                 };
                 let seen = t("GitHub sees your IP address, as any website does. Nothing else about you or this Mac is sent.");
@@ -711,10 +738,15 @@ fn row(title: impl IntoElement, control: impl IntoElement) -> Div {
     div().h(px(40.0)).pl(px(14.0)).pr(px(12.0)).flex().items_center().justify_between().text_size(px(13.0)).child(title).child(control)
 }
 
+/// What a push button looks like. By itself it is one that cannot be pushed for now.
+fn face(title: impl Into<SharedString>, colors: &Palette) -> Div {
+    div().h(px(24.0)).px(px(10.0)).flex().flex_none().items_center().rounded(px(6.0)).bg(colors.faint).border_1().border_color(colors.line).text_size(px(13.0)).child(title.into())
+}
+
 /// A setting with a sentence under its name, for what the name alone does not say.
-fn detailed(title: &'static str, detail: impl Into<SharedString>, control: impl IntoElement, colors: &Palette) -> Div {
-    let detail = div().mt(px(1.0)).text_size(px(12.0)).line_height(px(17.0)).text_color(colors.secondary).child(detail.into());
-    let text = div().flex_1().min_w_0().flex().flex_col().child(div().line_height(px(18.0)).child(title)).child(detail);
+fn detailed(title: impl Into<SharedString>, detail: impl IntoElement, control: impl IntoElement, colors: &Palette) -> Div {
+    let detail = div().mt(px(1.0)).text_size(px(12.0)).line_height(px(17.0)).text_color(colors.secondary).child(detail);
+    let text = div().flex_1().min_w_0().flex().flex_col().child(div().line_height(px(18.0)).child(title.into())).child(detail);
     div().py(px(9.0)).pl(px(14.0)).pr(px(12.0)).flex().items_center().text_size(px(13.0)).child(text).child(div().ml(px(14.0)).flex_none().child(control))
 }
 

@@ -44,6 +44,7 @@ fn main() {
     let updated = mode == "--updated";
     if updated {
         mode.clear();
+        update::arrive();
     }
     if mode == "--icon" {
         return bench::icon(arguments.get(1).map_or("icon.png", String::as_str));
@@ -58,7 +59,10 @@ fn main() {
     let _ = std::fs::create_dir_all(config::dir());
     let lock = std::fs::File::create(config::dir().join("lock")).ok();
     // SAFETY: flock on an fd we own; 2 | 4 is LOCK_EX | LOCK_NB. Without LOCK_NB it waits for the lock.
-    if mode.is_empty() && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
+    // `--update watch` does what a running Vela does with the update it fetches, in the same
+    // folder: one of the two at a time.
+    let watching = mode == "--update" && arguments.get(1).is_some_and(|what| what == "watch");
+    if (mode.is_empty() || watching) && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
         return eprintln!("vela is already running");
     }
     if mode == "--shot" {
@@ -68,6 +72,7 @@ fn main() {
             config.theme = arguments.get(4).and_then(|theme| theme.parse().ok()).unwrap_or(0);
         });
         update::restore(); // a newer version waiting to be installed is in the picture
+        update::pose(); // or whatever else the picture is to show of one
     }
     if mode == "--apps" {
         if let Some(language) = arguments.get(2) {
@@ -124,7 +129,7 @@ fn main() {
         return;
     }
     if mode == "--update" {
-        // vela --update [Vela.zip]: what Vela knows about newer versions of itself, or an archive taken for one.
+        // vela --update [Vela.zip | watch]: what Vela knows about newer versions of itself, an archive taken for one, or what it would do about them unasked.
         return update::try_out(arguments.get(1).map(String::as_str));
     }
     if mode == "--window" {
@@ -205,10 +210,16 @@ fn main() {
                 }
             });
             // macOS does not say when something is copied, so the clipboard history has to look.
+            let mut told = update::changes();
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 if config::get().clipboard && clipboard::poll() {
                     ui::clipboard_changed();
+                }
+                // Neither does the thread that looks for newer versions say what it found.
+                if told != update::changes() {
+                    told = update::changes();
+                    ui::update_changed(cx);
                 }
                 // A newer version that is to be installed unasked: when no window of Vela's is in use.
                 if update::due() && !ui::visible() && !cx.update(settings::showing).unwrap_or(true) && update::install() {
