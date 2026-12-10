@@ -906,7 +906,7 @@ impl Launcher {
                 let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
                 (line.into(), stamp, self.art("clip", || glyph("doc.on.clipboard")))
             }
-            Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Vela does not work properly without it").into(), self.art("access", || art::tile("exclamationmark.triangle.fill", 0xff3b30, ICON as f64))),
+            Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Needed for reliable results that include all your files").into(), self.art("access", || art::tile("exclamationmark.triangle.fill", 0xff3b30, ICON as f64))),
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
                     State::Downloading(_) => status(&self.update).into(),
