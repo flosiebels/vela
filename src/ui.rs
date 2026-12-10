@@ -428,7 +428,8 @@ impl Launcher {
                 let enough = 24 * self.query.trim().len() as i32;
                 self.good = self.hits.iter().take_while(|hit| hit.0 >= enough).count();
                 // Shown the way numbers are written in the language in use: "1,5" everywhere but in English.
-                self.calc = calc::eval(&self.query).map(|result| if lang::code() == "en" { result } else { result.replace('.', ",") });
+                let english = lang::code() == "en";
+                self.calc = calc::eval(&self.query, english).map(|result| if english { result } else { result.replace('.', ",") });
                 self.clips.clear();
                 // Until Spotlight answers, the files found for the query before stay, as far as they still match.
                 self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));

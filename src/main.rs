@@ -99,7 +99,7 @@ fn main() {
             };
             println!("{score:>5}  {:<36} {kind}", entry.name);
         }
-        println!("{} of {} entries in {took:.1?}; languages {:?}; calculator: {:?}", hits.len(), index.entries.len(), lang::spoken(), calc::eval(arguments.get(1).map_or("", String::as_str)));
+        println!("{} of {} entries in {took:.1?}; languages {:?}; calculator: {:?}", hits.len(), index.entries.len(), lang::spoken(), calc::eval(arguments.get(1).map_or("", String::as_str), lang::code() == "en"));
         println!("Full Disk Access: {}", if access::missing() { "missing" } else { "allowed" });
         return;
     }
