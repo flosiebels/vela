@@ -270,6 +270,10 @@ impl Settings {
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.look(cx);
+            } else if this.recording.is_some() {
+                // Left while a shortcut was to be pressed: none will be now, and the one from before is in force again.
+                this.finish(false);
+                cx.notify();
             }
         })
         .detach();
