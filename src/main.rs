@@ -59,7 +59,10 @@ fn main() {
     let _ = std::fs::create_dir_all(config::dir());
     let lock = std::fs::File::create(config::dir().join("lock")).ok();
     // SAFETY: flock on an fd we own; 2 | 4 is LOCK_EX | LOCK_NB. Without LOCK_NB it waits for the lock.
-    if mode.is_empty() && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
+    // `--update watch` does what a running Vela does with the update it fetches, in the same
+    // folder: one of the two at a time.
+    let watching = mode == "--update" && arguments.get(1).is_some_and(|what| what == "watch");
+    if (mode.is_empty() || watching) && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
         return eprintln!("vela is already running");
     }
     if mode == "--shot" {

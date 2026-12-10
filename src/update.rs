@@ -79,11 +79,21 @@ struct Plan {
     held: Option<Held>,          // a version that could not be fetched
 }
 
-/// A version that could not be fetched, how often by now, and when last.
+/// A version that could not be fetched, how often by now, and when last. `refused` if all of
+/// it came and it is not the same app as this one: fetching it again would bring the same.
 struct Held {
     version: String,
     times: u32,
     since: SystemTime,
+    refused: bool,
+}
+
+/// How fetching a version went.
+#[derive(Clone, Copy, PartialEq)]
+enum Fetched {
+    Here,    // it came, and is the same app as this one
+    Lost,    // not all of it came: the connection, or a release that lacks its archive for now
+    Refused, // all of it came, and it is not
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Idle);
@@ -131,6 +141,11 @@ pub fn held() -> bool {
     matches!((state(), &plan().held), (State::Found(version), Some(held)) if held.version == version)
 }
 
+/// Whether Vela fetches it again unasked, should the settings have it do that: not what it refused.
+pub fn retried() -> bool {
+    held() && plan().held.as_ref().is_some_and(|held| !held.refused)
+}
+
 /// The wait after as many failures in a row, out of `steps`.
 fn pause(steps: &[u64], failures: u32) -> Duration {
     Duration::from_secs(steps[(failures.max(1) as usize - 1).min(steps.len() - 1)])
@@ -148,9 +163,16 @@ impl Plan {
         self.tried.is_none_or(|tried| over(tried, wait, now))
     }
 
-    /// Whether `version` may be fetched unasked: it was not tried yet, or long enough ago.
+    /// Whether `version` may be fetched unasked: it was not tried yet, or long enough ago, and
+    /// was not refused.
     fn fetches(&self, version: &str, now: SystemTime) -> bool {
-        self.held.as_ref().is_none_or(|held| held.version != version || over(held.since, pause(&LATER, held.times), now))
+        self.held.as_ref().is_none_or(|held| held.version != version || !held.refused && over(held.since, pause(&LATER, held.times), now))
+    }
+
+    /// Takes note of how fetching `version` went.
+    fn fetched(&mut self, version: &str, how: Fetched, now: SystemTime) {
+        let times = self.held.as_ref().filter(|held| held.version == version).map_or(0, |held| held.times);
+        self.held = (how != Fetched::Here).then(|| Held { version: version.into(), times: times + 1, since: now, refused: how == Fetched::Refused });
     }
 }
 
@@ -203,15 +225,23 @@ fn run(program: &str, arguments: &[&str]) -> String {
     printed
 }
 
-/// What being sent on to `moved` says about the latest release: its version, or `None` if there
-/// is none with a version for a name. `Err` if that is not where GitHub sends for a release: it
-/// did not answer then, or something between here and there answered in its place, as the
-/// network of a hotel does until one has signed in.
-fn answer(moved: &str) -> Result<Option<String>, ()> {
-    let moved = moved.trim();
-    let within = moved.get(..REPOSITORY.len()).filter(|start| start.eq_ignore_ascii_case(REPOSITORY)).map(|_| &moved[REPOSITORY.len()..]);
-    match within.and_then(|rest| rest.strip_prefix("/releases")) {
-        Some(rest) if rest.is_empty() || rest.starts_with("/tag/") => Ok(tagged(moved)),
+/// What it says about the latest release that asking GitHub for it ended at `landed`: its
+/// version, or `None` if there is none with a version for a name. GitHub sends on to the release,
+/// from wherever the repository is by now, should it have been renamed or handed on. `Err` if it
+/// ended elsewhere: GitHub did not answer then, or something between here and there answered in
+/// its place, as the network of a hotel does until one has signed in.
+fn answer(landed: &str) -> Result<Option<String>, ()> {
+    let landed = landed.trim();
+    let site = &REPOSITORY[..REPOSITORY.match_indices('/').nth(2).map_or(REPOSITORY.len(), |slash| slash.0)];
+    let path = landed.get(..site.len()).filter(|start| start.eq_ignore_ascii_case(site)).map(|_| &landed[site.len()..]).ok_or(())?;
+    // "/owner/name/releases", and after it nothing or the release.
+    let mut parts = path.splitn(5, '/');
+    match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(""), Some(owner), Some(name), Some("releases"), rest) if !owner.is_empty() && !name.is_empty() => match rest {
+            None => Ok(None),
+            Some(rest) if rest.starts_with("tag/") => Ok(tagged(landed)),
+            Some(_) => Err(()),
+        },
         _ => Err(()),
     }
 }
@@ -219,7 +249,8 @@ fn answer(moved: &str) -> Result<Option<String>, ()> {
 /// Asks GitHub for the latest release. `Err` if it did not answer, `None` if it has none.
 fn latest() -> Result<Option<String>, ()> {
     let address = format!("{REPOSITORY}/releases/latest");
-    answer(&run("/usr/bin/curl", &["-sI", "--connect-timeout", "10", "--max-time", "20", "--proto", "=https", "-o", "/dev/null", "-w", "%{redirect_url}", &address]))
+    let limits = ["--max-redirs", "5", "--connect-timeout", "10", "--max-time", "20", "--proto", "=https", "--proto-redir", "=https"];
+    answer(&run("/usr/bin/curl", &[&["-sIL"], &limits[..], &["-o", "/dev/null", "-w", "%{url_effective}", &address]].concat()))
 }
 
 /// Where a newer version waits until it is installed.
@@ -240,17 +271,19 @@ fn unpack(archive: &Path) {
     run("/usr/bin/ditto", &["-x", "-k", &archive.to_string_lossy(), &stage().to_string_lossy()]);
 }
 
-/// Fetches the release with this version into the stage.
-fn fetch(version: &str) {
+/// Fetches the release with this version into the stage. True if all of its archive came.
+fn fetch(version: &str) -> bool {
     clear();
     let _ = std::fs::create_dir_all(stage());
     let (archive, address) = (stage().join("Vela.zip"), format!("{REPOSITORY}/releases/download/v{version}/Vela.zip"));
     // Over HTTPS only, wherever GitHub sends it on to; no more than 256 MB, and not for longer than a quarter of an hour.
-    // A connection that does not come about, or a server that is busy, is tried twice more.
-    let limits = ["--connect-timeout", "15", "--retry", "2", "--max-time", "900", "--max-filesize", "268435456", "--proto", "=https", "--proto-redir", "=https"];
-    run("/usr/bin/curl", &[&["-sfL"], &limits[..], &["-o", &archive.to_string_lossy(), &address]].concat());
+    // Tried once: what goes wrong is tried again later (see `Plan::fetches`), not while everything else waits.
+    let limits = ["--connect-timeout", "15", "--max-time", "900", "--max-filesize", "268435456", "--proto", "=https", "--proto-redir", "=https"];
+    // How it ended is for curl to print, as nobody else can say (see `run`): with 0 if all of it came.
+    let ended = run("/usr/bin/curl", &[&["-sfL"], &limits[..], &["-w", "%{exitcode}", "-o", &archive.to_string_lossy(), &address]].concat());
     unpack(&archive);
     let _ = std::fs::remove_file(archive);
+    ended.trim() == "0"
 }
 
 /// The app Vela runs from, if it runs from one.
@@ -331,18 +364,33 @@ fn ask() {
             Err(()) => plan.misses += 1,
         }
     }
-    set(match latest {
+    let found = match latest {
         Ok(Some(version)) if newer(&version) => {
             let here = before == State::Ready(version.clone()) || verified(&staged()).as_ref() == Some(&version);
             if here { State::Ready(version) } else { State::Found(version) }
         }
-        Ok(_) => {
-            clear();
-            State::Current
-        }
+        Ok(_) => State::Current,
         Err(()) if before.offered().is_some() => before,
         Err(()) => State::Failed,
-    });
+    };
+    // Unless the user had the version fetched meanwhile (see `claim`): that goes on, and is not
+    // offered again as if it did not.
+    let claimed = {
+        let mut state = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = after(&state, found);
+        let claimed = matches!(next, State::Downloading(_));
+        *state = next;
+        claimed
+    };
+    if !claimed && state() == State::Current {
+        clear();
+    }
+    changed();
+}
+
+/// What is known once a look found `found`, where it was `now` by then.
+fn after(now: &State, found: State) -> State {
+    if matches!(now, State::Downloading(_)) { now.clone() } else { found }
 }
 
 /// Says that the version found is being fetched, before `download` does so (see `begin`).
@@ -361,18 +409,15 @@ pub fn download() {
     get();
 }
 
-/// If not, it stays on offer, to be fetched again: unasked not at once, and ever later the more
-/// often it went wrong (see `Plan::fetches`).
+/// If not, it stays on offer, to be fetched again. Unasked that is not at once, and ever later
+/// the more often it went wrong, and not at all if what came is not this app (see `Plan::fetches`).
 fn get() {
     let (State::Found(version) | State::Downloading(version)) = state() else { return };
     set(State::Downloading(version.clone()));
-    fetch(&version);
+    let came = fetch(&version);
     let here = verified(&staged()).as_ref() == Some(&version);
-    {
-        let mut plan = plan();
-        let times = plan.held.as_ref().filter(|held| held.version == version).map_or(0, |held| held.times);
-        plan.held = (!here).then(|| Held { version: version.clone(), times: times + 1, since: SystemTime::now() });
-    }
+    let how = if here { Fetched::Here } else if came { Fetched::Refused } else { Fetched::Lost };
+    plan().fetched(&version, how, SystemTime::now());
     if here {
         set(State::Ready(version));
     } else {
@@ -519,8 +564,8 @@ pub fn pose() {
         "current" => State::Current,
         "failed" => State::Failed,
         "found" => State::Found(version),
-        "held" => {
-            plan().held = Some(Held { version: version.clone(), times: 1, since: hour });
+        "held" | "refused" => {
+            plan().held = Some(Held { version: version.clone(), times: 1, since: hour, refused: what == "refused" });
             State::Found(version)
         }
         "downloading" => State::Downloading(version),
@@ -621,8 +666,21 @@ mod tests {
         assert_eq!(answer(&format!("{}/releases/tag/v0.2.0", repository.to_uppercase())), Ok(Some("0.2.0".into())));
         assert_eq!(answer(&format!("{repository}/releases")), Ok(None)); // a repository without releases
         assert_eq!(answer(&format!("{repository}/releases/tag/nightly")), Ok(None));
-        // No answer, and answers that are not GitHub's about this repository: nothing is known then.
-        for wrong in ["", "https://login.hotel.example/?to=github.com", "https://github.com/login", "https://github.com/flosiebels/vela-other/releases/tag/v9.0.0", "https://github.com/flosiebels/vela/releases/latest"] {
+        // The repository was renamed or handed on: GitHub sends on to where it is now.
+        assert_eq!(answer("https://github.com/someone/sail/releases/tag/v0.3.0"), Ok(Some("0.3.0".into())));
+        // No answer, which leaves it at what was asked for, and answers that are not GitHub's
+        // about a release: nothing is known then.
+        let wrong = [
+            "",
+            "https://github.com/flosiebels/vela/releases/latest",
+            "https://login.hotel.example/?to=github.com",
+            "https://github.com.hotel.example/flosiebels/vela/releases/tag/v9.0.0",
+            "http://github.com/flosiebels/vela/releases/tag/v9.0.0",
+            "https://github.com/login",
+            "https://github.com/flosiebels/vela",
+            "https://github.com/flosiebels/vela/releases/download/v9.0.0/Vela.zip",
+        ];
+        for wrong in wrong {
             assert_eq!(answer(wrong), Err(()), "{wrong}");
         }
     }
@@ -655,10 +713,30 @@ mod tests {
 
         // A version that could not be fetched waits, the longer the more often; another does not.
         assert!(plan.fetches("0.2.0", then));
-        plan.held = Some(Held { version: "0.2.0".into(), times: 1, since: then });
+        plan.fetched("0.2.0", Fetched::Lost, then);
         assert!(!plan.fetches("0.2.0", after(59)) && plan.fetches("0.2.0", after(60)) && plan.fetches("0.3.0", then));
-        plan.held = Some(Held { version: "0.2.0".into(), times: 4, since: then });
+        (1..4).for_each(|_| plan.fetched("0.2.0", Fetched::Lost, then));
         assert!(!plan.fetches("0.2.0", after(3599)) && plan.fetches("0.2.0", after(3600)));
+        // One that came whole and is not this app is not fetched again, however long ago that was.
+        plan.fetched("0.2.0", Fetched::Refused, then);
+        assert!(!plan.fetches("0.2.0", after(10_000_000)) && plan.fetches("0.3.0", then));
+        // Another version starts over, and one that came and is this app leaves nothing to wait for.
+        plan.fetched("0.3.0", Fetched::Lost, then);
+        assert!(!plan.fetches("0.3.0", after(59)) && plan.fetches("0.3.0", after(60)));
+        plan.fetched("0.3.0", Fetched::Here, then);
+        assert!(plan.held.is_none() && plan.fetches("0.3.0", then));
+    }
+
+    #[test]
+    fn looks() {
+        // What a look found is what is known from then on,
+        assert_eq!(after(&State::Checking, State::Found("0.2.0".into())), State::Found("0.2.0".into()));
+        assert_eq!(after(&State::Found("0.2.0".into()), State::Current), State::Current);
+        // unless the user had the version fetched while GitHub was asked: that is not taken back.
+        let fetching = State::Downloading("0.2.0".into());
+        for found in [State::Found("0.2.0".into()), State::Current, State::Failed] {
+            assert_eq!(after(&fetching, found), fetching);
+        }
     }
 
     #[test]

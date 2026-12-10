@@ -428,7 +428,7 @@ impl Settings {
             State::Current => (checked(), update::updated().then_some(update::VERSION.to_string())),
             State::Checking => (checked(), None),
             State::Failed => (again(update::CHECK).or_else(checked), None),
-            State::Found(version) if held => (again(update::DOWNLOAD), Some(version.clone())),
+            State::Found(version) if held => (again(update::DOWNLOAD).filter(|_| update::retried()), Some(version.clone())),
             State::Found(version) => (Some(named(t("You have Vela {}"), update::VERSION)), Some(version.clone())),
             State::Ready(version) => (update::due().then(|| t("Installs by itself once this window is closed.").into()), Some(version.clone())),
             State::Idle | State::Downloading(_) => (None, None),

@@ -343,12 +343,23 @@ impl Launcher {
         self.mode == Mode::Search && update::arrived()
     }
 
-    /// Something about a newer version changed: the list shows it, and stays as it is unless
-    /// the row about it comes or goes.
+    /// Something about a newer version changed: the list shows it. If the row about it comes or
+    /// goes, what is selected stays selected, a row further down or up: this happens whenever
+    /// Vela finds out, which may be while a result is being chosen.
     fn news(&mut self, cx: &mut Context<Self>) {
         let before = self.notices();
         (self.update, self.arrived) = (self.known(), self.renewed());
-        if before != self.notices() { self.refresh(cx) } else { cx.notify() }
+        let after = self.notices();
+        if after != before {
+            // On a result, it moves along with it; on the row that went, it is on what took its place.
+            self.sel = if self.sel >= before { self.sel + after - before } else { self.sel.min(self.rows().saturating_sub(1)) };
+            // A list that was scrolled stays where it was to the eye; at its top, the row comes into view.
+            if self.target > 0.0 {
+                let moved = (after as f32 - before as f32) * ROW_H;
+                (self.target, self.offset) = ((self.target + moved).clamp(0.0, self.limit()), (self.offset + moved).max(0.0));
+            }
+        }
+        cx.notify();
     }
 
     /// What Return does with the row about a newer version: has it fetched if it is not here
@@ -1424,8 +1435,10 @@ pub fn hide() {
         }
         shown
     });
-    if shown == Some(true) {
-        update::seen(); // that this version is the newer one was to be told once, and now it was
+    // That this version is the newer one was to be told once. It was if the row saying so was
+    // there to see: not in the clipboard history, and not under a still newer version on offer.
+    if shown == Some(true) && update(|this, _, _| matches!(this.first(), Some(Row::Updated))).unwrap_or(false) {
+        update::seen();
     }
     // Reset now, off the critical path, so the next show has nothing to do.
     update(|this, _, cx| this.reset(cx));
