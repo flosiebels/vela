@@ -811,7 +811,9 @@ impl Launcher {
     /// Where in the query the caret goes for a click at `position`.
     fn place_at(&self, position: Point<Pixels>) -> usize {
         let x = position.x - self.field.left() - px(ROOM - self.shift);
-        self.line.as_ref().map_or(0, |line| line.closest_index_for_x(x)).min(self.query.len())
+        // The line is the one last drawn: the query may be another by now, with other places between its characters.
+        let at = self.line.as_ref().map_or(0, |line| line.closest_index_for_x(x)).min(self.query.len());
+        (0..=at).rev().find(|at| self.query.is_char_boundary(*at)).unwrap_or(0)
     }
 
     /// The pointer selects the row it moves onto. Resting on a row does
