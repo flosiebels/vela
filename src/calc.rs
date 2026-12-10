@@ -131,7 +131,8 @@ impl Parser {
         loop {
             v = match self.peek() {
                 Some('!') if v >= 0.0 && v <= 170.0 && v.fract() == 0.0 => (1..=v as u64).map(|n| n as f64).product(),
-                Some('°') => v.to_radians(),
+                // Degrees, as an angle is given in them. Before "C" and "F" the sign is part of a unit.
+                Some('°') if !matches!(self.word_at(self.i + 1).as_str(), "c" | "f") => v.to_radians(),
                 Some('²') => v * v,
                 Some('³') => v * v * v,
                 // Between two values `%` is the remainder: "7 % 4".
@@ -250,7 +251,7 @@ impl Parser {
 /// Units by what they measure: every spelling, and how many of the first unit of its group one is.
 /// The first spelling is the one shown.
 #[rustfmt::skip]
-const UNITS: [(u8, &[&str], f64); 62] = [
+const UNITS: [(u8, &[&str], f64); 63] = [
     (0, &["m", "meter", "metre", "meters"], 1.0), (0, &["mm"], 0.001), (0, &["cm"], 0.01), (0, &["km"], 1000.0),
     (0, &["in", "inch", "inches", "zoll", "\""], 0.0254), (0, &["ft", "foot", "feet", "fuß", "'"], 0.3048), (0, &["yd", "yard", "yards"], 0.9144),
     (0, &["mi", "mile", "miles", "meile", "meilen"], 1609.344), (0, &["nmi"], 1852.0),
@@ -268,7 +269,7 @@ const UNITS: [(u8, &[&str], f64); 62] = [
     (6, &["ft²", "ft2", "sqft"], 0.09290304), (6, &["acres", "acre"], 4046.8564224),
     (7, &["K", "k", "kelvin"], 1.0), (7, &["°C", "c", "°c", "celsius"], 1.0), (7, &["°F", "f", "°f", "fahrenheit"], 5.0 / 9.0),
     (8, &["J", "j", "joule"], 1.0), (8, &["kJ", "kj"], 1e3), (8, &["cal"], 4.184), (8, &["kcal"], 4184.0), (8, &["Wh", "wh"], 3600.0), (8, &["kWh", "kwh"], 3.6e6),
-    (9, &["W", "w", "watt"], 1.0), (9, &["kW", "kw"], 1e3), (9, &["PS", "ps", "hp"], 735.49875),
+    (9, &["W", "w", "watt"], 1.0), (9, &["kW", "kw"], 1e3), (9, &["PS", "ps"], 735.49875), (9, &["hp"], 745.699_871_582_270_2),
 ];
 
 /// What a temperature in a unit lies above absolute zero at its own zero, in that unit: 0 °C is 273.15 degrees up.
@@ -404,6 +405,10 @@ mod tests {
             ("5 in bin", "0b101"),
             ("0xff in dec", "255"),
             ("1,5 l in ml", "1500 ml"),
+            ("72 °F in °C", "22.222222 °C"),
+            ("20 °c in k", "293.15 K"),
+            ("100 hp in kw", "74.569987 kW"),
+            ("100 ps in kw", "73.549875 kW"),
         ];
         for (input, want) in cases {
             assert_eq!(eval(input).as_deref(), Some(want), "{input}");
