@@ -273,11 +273,25 @@ impl Settings {
             }
         })
         .detach();
-        // Closed while recording: the old hotkey comes back.
-        cx.on_release(|this, _| {
+        let own = window.window_handle().window_id();
+        // Closed while recording: the old hotkey comes back. And closed at all, Vela is no longer
+        // the app to be in front, unless the launcher is showing: looked at once the window is gone.
+        cx.on_release(move |this, cx| {
             if let Some(slot) = this.recording {
                 hotkey::listen(slot);
             }
+            // What the window was drawn with goes with it, not only when the next one opens.
+            STATE.with_borrow_mut(|state| {
+                if state.window.is_some_and(|open| open.window_id() == own) {
+                    (state.window, state.native) = (None, None);
+                }
+            });
+            cx.spawn(async move |cx| {
+                if !ui::visible() && !cx.update(showing).unwrap_or(true) {
+                    native::step_back();
+                }
+            })
+            .detach();
         })
         .detach();
         Settings {
