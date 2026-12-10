@@ -60,3 +60,7 @@ open /Applications/Vela.app
 
 - [GPUI](https://www.gpui.rs)
 - [objc2](https://github.com/madsmtm/objc2)
+
+## License
+
+[MIT](LICENSE)

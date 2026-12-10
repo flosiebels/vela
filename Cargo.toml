@@ -3,6 +3,7 @@ name = "vela"
 version = "0.1.0"
 edition = "2024"
 description = "A fast, private launcher for macOS"
+license = "MIT"
 repository = "https://github.com/flosiebels/vela" # where `update` looks for newer versions
 
 [features]
