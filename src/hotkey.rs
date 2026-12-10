@@ -195,6 +195,13 @@ pub fn label(hotkey: &str) -> String {
     label
 }
 
+/// Whether a slot other than `slot` has `hotkey` already, listened for or not: a section of
+/// the settings that is switched off keeps its hotkeys for when it is switched on again.
+pub fn taken(slot: usize, hotkey: &str) -> bool {
+    let wanted = parse(hotkey);
+    wanted.is_some() && (0..SLOTS).any(|other| other != slot && parse(&chosen(other)) == wanted)
+}
+
 /// What the key with `code` types on the current keyboard layout, alone or with Shift.
 pub fn typed(code: u16, shift: bool) -> String {
     let (mut text, mut length, mut dead) = ([0u16; 4], 0, 0);
