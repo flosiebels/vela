@@ -17,17 +17,35 @@
 | Hotkeys | Global shortcuts for the launcher, the clipboard and each window action, all configurable. |
 | System | Opens System Settings panes directly; sleep, restart, shut down, empty trash, toggle dark mode. |
 | Calculator | Math expressions and unit conversions, copied with Return. |
+| Updates | Keeps itself up to date, as much on its own as you let it. |
 | Languages | English, German, French, Spanish, Italian, Portuguese (Brazil and Portugal), Dutch, Swedish, Danish, Norwegian, Finnish, Polish. |
+
+## Install
+
+Download `Vela.zip` from the [latest release](https://github.com/flosiebels/vela/releases/latest), unzip it and move Vela to Applications. From there on it keeps itself up to date. It runs on macOS 12 or later, on Apple Silicon and Intel.
 
 ## Network
 
-None. No telemetry, no update checks, no crash reports. The binary does not link any networking code:
+One connection: Vela asks GitHub whether there is a newer version of it, when it starts and once an hour, and downloads the one it finds. Nothing about you or your Mac is sent. No telemetry, no crash reports.
+
+How much of that happens on its own is yours to say, in Settings under Updates:
+
+| | |
+| --- | --- |
+| Install automatically | Looks, downloads and installs, restarting while no window of Vela's is open. |
+| Download automatically | Looks and downloads. The update waits as the first row of the launcher until you press Return on it. |
+| Check automatically | Only looks. Return on the row downloads and installs. |
+| Check manually | Connects to nothing until you run "Check for Updates". |
+
+An update is installed only if it is newer and signed by the same developer as the Vela you have. A copy you build yourself has no updater and connects to nothing.
+
+macOS's own `curl` does the asking and the downloading, so the binary still links no networking code:
 
 ```sh
 nm -u target/release/vela | grep -E '_socket$|_connect$|_getaddrinfo|CFNetwork|NSURLSession'   # prints nothing
 ```
 
-Settings, history and the clipboard are stored as plain text in `~/Library/Application Support/Vela`.
+Settings, history and the clipboard are stored as plain text in `~/Library/Application Support/Vela`. A downloaded update waits there too.
 
 ## Build
 
@@ -35,6 +53,8 @@ Settings, history and the clipboard are stored as plain text in `~/Library/Appli
 ./bundle.sh /Applications   # needs Rust: https://rustup.rs
 open /Applications/Vela.app
 ```
+
+`./release.sh` publishes the version in `Cargo.toml` as a release: signed with a Developer ID certificate, notarized, and uploaded to GitHub.
 
 ## Credits
 

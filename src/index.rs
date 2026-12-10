@@ -34,6 +34,7 @@ pub enum Action {
     Theme(u8),       // 0 follows the system, 1 light, 2 dark
     Center,          // puts the launcher back where it is by default
     Window(usize),   // one of `windows::CONTROLS`, done to the window in front
+    Update,          // looks for a newer version of Vela
 }
 
 /// The settings that are either on or off.
@@ -87,6 +88,7 @@ pub static COMMANDS: &[Command] = &[
     command("Learn from what I open", "sparkles", PURPLE, Action::Toggle(Setting::History)),
     command("Move by dragging", "arrow.up.and.down.and.arrow.left.and.right", TEAL, Action::Toggle(Setting::Drag)),
     command("Reset position", "scope", TEAL, Action::Center),
+    command("Check for Updates", "arrow.triangle.2.circlepath", GREEN, Action::Update),
     command("Window controls", "macwindow", BLUE, Action::Toggle(Setting::Windows)),
     window(0),
     window(1),
@@ -380,6 +382,7 @@ impl Index {
             Action::Shell(_) => config.commands,
             Action::Clipboard => config.clipboard,
             Action::Window(_) => config.windows,
+            Action::Update => crate::update::ENABLED,
             _ => true,
         };
         let mut entries = Vec::new();
