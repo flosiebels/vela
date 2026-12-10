@@ -6,7 +6,7 @@ use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::ui::{self, Palette, is_dark, palette};
 use crate::index::Setting;
-use crate::{access, clipboard, config, hotkey, index, windows};
+use crate::{access, clipboard, config, hotkey, index, update, windows};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClickEvent, Context, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, SharedString, Stateful, TitlebarOptions,
@@ -70,6 +70,7 @@ define_class!(
 #[derive(Clone, Copy, PartialEq)]
 enum Menu {
     Language,
+    Updates,
 }
 
 /// The pages of the window.
@@ -217,10 +218,20 @@ pub fn set_theme(theme: u8, cx: &mut App) {
 /// After a setting changed: the menu bar icon and an open settings window show it.
 fn changed(cx: &mut App) {
     later(cx, status_item);
-    // From inside the settings window this does nothing; that one draws itself again anyway.
+    redraw(cx);
+}
+
+/// Draws an open settings window again, for what changed without a click in it.
+/// From inside the settings window this does nothing; that one draws itself again anyway.
+pub fn redraw(cx: &mut App) {
     if let Some(window) = STATE.with_borrow(|state| state.window) {
         let _ = window.update(cx, |_, _, cx| cx.notify());
     }
+}
+
+/// Whether the settings window is open.
+pub fn showing(cx: &mut App) -> bool {
+    STATE.with_borrow(|state| state.window).is_some_and(|window| window.update(cx, |_, _, _| ()).is_ok())
 }
 
 impl Settings {
@@ -332,6 +343,57 @@ impl Settings {
         cx.notify();
     }
 
+    /// How much of getting a newer version happens unasked, as chosen from the list: the most first.
+    fn set_updates(&mut self, choice: usize, _: &mut Window, cx: &mut Context<Self>) {
+        let mode = update::INSTALL.saturating_sub(choice as u8);
+        self.menu = None;
+        if config::get().updates != mode {
+            config::update(|config| config.updates = mode);
+            if mode >= update::CHECK {
+                self.check(cx); // what it now does unasked, it does now
+            }
+        }
+        cx.notify();
+    }
+
+    /// Looks for a newer version now.
+    fn check(&mut self, cx: &mut Context<Self>) {
+        update::begin();
+        ui::updating(cx, &[update::look, update::follow], false);
+        cx.notify();
+    }
+
+    /// The newer versions of Vela: how much of getting one happens unasked, how it stands, and
+    /// the button for what is to do next.
+    fn updates(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let modes = vec![t("Install automatically"), t("Download automatically"), t("Check automatically"), t("Check manually")];
+        let mode = self.dropdown(Menu::Updates, modes, (update::INSTALL - config.updates.min(update::INSTALL)) as usize, Self::set_updates, colors, cx);
+        let state = update::state();
+        let status: SharedString = match (state.offered(), ui::update_status(&state)) {
+            (Some(version), Some(status)) if !matches!(state, update::State::Downloading(_)) => format!("{status}: Vela {version}").into(),
+            (_, Some(status)) => status.into(),
+            (_, None) => concat!("Vela ", env!("CARGO_PKG_VERSION")).into(),
+        };
+        let next = match state {
+            update::State::Ready(_) => self.button("update", t("Install and Restart"), colors).on_click(|_, _, cx| ui::install(cx)),
+            update::State::Found(_) => self.button("update", t("Download and Install"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                if update::claim().is_some() {
+                    ui::updating(cx, &[update::download], true);
+                }
+                cx.notify();
+            })),
+            update::State::Checking | update::State::Downloading(_) => self.button("update", t("Check Now"), colors).opacity(0.4),
+            _ => self.button("update", t("Check Now"), colors).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check(cx))),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(caption(t("Updates"), colors))
+            .child(card(vec![row(t("New versions"), mode), row(div().text_color(colors.secondary).child(status), next)], colors))
+            .child(remark(t("To look for a newer version, Vela asks GitHub which one is the latest. Nothing about you or this Mac is sent."), colors))
+    }
+
     /// Finds out again what macOS allows Vela, without holding up the window.
     fn look(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -416,7 +478,7 @@ impl Settings {
             self.chevron = art::glyph("chevron.up.chevron.down", 9.0, 12.0, dark, 0.6);
         }
         let button = self
-            .button("dropdown", titles.get(chosen).copied().unwrap_or_default(), colors)
+            .button(("dropdown", menu as usize), titles.get(chosen).copied().unwrap_or_default(), colors)
             .child(div().ml(px(6.0)).size(px(12.0)).children(self.chevron.clone().map(|chevron| img(chevron).size(px(12.0)))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.menu = if this.menu == Some(menu) { None } else { Some(menu) };
@@ -466,6 +528,7 @@ impl Settings {
             self.dropdown(Menu::Language, languages, language, |this, language, window, cx| this.set_language(if language == 0 { "" } else { lang::LANGUAGES[language - 1].0 }, window, cx), colors, cx);
         // Only something that was moved can be put back.
         let reset = self.button("reset", t("Reset position"), colors);
+        let updates = update::ENABLED.then(|| self.updates(config, colors, cx));
         let reset = match config.position == config::PLACE {
             true => reset.opacity(0.4),
             false => reset.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -482,6 +545,7 @@ impl Settings {
             .child(hint(t("Shows results only once you type."), colors))
             .child(caption(t("System"), colors))
             .child(card(vec![row(t("Open at login"), self.switch("login", Setting::Login, cx)), row(t("Show icon in the menu bar"), self.switch("menu icon", Setting::MenuIcon, cx))], colors))
+            .children(updates)
             .child(caption(t("Position"), colors))
             .child(card(vec![row(t("Move by dragging"), self.switch("drag", Setting::Drag, cx))], colors))
             .child(remark(t("Drag the search field to move Vela. It locks in at the edges and in the middle of the screen."), colors))
@@ -566,7 +630,11 @@ impl Settings {
             t("Reads the names of your apps and of the panes in System Settings."),
             t("Asks Spotlight for files whose names match what you type. It opens a file only when you press Return."),
             t("Looks at the clipboard twice a second while the clipboard history is on."),
-            t("Vela never connects to the internet. What it stores stays on this Mac: what you open, what you typed to find it and, if you keep one, your clipboard history."),
+            // A release looks for newer versions of itself; a copy built from source does not even do that.
+            match update::ENABLED {
+                true => t("Vela connects to the internet for one thing only: to look for a newer version of itself on GitHub, and to download it. What it stores stays on this Mac: what you open, what you typed to find it and, if you keep one, your clipboard history."),
+                false => t("Vela never connects to the internet. What it stores stays on this Mac: what you open, what you typed to find it and, if you keep one, your clipboard history."),
+            },
         ];
         let mut list = div().w(px(WIDTH)).flex().flex_col().text_size(px(12.0)).text_color(colors.secondary);
         for text in does {

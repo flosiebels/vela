@@ -1,7 +1,8 @@
 //! Vela: a small, fast, private launcher for macOS.
 //!
 //! One process. Press the hotkey, type, hit Return. GPUI draws the windows;
-//! Vela itself never opens a connection.
+//! Vela itself never opens a connection. A release looks for newer versions of
+//! itself, which it has macOS's `curl` do (see `update`); nothing else goes out.
 
 mod access;
 mod art;
@@ -18,6 +19,7 @@ mod learn;
 mod native;
 mod settings;
 mod ui;
+mod update;
 mod windows;
 
 use lang::t;
@@ -36,7 +38,13 @@ fn main() {
     // the main thread must wake on a fast core, or every keystroke costs 4x more.
     unsafe { pthread_set_qos_class_self_np(0x21, 0) };
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let mode = arguments.first().cloned().unwrap_or_default();
+    let mut mode = arguments.first().cloned().unwrap_or_default();
+    // Started by the version before this one, which put this one in its place and is on its
+    // way out (see `update::install`): from here on a start like any other, once that one is gone.
+    let updated = mode == "--updated";
+    if updated {
+        mode.clear();
+    }
     if mode == "--icon" {
         return bench::icon(arguments.get(1).map_or("icon.png", String::as_str));
     }
@@ -46,8 +54,8 @@ fn main() {
     // One instance only: hold an exclusive lock for as long as the process lives.
     let _ = std::fs::create_dir_all(config::dir());
     let lock = std::fs::File::create(config::dir().join("lock")).ok();
-    // SAFETY: flock on an fd we own; 2 | 4 is LOCK_EX | LOCK_NB.
-    if mode.is_empty() && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0) {
+    // SAFETY: flock on an fd we own; 2 | 4 is LOCK_EX | LOCK_NB. Without LOCK_NB it waits for the lock.
+    if mode.is_empty() && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
         return eprintln!("vela is already running");
     }
     if mode == "--shot" {
@@ -56,6 +64,7 @@ fn main() {
             config.language = arguments.get(3).cloned().unwrap_or_default();
             config.theme = arguments.get(4).and_then(|theme| theme.parse().ok()).unwrap_or(0);
         });
+        update::restore(); // a newer version waiting to be installed is in the picture
     }
     if mode == "--apps" {
         if let Some(language) = arguments.get(2) {
@@ -110,6 +119,10 @@ fn main() {
             files::merge(quick, rest).iter().for_each(|file| println!("    {:<40} {:<50} {}", file.name, file.folder, file.kind));
         }
         return;
+    }
+    if mode == "--update" {
+        // vela --update [Vela.zip]: what Vela knows about newer versions of itself, or an archive taken for one.
+        return update::try_out(arguments.get(1).map(String::as_str));
     }
     if mode == "--window" {
         // vela --window [control [pid]]: where the window in front is and where each control would put it, or one of them done to it.
@@ -167,6 +180,7 @@ fn main() {
                 }
                 access::check();
             });
+            std::thread::spawn(update::watch); // for as long as Vela runs
             let _ = cx.update(|cx| {
                 // Once, the first time Vela starts: it asks for Full Disk Access, which macOS lets only
                 // the user switch on. With it already on, there is nothing to ask. From then on the
@@ -192,6 +206,10 @@ fn main() {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 if config::get().clipboard && clipboard::poll() {
                     ui::clipboard_changed();
+                }
+                // A newer version that is to be installed unasked: when no window of Vela's is in use.
+                if update::due() && !ui::visible() && !cx.update(settings::showing).unwrap_or(true) && update::install() {
+                    let _ = cx.update(|cx| cx.quit());
                 }
             }
         })

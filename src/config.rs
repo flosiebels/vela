@@ -22,6 +22,7 @@ pub struct Config {
     pub position: (f64, f64), // where its top edge's middle is, as parts of the screen's width and height from the bottom left
     pub windows: bool,    // the window controls, see `windows`
     pub window_hotkeys: [String; CONTROLS.len()], // one for each of `windows::CONTROLS`; empty: none
+    pub updates: u8,      // how much of getting a newer version happens unasked, see `update::MODES`
 }
 
 /// Where the launcher is unless it was moved: in the middle, in the upper third.
@@ -43,6 +44,7 @@ static CONFIG: RwLock<Config> = RwLock::new(Config {
     position: PLACE,
     windows: true,
     window_hotkeys: [const { String::new() }; CONTROLS.len()],
+    updates: crate::update::DOWNLOAD,
 });
 
 /// The folder for settings, launch counts, the clipboard history and the single-instance lock.
@@ -81,6 +83,7 @@ pub fn load() {
                 config.position = value.split_once(',').and_then(|(across, up)| Some((part(across)?, part(up)?))).unwrap_or(PLACE);
             }
             "windows" => config.windows = on,
+            "updates" => config.updates = crate::update::MODES.iter().position(|mode| *mode == value).map_or(crate::update::DOWNLOAD, |mode| mode as u8),
             key => {
                 // "window_left" and so on, a hotkey each.
                 if let Some(at) = key.strip_prefix("window_").and_then(|id| CONTROLS.iter().position(|control| control.id == id)) {
@@ -103,7 +106,7 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     let config = get().clone();
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkey,
         ["system", "light", "dark"][config.theme.min(2) as usize],
         config.language,
@@ -119,6 +122,7 @@ pub fn update(change: impl FnOnce(&mut Config)) {
         config.position.0,
         config.position.1,
         yes_no(config.windows),
+        crate::update::MODES[config.updates.min(crate::update::INSTALL) as usize],
     );
     for (control, hotkey) in CONTROLS.iter().zip(&config.window_hotkeys) {
         text.push_str(&format!("window_{} = {hotkey}\n", control.id));

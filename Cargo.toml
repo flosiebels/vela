@@ -3,6 +3,12 @@ name = "vela"
 version = "0.1.0"
 edition = "2024"
 description = "A fast, private launcher for macOS"
+repository = "https://github.com/flosiebels/vela" # where `update` looks for newer versions
+
+[features]
+# Vela looks for newer versions of itself and installs them. For releases (see release.sh): a
+# copy built from source is its builder's to renew, and without this it connects to nothing.
+updates = []
 
 [dependencies]
 # GPUI draws the windows. Its shaders are compiled when Vela starts: compiling them at

@@ -9,6 +9,7 @@ use crate::index::{Action, Index, Kind};
 use crate::lang::t;
 use crate::native::{self, Native, later};
 use crate::lang;
+use crate::update::{self, State};
 use crate::{access, calc, clipboard, config, hotkey, settings, windows};
 use gpui::prelude::*;
 use gpui::{
@@ -99,7 +100,8 @@ pub struct Launcher {
     hits: Vec<(i32, u32)>,        // (score, entry index), best first
     good: usize,                  // how many of them match well: those are listed before the files, the others after
     calc: Option<String>,         // shown as an extra first row
-    notice: bool,                 // Full Disk Access is missing: the row above all others says so
+    notice: bool,                 // Full Disk Access is missing: the row above the results says so
+    update: State,                // what is known of a newer version: one there is to have is the row above all others
     files: Vec<Found>,            // what Spotlight found, shown after the hits
     asked: u64,                   // counts searches, so that Spotlight's answer to an older query is dropped
     pending: bool,                // Spotlight has not answered the current query yet
@@ -123,6 +125,7 @@ pub struct Launcher {
 
 /// What a result row shows.
 enum Row {
+    Update, // not a result: there is a newer version of Vela, and this gets it
     Access, // not a result: Vela lacks Full Disk Access, and this leads to where it is given
     Calc,
     Entry(usize),
@@ -214,6 +217,7 @@ impl Launcher {
             good: 0,
             calc: None,
             notice: false,
+            update: State::Idle,
             files: Vec::new(),
             asked: 0,
             pending: false,
@@ -272,9 +276,10 @@ impl Launcher {
         more
     }
 
-    /// Whether the window shows results. In compact mode it is only the search field until something is typed.
+    /// Whether the window shows results. In compact mode it is only the search field until something
+    /// is typed, unless there is a newer version to tell of: that is not to wait for a search.
     fn expanded(&self) -> bool {
-        self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact
+        self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact || self.update.offered().is_some()
     }
 
     fn rows(&self) -> usize {
@@ -288,8 +293,8 @@ impl Launcher {
         if self.mode == Mode::Clipboard {
             return self.clips.get(row).map(|clip| Row::Clip(*clip));
         }
-        if self.notice && row == 0 {
-            return Some(Row::Access);
+        if row < self.notices() {
+            return Some(if row == 0 && self.update.offered().is_some() { Row::Update } else { Row::Access });
         }
         let Some(row) = row.checked_sub(self.above()) else { return Some(Row::Calc) };
         // Apps and commands that match well, then files, then whatever else matches loosely.
@@ -301,15 +306,48 @@ impl Launcher {
         }
     }
 
-    /// How many rows come before the results: the one about Full Disk Access and a calculation.
-    fn above(&self) -> usize {
-        self.notice as usize + self.calc.is_some() as usize
+    /// How many rows say something instead of being a result: that there is a newer version,
+    /// and that Full Disk Access is missing.
+    fn notices(&self) -> usize {
+        self.update.offered().is_some() as usize + self.notice as usize
     }
 
-    /// The row that is selected until another is chosen: the best result. The row about Full Disk
-    /// Access is above it, where it cannot be overlooked, but Return still opens what was typed for.
+    /// How many rows come before the results: those and a calculation.
+    fn above(&self) -> usize {
+        self.notices() + self.calc.is_some() as usize
+    }
+
+    /// The row that is selected until another is chosen: the best result. The rows that say
+    /// something are above it, where they cannot be overlooked, but Return still opens what was typed for.
     fn home(&self) -> usize {
-        (self.notice && self.rows() > 1) as usize
+        if self.rows() > self.notices() { self.notices() } else { 0 }
+    }
+
+    /// What is known of a newer version, as far as the list shows it: the search does, the
+    /// clipboard history does not.
+    fn known(&self) -> State {
+        if self.mode == Mode::Search { update::state() } else { State::Idle }
+    }
+
+    /// Something about a newer version changed: the list shows it, and stays as it is unless
+    /// the row about it comes or goes.
+    fn news(&mut self, cx: &mut Context<Self>) {
+        let before = self.notices();
+        self.update = self.known();
+        if before != self.notices() { self.refresh(cx) } else { cx.notify() }
+    }
+
+    /// What Return does with the row about a newer version: has it fetched if it is not here
+    /// yet, and installed, which ends with the new version running instead of this one.
+    fn upgrade(&mut self, cx: &mut Context<Self>) {
+        match update::state() {
+            State::Ready(_) => install(cx),
+            State::Found(_) if update::claim().is_some() => {
+                self.news(cx); // stays open, and shows how it goes
+                updating(cx, &[update::download], true);
+            }
+            _ => {}
+        }
     }
 
     /// Whether the first row is to say that Full Disk Access is missing.
@@ -352,7 +390,7 @@ impl Launcher {
     /// Re-runs the search for the current query.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
-        self.notice = self.wanting();
+        (self.notice, self.update) = (self.wanting(), self.known());
         let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
         match self.mode {
             Mode::Search => {
@@ -537,8 +575,8 @@ impl Launcher {
         if self.index.stale() {
             self.load(Index::load(), cx); // an app was installed or removed
         }
-        if self.notice != self.wanting() {
-            self.refresh(cx); // Full Disk Access was given, or taken away
+        if self.notice != self.wanting() || self.update != self.known() {
+            self.refresh(cx); // Full Disk Access was given, or taken away; or there is a newer version
         }
         (self.hover, self.dragging, self.moving) = (None, false, None);
     }
@@ -557,6 +595,8 @@ impl Launcher {
         let real = !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
         match self.row(self.sel) {
+            Some(Row::Update) if real => return self.upgrade(cx),
+            Some(Row::Update) => {}
             Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
             Some(Row::Access) => {}
             Some(Row::Calc) => clipboard::copy(self.calc.as_deref().unwrap_or_default()),
@@ -603,6 +643,13 @@ impl Launcher {
                         Action::Quit => cx.quit(),
                         Action::Clipboard => return self.enter(Mode::Clipboard, cx), // stays open, showing the history
                         Action::Center => return center(cx),                         // stays open, and is seen to go back
+                        Action::Update if real => {
+                            // Stays open, and shows what comes of it.
+                            update::begin();
+                            self.news(cx);
+                            return updating(cx, &[update::look, update::follow], false);
+                        }
+                        Action::Update => {}
                         Action::Window(at) => {
                             // Once the launcher is gone: it is the window behind it that is meant.
                             let at = *at;
@@ -823,6 +870,7 @@ impl Launcher {
         let (selected, dark) = (row == self.sel, self.dark);
         let glyph = move |name: &str| art::glyph(name, 20.0, ICON as f64, dark, 0.85);
         let warning = matches!(self.row(row), Some(Row::Access)); // what it says is not to be read past
+        let status = |state: &State| update_status(state).unwrap_or_default();
         let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match self.row(row) {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
@@ -842,6 +890,7 @@ impl Launcher {
                             let shortcut = || Some(hotkey::chosen(hotkey::WINDOWS + at)).filter(|chosen| !chosen.is_empty()).map_or(t("Command").into(), |chosen| hotkey::label(&chosen).into());
                             self.shortcuts.entry(at).or_insert_with(shortcut).clone()
                         }
+                        Action::Update if self.update != State::Idle => status(&self.update).into(),
                         _ => t("Command").into(),
                     },
                 };
@@ -858,6 +907,13 @@ impl Launcher {
                 (line.into(), stamp, self.art("clip", || glyph("doc.on.clipboard")))
             }
             Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Vela does not work properly without it").into(), self.art("access", || art::tile("exclamationmark.triangle.fill", 0xff3b30, ICON as f64))),
+            Some(Row::Update) => {
+                let detail: SharedString = match &self.update {
+                    State::Downloading(_) => status(&self.update).into(),
+                    state => format!("Vela {}", state.offered().unwrap_or_default()).into(),
+                };
+                (t("Update available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
+            }
             _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
         };
         div()
@@ -884,6 +940,7 @@ impl Launcher {
             Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::App(_) | Kind::File(_)) => (t("Open"), true),
             Some(Row::Entry(i)) if matches!(self.index.entries[i].kind, Kind::Pane { .. }) => (t("Open"), false),
             Some(Row::Access) => (t("Open System Settings"), false),
+            Some(Row::Update) => (if matches!(self.update, State::Ready(_)) { t("Install and Restart") } else if matches!(self.update, State::Found(_)) { t("Download and Install") } else { "" }, false),
             Some(Row::Entry(_)) => (t("Run"), false),
             None => ("", false),
         };
@@ -1018,7 +1075,7 @@ impl Render for Launcher {
             }
             list = list.child(self.result(row, y, &colors));
         }
-        if self.rows() == self.notice as usize && !self.pending {
+        if self.rows() == self.notices() && !self.pending {
             let nothing = self.art("nothing", || art::glyph("magnifyingglass", 30.0, 48.0, dark, 0.25));
             list = list
                 .child(div().absolute().top(px(LIST_H * 0.4 - 48.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
@@ -1134,8 +1191,48 @@ pub fn warm() {
     flush();
 }
 
-fn visible() -> bool {
+pub fn visible() -> bool {
     with_stage(|stage| stage.native.window.isVisible()).unwrap_or(false)
+}
+
+/// How it stands with a newer version, in a few words. Nothing before it was ever looked for.
+pub fn update_status(state: &State) -> Option<&'static str> {
+    Some(match state {
+        State::Idle => return None,
+        State::Checking => t("Checking…"),
+        State::Current => t("Vela is up to date"),
+        State::Failed => t("Could not check for updates"),
+        State::Downloading(_) => t("Downloading…"),
+        State::Found(_) | State::Ready(_) => t("Update available"),
+    })
+}
+
+/// Does the steps of getting a newer version one after the other, in the background, and has the
+/// launcher and the settings show how it stands after each. With `then`, what they led to is
+/// installed in the end.
+pub fn updating(cx: &mut App, steps: &'static [fn()], then: bool) {
+    cx.spawn(async move |cx| {
+        for step in steps {
+            cx.background_executor().spawn(async move { step() }).await;
+            update(|this, _, cx| this.news(cx));
+            flush(); // the window may have rows to show now that it had not
+            let _ = cx.update(settings::redraw);
+        }
+        if then {
+            let _ = cx.update(install);
+        }
+    })
+    .detach();
+}
+
+/// Puts the newer version in this one's place and quits for it. If that cannot be done here, or
+/// there is nothing to put there, the page of the release opens: there it can be had by hand.
+pub fn install(cx: &mut App) {
+    if matches!(update::state(), State::Ready(_)) && update::install() {
+        return cx.quit();
+    }
+    update::open_page();
+    later(cx, hide);
 }
 
 /// What the launcher's hotkey does.
