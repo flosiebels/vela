@@ -162,12 +162,17 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
         let _ = cx.update(crate::settings::open);
         wait.timer(Duration::from_millis(300)).await;
         let window = crate::settings::window();
-        // "settings@380,277@k101,1835008" clicks that point, counted from the window's top left
-        // corner, then presses the key with code 101 while holding the modifiers with those flags.
+        // "settings@380,277@k101,1835008@s200" clicks that point, counted from the window's top left
+        // corner, then presses the key with code 101 while holding the modifiers with those flags,
+        // then scrolls the page 200 points down.
         for step in clicks.split('@').skip(1) {
-            let mut numbers = step.trim_start_matches('k').split(',').filter_map(|n| n.parse::<f64>().ok());
+            let mut numbers = step.trim_start_matches(['k', 's']).split(',').filter_map(|n| n.parse::<f64>().ok());
             let (a, b) = (numbers.next().unwrap_or(0.0), numbers.next().unwrap_or(0.0));
-            if step.starts_with('k') { key(window, a as u16, b as usize) } else { click(window, a, b) }
+            match step.chars().next() {
+                Some('k') => key(window, a as u16, b as usize),
+                Some('s') => _ = cx.update(|cx| crate::settings::scroll(cx, a as f32)),
+                _ => click(window, a, b),
+            }
             wait.timer(Duration::from_millis(100)).await;
             crate::settings::flush(); // what a click hits is what was last drawn
         }
