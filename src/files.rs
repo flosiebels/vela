@@ -118,11 +118,17 @@ fn buried(path: &str, home: &str) -> bool {
     system || folders.split('/').any(|folder| folder.starts_with('.') || ["node_modules", "target", "DerivedData", "__pycache__", "Pods", "venv"].contains(&folder) || [".app", ".framework", ".bundle", ".photoslibrary"].iter().any(|end| folder.ends_with(end)))
 }
 
+/// The user's folder, as the paths of what is in it start.
+fn home() -> String {
+    crate::config::home().to_string_lossy().into_owned()
+}
+
 /// The folder a file is in, as it is shown: "~" stands for the user's own.
 pub fn folder(path: &str) -> String {
-    let (folder, home) = (path.rsplit_once('/').map_or("", |split| split.0), std::env::var("HOME").unwrap_or_default());
+    let (folder, home) = (path.rsplit_once('/').map_or("", |split| split.0), home());
     match folder.strip_prefix(&home) {
-        Some(inside) if !home.is_empty() => format!("~{inside}"),
+        // Inside the user's folder, not beside it in one whose name starts the same.
+        Some(inside) if !home.is_empty() && (inside.is_empty() || inside.starts_with('/')) => format!("~{inside}"),
         _ => folder.to_string(),
     }
 }
@@ -150,7 +156,7 @@ pub fn search(text: &str, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Foun
     query.push_str("kMDItemSupportFileType != \"MDSystemFile\" && kMDItemContentType != \"com.apple.application-bundle\"");
     // The fewer files Spotlight gathers, the sooner it answers.
     let most = if pass == Pass::Quick { QUICK } else { 1500 };
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home();
     let lower = text.trim().to_lowercase();
     let (mut found, mut more) = (Vec::new(), false);
     // SAFETY: Spotlight's C interface, used as documented: strings and arrays are passed as their
@@ -249,6 +255,15 @@ mod tests {
         assert!(buried("/Users/me/.config/fish/config.fish"));
         assert!(buried("/Applications/Safari.app/Contents/Info.plist"));
         assert!(buried("/usr/share/man/man1/ls.1"));
+    }
+
+    #[test]
+    fn folders() {
+        let home = home();
+        assert_eq!(folder(&format!("{home}/Documents/a.pdf")), "~/Documents");
+        assert_eq!(folder(&format!("{home}/a.pdf")), "~");
+        assert_eq!(folder(&format!("{home}-old/Documents/a.pdf")), format!("{home}-old/Documents")); // beside it, not in it
+        assert_eq!(folder("/Library/Fonts/a.ttf"), "/Library/Fonts");
     }
 }
 

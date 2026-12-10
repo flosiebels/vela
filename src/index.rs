@@ -370,7 +370,7 @@ impl Index {
             let spoken = spoken.clone();
             std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
         };
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let home = config::home();
         let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
         for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
             scan(root.into(), 2, &mut apps, &mut dirs);
