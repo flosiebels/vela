@@ -27,7 +27,7 @@ VELA_SIGN="$identity" VELA_FEATURES=updates VELA_UNIVERSAL=1 ./bundle.sh "$out"
 app="$out/Vela.app"
 # bundle.sh falls back to signing for this Mac only. That is no release.
 codesign --verify --deep --strict "$app"
-codesign -dv "$app" 2>&1 | grep -q "^Authority=Developer ID Application" || stop "Vela.app is not signed with the Developer ID certificate"
+codesign -dvv "$app" 2>&1 | grep -q "^Authority=Developer ID Application" || stop "Vela.app is not signed with the Developer ID certificate"
 
 # Apple takes an archive and gives back a ticket, which is stapled to the app: the archive
 # that is published is made after that, so that it has it.
