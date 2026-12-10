@@ -70,7 +70,7 @@ pub fn look_for_windows() -> bool {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    crate::config::home()
 }
 
 /// Finds out whether Vela has Full Disk Access, by trying to open what only that opens: the

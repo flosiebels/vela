@@ -49,7 +49,14 @@ static CONFIG: RwLock<Config> = RwLock::new(Config {
 
 /// The folder for settings, launch counts, the clipboard history and the single-instance lock.
 pub fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Vela")
+    home().join("Library/Application Support/Vela")
+}
+
+/// The user's folder: what HOME says, or else what macOS has on record for the user. Without
+/// either there would be no telling where "Library" is, and it would be looked for wherever
+/// Vela happened to be started.
+pub fn home() -> PathBuf {
+    std::env::home_dir().unwrap_or_default()
 }
 
 pub fn get() -> RwLockReadGuard<'static, Config> {
