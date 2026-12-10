@@ -46,6 +46,11 @@ fn main() {
         mode.clear();
         update::arrive();
     }
+    // Anything else it is started with, by a slip or by the system, starts it as nothing would:
+    // as the one Vela there is, which a second one makes way for.
+    if !["--icon", "--backdrop", "--shot", "--apps", "--files", "--update", "--window", "--bench", "--startup"].contains(&mode.as_str()) {
+        mode.clear();
+    }
     if mode == "--icon" {
         return bench::icon(arguments.get(1).map_or("icon.png", String::as_str));
     }
