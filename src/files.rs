@@ -7,8 +7,12 @@
 
 use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSString};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::task::{Context, Poll, Waker};
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -208,6 +212,85 @@ pub fn warm() {
     search("warm up", Pass::Used, &HashMap::new());
 }
 
+/// The number of the search the launcher wants answered now. What was asked for an earlier
+/// one and has not been looked for yet is not looked for any more.
+pub static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// How many threads ask Spotlight for the launcher. A question that is being asked cannot be
+/// taken back, and some take most of a second: this many can be waited for while the two of
+/// the latest key press are asked at once.
+const ASKING: usize = 12;
+
+/// What a search will come to that Spotlight is asked for on another thread.
+pub struct Answer(Arc<Mutex<Slot>>);
+
+/// The answer, once it is there, and whom to tell that it is.
+type Slot = (Option<(Vec<Found>, bool)>, Option<Waker>);
+
+struct Question {
+    text: String,
+    pass: Pass,
+    taste: Arc<HashMap<String, f32>>,
+    asked: u64,
+    answer: Arc<Mutex<Slot>>,
+}
+
+impl Future for Answer {
+    type Output = (Vec<Found>, bool);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self.0.lock().unwrap();
+        match slot.0.take() {
+            Some(found) => Poll::Ready(found),
+            None => {
+                slot.1 = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Asks as `search` does, for the launcher's search number `asked`, on one of a few threads
+/// kept for nothing else. Spotlight is waited for, and a thread that waits must not be one of
+/// those that everything else in the background runs on: there are only so many of them, and
+/// with every one of them waiting for Spotlight, its answers did not get through either. A
+/// question that more typing has overtaken before its turn came is not asked: it comes to nothing.
+pub fn ask(text: String, pass: Pass, taste: Arc<HashMap<String, f32>>, asked: u64) -> Answer {
+    static WAITING: (Mutex<VecDeque<Question>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        for _ in 0..ASKING {
+            std::thread::spawn(|| {
+                loop {
+                    let mut waiting = WAITING.0.lock().unwrap();
+                    let question = loop {
+                        match waiting.pop_front() {
+                            Some(question) => break question,
+                            None => waiting = WAITING.1.wait(waiting).unwrap(),
+                        }
+                    };
+                    drop(waiting);
+                    let wanted = question.asked == ASKED.load(Ordering::Relaxed);
+                    // What Spotlight's interface leaves behind on a thread goes after each question.
+                    let found = if wanted { objc2::rc::autoreleasepool(|_| search(&question.text, question.pass, &question.taste)) } else { (Vec::new(), false) };
+                    let waker = {
+                        let mut slot = question.answer.lock().unwrap();
+                        slot.0 = Some(found);
+                        slot.1.take()
+                    };
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                }
+            });
+        }
+    });
+    let answer = Arc::new(Mutex::new((None, None)));
+    WAITING.0.lock().unwrap().push_back(Question { text, pass, taste, asked, answer: answer.clone() });
+    WAITING.1.notify_one();
+    Answer(answer)
+}
+
 /// Two answers to the same question as one: each file once, the best first.
 pub fn merge(mut files: Vec<Found>, more: Vec<Found>) -> Vec<Found> {
     for file in more {
@@ -223,6 +306,23 @@ pub fn merge(mut files: Vec<Found>, more: Vec<Found>) -> Vec<Found> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overtaken() {
+        // Hundreds of questions at once, as a text typed in a burst asks them, all but the last
+        // overtaken: each gets its answer, nothing, and the threads that ask are free again.
+        ASKED.store(7, Ordering::Relaxed);
+        let mut answers: Vec<Answer> = (0..600).map(|_| ask("overtaken".into(), Pass::Used, Arc::default(), 6)).collect();
+        let (began, mut cx) = (std::time::Instant::now(), Context::from_waker(Waker::noop()));
+        while !answers.is_empty() && began.elapsed().as_secs() < 10 {
+            answers.retain_mut(|answer| match Pin::new(answer).poll(&mut cx) {
+                Poll::Ready((found, more)) => !(found.is_empty() && !more),
+                Poll::Pending => true,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(answers.is_empty());
+    }
 
     #[test]
     fn likely() {

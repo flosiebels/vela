@@ -421,6 +421,7 @@ impl Launcher {
     /// Re-runs the search for the current query.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
+        files::ASKED.store(self.asked, Ordering::Relaxed); // what Spotlight has not been asked yet for the search before, it is not asked
         (self.notice, self.update, self.arrived) = (self.wanting(), self.known(), self.renewed());
         let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
         match self.mode {
@@ -484,10 +485,7 @@ impl Launcher {
         }
         cx.spawn(async move |this, cx| {
             let threads = cx.background_executor().clone();
-            let ask = |pass| {
-                let (text, taste) = (text.clone(), taste.clone());
-                threads.spawn(async move { files::search(&text, pass, &taste) })
-            };
+            let ask = |pass| files::ask(text.clone(), pass, taste.clone(), asked);
             // At once, side by side: what was opened in the last year, which Spotlight has in 9 ms,
             // and a screenful of the names with a word that starts like this.
             let (used, quick) = (ask(Pass::Used), ask(Pass::Quick));
