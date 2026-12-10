@@ -275,7 +275,7 @@ impl Settings {
     /// Asks for Full Disk Access, on a sheet of this window. macOS has no question of its own for
     /// it: a yes leads to the switch in System Settings, and to the tab here that shows how it stands.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let detail = t("Without it, Vela does not work properly: it cannot find all of your files. macOS grants it only in System Settings.");
+        let detail = t("This is needed to show you reliable search results that include all files on this Mac. macOS grants it only in System Settings.");
         let answers = [PromptButton::ok(t("Open System Settings")), PromptButton::cancel(t("Not Now"))];
         let answer = window.prompt(PromptLevel::Info, t("Vela needs Full Disk Access"), Some(detail), &answers, cx);
         cx.spawn(async move |this, cx| {
