@@ -127,6 +127,13 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     for (control, hotkey) in CONTROLS.iter().zip(&config.window_hotkeys) {
         text.push_str(&format!("window_{} = {hotkey}\n", control.id));
     }
+    // Written beside the file and moved into its place, so that it is never half written: what
+    // is missing from it would be back at its default, the clipboard history switched on again.
+    let (file, tmp) = (dir().join("settings"), dir().join("settings.tmp"));
     let _ = std::fs::create_dir_all(dir());
-    let _ = std::fs::write(dir().join("settings"), text);
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
