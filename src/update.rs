@@ -322,8 +322,11 @@ fn version_of(path: &Path) -> Option<String> {
 }
 
 /// The version of the app at `path`, if that may take this one's place: newer, and the same app.
+/// And a folder of its own: a link to an app elsewhere would pass for that app, and what would
+/// be installed is the link, to whatever is there later.
 fn verified(path: &Path) -> Option<String> {
-    objc2::rc::autoreleasepool(|_| version_of(path).filter(|version| newer(version) && same(path)))
+    let real = std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir());
+    objc2::rc::autoreleasepool(|_| version_of(path).filter(|version| real && newer(version) && same(path)))
 }
 
 /// Says that a newer version is being looked for, before `look` does so: what shows it has
