@@ -25,6 +25,8 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(element: *mut c_void, action: &NSString) -> i32;
     fn AXValueCreate(kind: u32, value: *const c_void) -> *mut c_void;
     fn AXValueGetValue(value: *mut c_void, kind: u32, out: *mut c_void) -> bool;
+    fn AXValueGetTypeID() -> usize;
+    fn CFGetTypeID(object: *const c_void) -> usize;
     static kCFBooleanTrue: *const c_void;
     static kCFBooleanFalse: *const c_void;
     fn CFEqual(one: *const c_void, other: *const c_void) -> bool;
@@ -107,8 +109,9 @@ impl Element {
     /// A point or a size of the element: both are two numbers.
     fn pair(&self, attribute: &str, kind: u32) -> Option<[f64; 2]> {
         let (value, mut pair) = (self.copy(attribute)?, [0.0; 2]);
-        // SAFETY: `pair` has the layout of a CGPoint and of a CGSize; a value of another kind is refused.
-        unsafe { AXValueGetValue(value.0, kind, pair.as_mut_ptr().cast()) }.then_some(pair)
+        // SAFETY: `pair` has the layout of a CGPoint and of a CGSize; a value of another kind is refused,
+        // and what an app hands out that is no such value at all is not asked.
+        unsafe { CFGetTypeID(value.0) == AXValueGetTypeID() && AXValueGetValue(value.0, kind, pair.as_mut_ptr().cast()) }.then_some(pair)
     }
 
     fn put(&self, attribute: &str, kind: u32, pair: [f64; 2]) {
