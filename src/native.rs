@@ -1,18 +1,21 @@
 //! What GPUI leaves out, done with AppKit on the windows GPUI creates: a
-//! window that hides, shows and changes its height without being rebuilt, and
-//! an application without a Dock icon.
+//! window that hides, shows and changes its height without being rebuilt, an
+//! application without a Dock icon, and files that can be dragged out of a window.
 //!
 //! GPUI runs its own callbacks from AppKit's, and panics when one arrives while
 //! another runs. So nothing here may be called from inside GPUI (a render, an
 //! event handler, an `update`); such callers go through [`later`].
 
 use gpui::{App, Hsla, Rgba};
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, class, msg_send, sel};
-use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSView, NSWindow};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView, NSWindow,
+};
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Screenshot hook: when set, windows stay where no screen is, and none takes the keyboard.
@@ -101,6 +104,62 @@ pub fn flush(native: &Native) {
     }
 }
 
+/// The event AppKit is handing out right now, if it is the pointer moving with its button
+/// held: what `carry` starts from. This only asks, so it may be called from inside GPUI.
+pub fn dragged() -> Option<Retained<NSEvent>> {
+    let event = NSApplication::sharedApplication(MainThreadMarker::new()?).currentEvent()?;
+    (event.r#type() == NSEventType::LeftMouseDragged).then_some(event)
+}
+
+thread_local! {
+    /// What is to happen once the file the pointer carries was dropped where it was taken.
+    static DROPPED: Cell<Option<fn()>> = const { Cell::new(None) };
+}
+
+/// Gives the file at `path` to the pointer, which carries it out of the window to wherever
+/// the button is let go: the Dock, a folder, another app. `image` is what it is seen to
+/// carry, from `frame` on, which is counted from the window's top left corner, as GPUI
+/// counts; `event` is what moved the pointer (see `dragged`). `then` runs if the file was
+/// dropped somewhere that took it.
+pub fn carry(native: &Native, path: &str, image: &NSImage, frame: NSRect, event: &NSEvent, then: fn()) {
+    if NSEvent::pressedMouseButtons() & 1 == 0 {
+        return; // let go of in the meantime
+    }
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let frame = NSRect::new(NSPoint::new(frame.origin.x, native.view.bounds().size.height - frame.origin.y - frame.size.height), frame.size);
+    // SAFETY: NSDraggingItem's initializer, which takes what can write itself to a pasteboard, as a
+    // URL can; its method that takes a rectangle and an image; and NSView's that takes an array of
+    // such items, an event and a dragging source, which `patch` made GPUI's view.
+    unsafe {
+        let item: Allocated<AnyObject> = msg_send![class!(NSDraggingItem), alloc];
+        let item: Retained<AnyObject> = msg_send![item, initWithPasteboardWriter: &*url];
+        let _: () = msg_send![&item, setDraggingFrame: frame, contents: image];
+        DROPPED.set(Some(then));
+        let _: *mut AnyObject = msg_send![&native.view, beginDraggingSessionWithItems: &*NSArray::from_retained_slice(&[item]), event: event, source: &*native.view];
+    }
+    // From here on AppKit follows the pointer, and GPUI is not told when the button comes up.
+    // Until it is, it takes the pointer for dragging in the window, 60 times a second: told now.
+    let up = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseUp, event.locationInWindow(), NSEventModifierFlags::empty(), event.timestamp(), native.window.windowNumber(), None, 0, 1, 0.0,
+    );
+    if let Some(up) = up {
+        native.view.mouseUp(&up);
+    }
+}
+
+extern "C-unwind" fn offered(_: &AnyObject, _: Sel, _session: *mut AnyObject, context: isize) -> usize {
+    // Outside of Vela (0) what is dragged may be copied (1) or linked to (2). Never moved: a
+    // slip of the hand is not to take an app out of its folder.
+    if context == 0 { 1 | 2 } else { 0 }
+}
+
+extern "C-unwind" fn ended(_: &AnyObject, _: Sel, _session: *mut AnyObject, _at: NSPoint, operation: usize) {
+    // Dropped where nothing takes it, or not dropped at all, nothing (0) was done with it.
+    if let Some(then) = DROPPED.take().filter(|_| operation != 0) {
+        then();
+    }
+}
+
 extern "C-unwind" fn accessory(app: &AnyObject, _: Sel, _policy: isize) -> Bool {
     // SAFETY: NSApplication's own method, called with the policy for an app that lives in no Dock (1).
     unsafe { msg_send![super(app, class!(NSApplication)), setActivationPolicy: 1isize] }
@@ -114,9 +173,11 @@ extern "C-unwind" fn constrain(window: &AnyObject, _: Sel, frame: NSRect, screen
     unsafe { msg_send![super(window, class!(NSWindow)), constrainFrameRect: frame, toScreen: screen] }
 }
 
-/// Changes two things about the AppKit classes GPUI defines, before it uses them:
+/// Changes three things about the AppKit classes GPUI defines, before it uses them:
 /// - GPUI makes every app a regular one, with a Dock icon and a menu bar. Vela has neither.
 /// - AppKit moves a titled window back onto a screen. For screenshots it has to stay off all of them.
+/// - GPUI's view takes what is dragged into it, but nothing can be dragged out of it. For `carry`
+///   it is a dragging source: it says what may be done with what leaves it, and hears how it ended.
 pub fn patch() {
     let rect = "{CGRect={CGPoint=dd}{CGSize=dd}}";
     let constrained = std::ffi::CString::new(format!("{rect}@:{rect}@")).unwrap_or_default();
@@ -131,6 +192,12 @@ pub fn patch() {
                 let method: Imp = std::mem::transmute(constrain as extern "C-unwind" fn(&AnyObject, Sel, NSRect, *mut AnyObject) -> NSRect);
                 objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, sel!(constrainFrameRect:toScreen:), method, constrained.as_ptr());
             }
+        }
+        if let Some(class) = AnyClass::get(c"GPUIView") {
+            let method: Imp = std::mem::transmute(offered as extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, isize) -> usize);
+            objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, sel!(draggingSession:sourceOperationMaskForDraggingContext:), method, c"Q@:@q".as_ptr());
+            let method: Imp = std::mem::transmute(ended as extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, NSPoint, usize));
+            objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, sel!(draggingSession:endedAtPoint:operation:), method, c"v@:@{CGPoint=dd}Q".as_ptr());
         }
     }
 }

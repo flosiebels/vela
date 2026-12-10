@@ -78,9 +78,15 @@ fn centered(image: &NSImage, side: f64) -> Option<Sprite> {
     sprite(side, side, || image.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size)))
 }
 
-/// The icon of the file at `path`, as the Finder shows it. A file Vela may not touch
-/// (see `access::guarded`) gets the icon of its kind, which its name tells.
+/// The icon of the file at `path`, as the Finder shows it, in a square of `side` points.
 pub fn file_icon(path: &str, side: f64) -> Option<Sprite> {
+    let image = file_image(path)?;
+    centered(&image, side)
+}
+
+/// The icon of the file at `path`, as the Finder shows it and as AppKit takes it. A file Vela
+/// may not touch (see `access::guarded`) gets the icon of its kind, which its name tells.
+pub fn file_image(path: &str) -> Option<Retained<NSImage>> {
     if crate::access::guarded(path) {
         let kind = crate::learn::extension(path);
         // SAFETY: a class method that takes a string and returns a type or nil, and an instance method that takes that type.
@@ -88,11 +94,11 @@ pub fn file_icon(path: &str, side: f64) -> Option<Sprite> {
             let named: Option<Retained<AnyObject>> = if kind.is_empty() { msg_send![class!(UTType), typeWithIdentifier: &*NSString::from_str("public.folder")] } else { msg_send![class!(UTType), typeWithFilenameExtension: &*NSString::from_str(&kind)] };
             msg_send![&objc2_app_kit::NSWorkspace::sharedWorkspace(), iconForContentType: &*named?]
         };
-        return centered(&icon, side);
+        return Some(icon);
     }
     // A symlinked app (Safari is one) would get an alias badge on its icon.
     let real = std::fs::canonicalize(path).ok().and_then(|real| real.to_str().map(String::from)).unwrap_or_else(|| path.into());
-    centered(&objc2_app_kit::NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&real)), side)
+    Some(objc2_app_kit::NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&real)))
 }
 
 /// An SF Symbol of `size` points in white or black of the given `opacity`, in the middle of a square of `side` points.
