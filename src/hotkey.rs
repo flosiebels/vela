@@ -49,7 +49,8 @@ const MODIFIERS: [(&str, &str, u32, usize); 4] =
 const KEYS: &[u8] = b"asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.";
 
 /// Keys with a name of their own: (key code, name in a hotkey, what is shown).
-const NAMED: [(u32, &str, &str); 21] = [
+/// The function keys come last, from `ALONE` on.
+const NAMED: [(u32, &str, &str); 36] = [
     (49, "space", ""),
     (36, "return", "↩"),
     (48, "tab", "⇥"),
@@ -59,6 +60,13 @@ const NAMED: [(u32, &str, &str); 21] = [
     (124, "right", "→"),
     (125, "down", "↓"),
     (126, "up", "↑"),
+    (115, "home", "↖"),
+    (119, "end", "↘"),
+    (116, "pageup", "⇞"),
+    (121, "pagedown", "⇟"),
+    (117, "forwarddelete", "⌦"),
+    (71, "clear", "⌧"),
+    (76, "keypadenter", "⌤"),
     (122, "f1", "F1"),
     (120, "f2", "F2"),
     (99, "f3", "F3"),
@@ -71,7 +79,18 @@ const NAMED: [(u32, &str, &str); 21] = [
     (109, "f10", "F10"),
     (103, "f11", "F11"),
     (111, "f12", "F12"),
+    (105, "f13", "F13"),
+    (107, "f14", "F14"),
+    (113, "f15", "F15"),
+    (106, "f16", "F16"),
+    (64, "f17", "F17"),
+    (79, "f18", "F18"),
+    (80, "f19", "F19"),
+    (90, "f20", "F20"),
 ];
+
+/// Where in `NAMED` the keys begin that can be a hotkey without a modifier.
+const ALONE: usize = 16;
 
 /// The hotkeys Vela listens for: what `set` and `clear` take as `slot`.
 pub const LAUNCHER: usize = 0;
@@ -147,7 +166,7 @@ pub fn parse(hotkey: &str) -> Option<(u32, u32)> {
         }
     }
     // A key alone would be taken away from every other app, unless it is a function key.
-    code.filter(|code| modifiers & !0x200 != 0 || NAMED[9..].iter().any(|named| named.0 == *code)).map(|code| (code, modifiers))
+    code.filter(|code| modifiers & !0x200 != 0 || NAMED[ALONE..].iter().any(|named| named.0 == *code)).map(|code| (code, modifiers))
 }
 
 /// The hotkey for a key press as AppKit reports it, if it can be one.
@@ -167,7 +186,11 @@ pub fn label(hotkey: &str) -> String {
     match NAMED.iter().find(|named| named.0 == code) {
         Some((49, ..)) => label.push_str(&format!(" {}", t("Space"))),
         Some(named) => label.push_str(named.2),
-        None => label.push_str(&typed(code as u16, false).to_uppercase()),
+        None => {
+            // A key that types nothing that can be shown, as those of the number pad's edge, is shown by its number.
+            let typed = typed(code as u16, false).to_uppercase();
+            label.push_str(&if typed.trim().is_empty() || typed.chars().any(char::is_control) { format!("#{code}") } else { typed });
+        }
     }
     label
 }
@@ -234,6 +257,23 @@ mod tests {
         assert_eq!(parse("shift+k"), None); // still typing
         assert_eq!(parse("cmd"), None);
         assert_eq!(parse("cmd+nonsense"), None);
+        assert_eq!(parse("f13"), Some((105, 0)));
+        assert_eq!(parse("home"), None); // typing, like a letter
+        assert_eq!(parse("cmd+home"), Some((115, 0x100)));
+        assert_eq!(parse("ctrl+#115"), Some((115, 0x1000)));
+    }
+
+    #[test]
+    fn names() {
+        // No key has two names, no name two keys, and the function keys are the ones that can stand alone.
+        for (at, named) in NAMED.iter().enumerate() {
+            assert!(NAMED[at + 1..].iter().all(|other| other.0 != named.0 && other.1 != named.1), "{}", named.1);
+            assert_eq!(at >= ALONE, named.1.starts_with('f') && named.1[1..].parse::<u8>().is_ok(), "{}", named.1);
+            assert_eq!(from_event(named.0 as u16, 1 << 20), Some(format!("cmd+{}", named.1)));
+        }
+        assert_eq!(label("cmd+home"), "⌘↖");
+        assert_eq!(label("ctrl+alt+f13"), "⌃⌥F13");
+        assert_eq!(label("ctrl+#115"), "⌃↖");
     }
 
     #[test]
