@@ -811,6 +811,9 @@ impl Launcher {
                 return;
             }
         }
+        if self.dragging && event.pressed_button != Some(MouseButton::Left) {
+            self.dragging = false; // the same
+        }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
         }
