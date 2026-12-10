@@ -515,10 +515,14 @@ impl Launcher {
             return false;
         }
         let (above, before, alone) = (self.above() + self.good, self.files.len(), self.home() == 0);
+        // A row further down that was chosen stays the selected one. The first result, selected
+        // because nothing was chosen, is no such row: files that come to lie above an app that
+        // matches loosely are the first results then, and the first of them is selected.
+        let (rows, first, selected) = (self.rows(), self.sel == self.home(), self.sel);
         let chosen = self.sel.checked_sub(above).and_then(|at| self.files.get(at)).map(|file| file.path.clone());
         let found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
         let found = self.fresh(found);
-        if self.sel >= above + before {
+        if self.sel >= above + before && self.sel < rows && !first {
             self.sel = self.sel - before + found.len(); // a selection further down stays on its row
         } else if let Some(at) = chosen.and_then(|path| found.iter().position(|file| file.path == path)) {
             self.sel = above + at; // a selected file stays selected, wherever it is now
@@ -528,6 +532,9 @@ impl Launcher {
         self.sel = self.sel.min(self.rows().saturating_sub(1));
         if alone && self.sel == 0 {
             self.sel = self.home(); // the row about Full Disk Access was selected for want of another
+        }
+        if self.sel != selected {
+            self.follow(); // wherever the selected row went, it is in view
         }
         cx.notify();
         later(cx, settle);
@@ -588,14 +595,18 @@ impl Launcher {
 
     fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
         self.sel = self.sel.saturating_add_signed(by).min(self.rows().saturating_sub(1));
-        // The selection moves at once; the list glides after it when it has left the view.
+        self.follow();
+        cx.notify();
+    }
+
+    /// The selection moves at once; the list glides after it when it has left the view.
+    fn follow(&mut self) {
         let (top, before) = (self.sel as f32 * ROW_H, self.target);
         self.target = self.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, self.limit());
         if self.target != before {
             self.scrolled = Some(Instant::now());
             self.ticked.get_or_insert_with(Instant::now);
         }
-        cx.notify();
     }
 
     /// Before the window is shown: catches up with what happened while it was hidden.
