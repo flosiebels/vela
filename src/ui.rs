@@ -167,6 +167,9 @@ fn brief(folder: &str) -> String {
     letters[..18].iter().chain(&['…']).chain(&letters[letters.len() - 24..]).collect()
 }
 
+/// How long a search can be, in bytes.
+const LONGEST: usize = 1000;
+
 /// `text` as it goes into the query: on one line, without control characters.
 fn typed(text: &str) -> String {
     text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
@@ -559,7 +562,12 @@ impl Launcher {
 
     /// Replaces a part of the query with `text`, puts the caret after it and searches again.
     fn put(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let text = typed(text);
+        // A search has an end: what is longer was pasted by mistake, a whole file perhaps, and
+        // nothing is found by looking through all of it at every key press.
+        let (mut text, room) = (typed(text), LONGEST.saturating_sub(self.query.len() - range.len()));
+        if text.len() > room {
+            text.truncate((0..=room).rev().find(|at| text.is_char_boundary(*at)).unwrap_or(0));
+        }
         self.query.replace_range(range.clone(), &text);
         (self.cursor, self.anchor, self.marked) = (range.start + text.len(), range.start + text.len(), None);
         self.refresh(cx);
