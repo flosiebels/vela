@@ -7,8 +7,13 @@ use std::f64::consts::{E, PI, TAU};
 struct Parser {
     s: Vec<char>,
     i: usize,
-    ops: u32, // operators and function calls seen: without one, the text is no calculation
+    ops: u32,   // operators and function calls seen: without one, the text is no calculation
+    depth: u32, // how many parentheses, signs and powers deep it is
 }
+
+/// How deep a calculation may go. Nobody writes one that goes this far, and one that goes much
+/// further, as a pasted text of nothing but parentheses does, would not fit on the stack.
+const DEEPEST: u32 = 200;
 
 /// Words that multiply: "20% of 80".
 const OF: [&str; 8] = ["of", "von", "de", "di", "van", "av", "af", "x"];
@@ -89,6 +94,13 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Option<(f64, bool)> {
+        self.depth += 1;
+        let value = if self.depth > DEEPEST { None } else { self.signed() };
+        self.depth -= 1;
+        value
+    }
+
+    fn signed(&mut self) -> Option<(f64, bool)> {
         match self.peek()? {
             '-' | '−' => {
                 self.i += 1; // a sign, not an operator: "-5" alone is no calculation
@@ -275,7 +287,7 @@ fn unit(name: &str, group: Option<u8>) -> Option<(u8, &'static str, f64)> {
 
 /// "5 km in mi", "(3+4) ft to m", "255 in hex": `left` in the unit or number system `target`.
 fn convert(left: &str, target: &str) -> Option<String> {
-    let mut p = Parser { s: left.chars().collect(), i: 0, ops: 0 };
+    let mut p = Parser { s: left.chars().collect(), i: 0, ops: 0, depth: 0 };
     let v = p.expr().filter(|v| v.is_finite())?;
     p.peek();
     let from: String = p.s[p.i..].iter().collect();
@@ -311,7 +323,7 @@ pub fn eval(s: &str) -> Option<String> {
             return Some(result);
         }
     }
-    let mut p = Parser { s: text.chars().collect(), i: 0, ops: 0 };
+    let mut p = Parser { s: text.chars().collect(), i: 0, ops: 0, depth: 0 };
     let v = p.expr()?;
     if p.peek().is_some() || p.ops == 0 || !v.is_finite() {
         return None;
@@ -366,6 +378,10 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(eval(input).as_deref(), Some(want), "{input}");
         }
+        // Deeper than anybody writes: no calculation, and no crash either.
+        assert_eq!(eval(&format!("{}1{}+1", "(".repeat(150), ")".repeat(150))).as_deref(), Some("2"));
+        assert_eq!(eval(&format!("{}1+1", "(".repeat(100_000))), None);
+        assert_eq!(eval(&format!("{}1+1", "-".repeat(100_000))), None);
     }
 
     #[test]
