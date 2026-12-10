@@ -117,6 +117,7 @@ pub struct Launcher {
     ticked: Option<Instant>,                  // while the list glides: when it last moved
     hover: Option<Option<usize>>,             // the row the pointer was last seen on; unknown after showing
     icons: Vec<Option<Sprite>>,               // per entry
+    stale: Vec<Sprite>,                       // images no longer shown, which the window still keeps a copy of
     kinds: HashMap<String, Option<Sprite>>,   // per type of file
     stamps: HashMap<u64, SharedString>,       // when a text was copied, in words
     shortcuts: HashMap<usize, SharedString>,  // of the window controls, as they are shown
@@ -180,10 +181,10 @@ impl Launcher {
             // Light or dark mode changed: everything drawn in the old colors is stale.
             for (icon, entry) in this.icons.iter_mut().zip(&this.index.entries) {
                 if matches!(entry.kind, Kind::Command(_)) {
-                    *icon = None;
+                    this.stale.extend(icon.take());
                 }
             }
-            this.art.clear();
+            this.stale.extend(this.art.drain().filter_map(|(_, image)| image));
             (this.dark, this.accent) = (is_dark(window), native::accent());
             cx.notify();
             later(cx, settle);
@@ -199,6 +200,7 @@ impl Launcher {
         let mut launcher = Launcher {
             focus,
             icons: Vec::new(),
+            stale: Vec::new(),
             kinds: HashMap::new(),
             stamps: HashMap::new(),
             shortcuts: HashMap::new(),
@@ -244,7 +246,8 @@ impl Launcher {
 
     /// Starts over with a new index.
     fn load(&mut self, index: Index, cx: &mut Context<Self>) {
-        self.icons = vec![None; index.entries.len()];
+        let old = std::mem::replace(&mut self.icons, vec![None; index.entries.len()]);
+        self.stale.extend(old.into_iter().flatten());
         self.rendered = render_icons(&index);
         self.index = index;
         self.refresh(cx);
@@ -268,7 +271,7 @@ impl Launcher {
                 Ok((i, icon)) => {
                     arrived = true;
                     if let Some(slot) = self.icons.get_mut(i) {
-                        *slot = Some(icon);
+                        self.stale.extend(slot.replace(icon));
                     }
                 }
                 Err(TryRecvError::Empty) => break true,
@@ -1106,6 +1109,10 @@ impl EntityInputHandler for Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.glide(window);
+        // The window keeps every image it has drawn until told that one is gone for good.
+        for image in self.stale.drain(..) {
+            let _ = window.drop_image(image);
+        }
         let (colors, dark) = (palette(self.dark), self.dark);
         let lens = if self.mode == Mode::Clipboard {
             self.art("clipboard", || art::glyph("doc.on.clipboard", 17.0, 28.0, dark, 0.55))
