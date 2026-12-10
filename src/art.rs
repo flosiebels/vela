@@ -183,6 +183,28 @@ pub fn icon(side: f64) -> Option<Image> {
     bake(side, side, || draw_icon(side))
 }
 
+/// What the window of Vela.dmg shows behind its two icons (see dmg.sh): an arrow from Vela on the
+/// left to the Applications folder on the right. Its middle is `x` points from the left of the
+/// picture and `y` from its top, which is how the Finder counts.
+pub fn backdrop(width: f64, height: f64, x: f64, y: f64) -> Option<Image> {
+    bake(width, height, || {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.96, 0.97, 1.0).setFill();
+        NSBezierPath::fillRect(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
+        let y = height - y;
+        let path = NSBezierPath::bezierPath();
+        path.moveToPoint(NSPoint::new(x - 30.0, y));
+        path.lineToPoint(NSPoint::new(x + 30.0, y));
+        path.moveToPoint(NSPoint::new(x + 12.0, y + 18.0));
+        path.lineToPoint(NSPoint::new(x + 30.0, y));
+        path.lineToPoint(NSPoint::new(x + 12.0, y - 18.0));
+        path.setLineWidth(7.0);
+        path.setLineCapStyle(NSLineCapStyle::Round);
+        path.setLineJoinStyle(NSLineJoinStyle::Round);
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.07, 0.09, 0.28).setStroke();
+        path.stroke();
+    })
+}
+
 pub fn icon_sprite(side: f64) -> Option<Sprite> {
     sprite(side, side, || draw_icon(side))
 }

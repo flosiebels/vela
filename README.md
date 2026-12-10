@@ -22,7 +22,7 @@
 
 ## Install
 
-Download `Vela.zip` from the [latest release](https://github.com/flosiebels/vela/releases/latest), unzip it and move Vela to Applications. From there on it keeps itself up to date. It runs on macOS 12 or later, on Apple Silicon and Intel.
+Download `Vela.dmg` from the [latest release](https://github.com/flosiebels/vela/releases/latest), open it and drag Vela to Applications. From there on it keeps itself up to date. It runs on macOS 12 or later, on Apple Silicon and Intel.
 
 ## Network
 
@@ -53,6 +53,8 @@ Settings, history and the clipboard are stored as plain text in `~/Library/Appli
 ./bundle.sh /Applications   # needs Rust: https://rustup.rs
 open /Applications/Vela.app
 ```
+
+`./dmg.sh` makes `Vela.dmg` of the app that `./bundle.sh` built: the disk image that opens as a window to drag Vela to Applications in.
 
 `./release.sh` publishes the version in `Cargo.toml` as a release: signed with a Developer ID certificate, notarized, and uploaded to GitHub.
 
