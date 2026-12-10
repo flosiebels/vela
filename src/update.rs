@@ -255,7 +255,8 @@ fn answer(landed: &str) -> Result<Option<String>, ()> {
 fn latest() -> Result<Option<String>, ()> {
     let address = format!("{REPOSITORY}/releases/latest");
     let limits = ["--max-redirs", "5", "--connect-timeout", "10", "--max-time", "20", "--proto", "=https", "--proto-redir", "=https"];
-    answer(&run("/usr/bin/curl", &[&["-sIL"], &limits[..], &["-o", "/dev/null", "-w", "%{url_effective}", &address]].concat()))
+    // `-q`, which has to come first: no ~/.curlrc, which could say to trust any server or to write something else.
+    answer(&run("/usr/bin/curl", &[&["-q", "-sIL"], &limits[..], &["-o", "/dev/null", "-w", "%{url_effective}", &address]].concat()))
 }
 
 /// Where a newer version waits until it is installed.
@@ -285,7 +286,7 @@ fn fetch(version: &str) -> bool {
     // Tried once: what goes wrong is tried again later (see `Plan::fetches`), not while everything else waits.
     let limits = ["--connect-timeout", "15", "--max-time", "900", "--max-filesize", "268435456", "--proto", "=https", "--proto-redir", "=https"];
     // How it ended is for curl to print, as nobody else can say (see `run`): with 0 if all of it came.
-    let ended = run("/usr/bin/curl", &[&["-sfL"], &limits[..], &["-w", "%{exitcode}", "-o", &archive.to_string_lossy(), &address]].concat());
+    let ended = run("/usr/bin/curl", &[&["-q", "-sfL"], &limits[..], &["-w", "%{exitcode}", "-o", &archive.to_string_lossy(), &address]].concat());
     unpack(&archive);
     let _ = std::fs::remove_file(archive);
     ended.trim() == "0"
