@@ -204,6 +204,7 @@ fn fold(c: char, out: &mut Vec<u8>) {
             'æ' => "ae",
             'œ' => "oe",
             '\u{ad}' => "",
+            '\u{300}'..='\u{36f}' => "", // an accent that is a letter of its own: "é" written as "e" and "´"
             '\u{2010}' | '\u{2011}' => "-",
             '\u{a0}' => " ",
             _ => {
@@ -226,7 +227,9 @@ pub fn key(name: &str) -> (Box<[u8]>, u64) {
             bounds |= 1 << key.len();
         }
         fold(c, &mut key);
-        prev = c;
+        if !('\u{300}'..='\u{36f}').contains(&c) {
+            prev = c; // an accent on its own belongs to the letter before it
+        }
     }
     key.truncate(MAX_KEY);
     (key.into(), bounds)
@@ -562,6 +565,19 @@ mod tests {
 
     fn named(index: &Index, name: &str) -> usize {
         index.entries.iter().position(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn accents() {
+        let app = |name: &str| Entry::new(name.to_string(), &[], Kind::App(format!("/Applications/{name}.app")));
+        // "é" is one letter or an "e" with an accent after it: found the same, by either and by neither.
+        let index = Index::with(["Cafe\u{301} Latte", "Über", "Notes"].map(app).into());
+        for query in ["cafe", "café", "cafe\u{301}", "CAFÉ L"] {
+            assert_eq!(first(&index, query).as_deref(), Some("Cafe\u{301} Latte"), "{query}");
+        }
+        assert_eq!(first(&index, "uber").as_deref(), Some("Über"));
+        assert_eq!(first(&index, "u\u{308}ber").as_deref(), Some("Über"));
+        assert_eq!(key("Cafe\u{301}s"), (b"cafes"[..].into(), 1)); // and the accent starts no word
     }
 
     #[test]

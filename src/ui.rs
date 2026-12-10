@@ -425,7 +425,8 @@ impl Launcher {
                 self.index.search(&self.query, &mut self.hits);
                 // A good match has most of its letters in a row or at the start of words (see `fuzzy`):
                 // "einst" in "Systemeinstellungen" is one, "set" in "Screenshot" is not.
-                let enough = 24 * self.query.trim().len() as i32;
+                // Counted as the search counts them: without accents, "ü" is one letter.
+                let enough = 24 * crate::index::key(self.query.trim()).0.len() as i32;
                 self.good = self.hits.iter().take_while(|hit| hit.0 >= enough).count();
                 // Shown the way numbers are written in the language in use: "1,5" everywhere but in English.
                 self.calc = calc::eval(&self.query).map(|result| if lang::code() == "en" { result } else { result.replace('.', ",") });
