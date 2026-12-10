@@ -11,7 +11,7 @@ use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView, NSWindow,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView, NSWindow, NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -101,6 +101,22 @@ pub fn flush(native: &Native) {
         let layer: *mut AnyObject = msg_send![&native.view, layer];
         let _: () = msg_send![&native.view, displayLayer: layer];
         let _: () = msg_send![class!(CATransaction), flush];
+    }
+}
+
+/// Hands the keyboard back to the app that had it before Vela, if Vela is the app in front:
+/// for when the last of its windows is gone. The launcher never puts Vela in front, but its
+/// settings do, and so does opening Vela while it runs. An app that stays in front without a
+/// window keeps the keyboard, and nothing that is typed arrives anywhere until a window is
+/// clicked. Hiding the app is how AppKit passes the front on to the next app in line (its
+/// `deactivate` only notes that this happened); showing a window again undoes the hiding.
+pub fn step_back() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    // AppKit's own `isActive` will not do: it also says yes while the launcher has the keyboard.
+    // SAFETY: a method of NSRunningApplication that returns a process identifier.
+    let front = NSWorkspace::sharedWorkspace().frontmostApplication().map(|app| -> i32 { unsafe { msg_send![&app, processIdentifier] } });
+    if !UNSEEN.load(Ordering::Relaxed) && front == Some(std::process::id() as i32) {
+        NSApplication::sharedApplication(mtm).hide(None);
     }
 }
 

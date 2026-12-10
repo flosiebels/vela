@@ -1491,6 +1491,11 @@ pub fn hide() {
         }
         shown
     });
+    // Shown by opening Vela while it runs, or over its settings, the launcher was a window of the
+    // app in front. If it was the last one, the app that was in front before is again.
+    if shown == Some(true) && with_stage(|stage| stage.cx.update(settings::showing).ok()).flatten() == Some(false) {
+        native::step_back();
+    }
     // That this version is the newer one was to be told once. It was if the row saying so was
     // there to see: not in the clipboard history, and not under a still newer version on offer.
     if shown == Some(true) && update(|this, _, _| matches!(this.first(), Some(Row::Updated))).unwrap_or(false) {
