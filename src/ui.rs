@@ -355,7 +355,8 @@ impl Launcher {
         let after = self.notices();
         if after != before {
             // On a result, it moves along with it; on the row that went, it is on what took its place.
-            self.sel = if self.sel >= before { self.sel + after - before } else { self.sel.min(self.rows().saturating_sub(1)) };
+            // And where it is the only row, it is the one.
+            self.sel = if self.sel >= before { self.sel + after - before } else { self.sel }.min(self.rows().saturating_sub(1));
             // A list that was scrolled stays where it was to the eye; at its top, the row comes into view.
             if self.target > 0.0 {
                 let moved = (after as f32 - before as f32) * ROW_H;
