@@ -4,36 +4,32 @@ version = "0.1.2"
 edition = "2024"
 description = "A fast, private launcher for macOS"
 license = "MIT"
-repository = "https://github.com/flosiebels/vela" # where `update` looks for newer versions
+repository = "https://github.com/flosiebels/vela"
 
 [features]
-# Vela looks for newer versions of itself and installs them. For releases (see release.sh): a
-# copy built from source is its builder's to renew, and without this it connects to nothing.
 updates = []
 
 [dependencies]
-# GPUI draws the windows. Its shaders are compiled when Vela starts: compiling them at
-# build time would need Xcode's Metal Toolchain.
+# Runtime shaders keep source builds independent of the Metal toolchain.
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
-image = { version = "0.25", default-features = false }      # the bitmap type GPUI takes icons in
-raw-window-handle = "0.6"                                    # how GPUI hands out its NSView
-unicode-segmentation = "1"                                   # what counts as one character when the caret moves; GPUI brings it along anyway
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+unicode-segmentation = "1"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSArray", "NSAttributedString", "NSDictionary", "NSFileManager", "NSGeometry", "NSLocale", "NSObject",
-    "NSRange", "NSString", "NSThread", "NSURL", "NSValue", "objc2-core-foundation",
+    "std", "NSArray", "NSDictionary", "NSFileManager", "NSGeometry", "NSLocale", "NSObject",
+    "NSString", "NSURL", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSAppearance", "NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent",
-    "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage", "NSImageRep", "NSPanel",
-    "NSParagraphStyle", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen",
-    "NSStringDrawing", "NSText", "NSTextInputClient", "NSTextInputContext", "NSView",
-    "NSColorSpace", "NSVisualEffectView", "NSWindow", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics",
+    "std", "NSAppearance", "NSApplication", "NSBezierPath", "NSColor", "NSEvent",
+    "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage",
+    "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSView",
+    "NSColorSpace", "NSWindow", "NSWorkspace", "objc2-core-foundation", "objc2-core-graphics",
 ] }
 
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
-    "std", "CGBitmapContext", "CGColor", "CGColorSpace", "CGContext", "CGImage",
+    "std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage",
 ] }
 
 [profile.release]

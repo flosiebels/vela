@@ -1,24 +1,18 @@
-//! Inline calculator. Arithmetic with `+ - * / % ^ !`, parentheses, functions and
-//! constants; percentages ("120 + 19%", "20% of 80"); and conversions
-//! ("5 km in mi", "72 f in c", "255 in hex"). Recursive descent.
-
 use std::f64::consts::{E, PI, TAU};
 
 struct Parser {
     s: Vec<char>,
     i: usize,
-    ops: u32,      // operators and function calls seen: without one, the text is no calculation
-    depth: u32,    // how many parentheses, signs and powers deep it is
-    plain: usize,  // up to here points and commas are part of no number (see `number`)
-    listed: u32,   // how many functions deep it is among arguments
-    english: bool, // numbers are written the English way: "1,000" is a thousand
+    ops: u32,
+    depth: u32,
+    plain: usize, // end of an invalid grouping run
+    listed: u32,
+    english: bool,
 }
 
-/// How deep a calculation may go. Nobody writes one that goes this far, and one that goes much
-/// further, as a pasted text of nothing but parentheses does, would not fit on the stack.
+// Bound recursion for pasted input.
 const DEEPEST: u32 = 200;
 
-/// Words that multiply: "20% of 80".
 const OF: [&str; 8] = ["of", "von", "de", "di", "van", "av", "af", "x"];
 
 impl Parser {
@@ -33,12 +27,10 @@ impl Parser {
         self.s.get(self.i).copied()
     }
 
-    /// The word that starts at `from`, without taking it.
     fn word_at(&self, from: usize) -> String {
         self.s[from..].iter().take_while(|c| c.is_alphabetic()).collect()
     }
 
-    /// Whether a value starts at `from`, as opposed to an operator or the end.
     fn value_ahead(&self, from: usize) -> bool {
         let from = from + self.s[from..].iter().take_while(|c| **c == ' ').count();
         match self.s.get(from) {
@@ -56,15 +48,13 @@ impl Parser {
             let (r, percent) = self.term()?;
             let r = if percent { v * r } else { r }; // "120 + 19%" adds 19 % of the 120
             let sum = if op == '+' { v + r } else { v - r };
-            // What is left of two numbers that cancel is what they were not exact by: "0.1 + 0.2 - 0.3" is 0.
-            // Whole numbers are exact, and so is what is left of them.
+            // Suppress floating-point cancellation noise only for inexact operands.
             let exact = v.fract() == 0.0 && r.fract() == 0.0;
             v = if !exact && sum.abs() < 1e-15 * v.abs().max(r.abs()) { 0.0 } else { sum };
         }
         Some(v)
     }
 
-    /// A product, and whether it is nothing but a percentage.
     fn term(&mut self) -> Option<(f64, bool)> {
         let (mut v, mut percent) = self.unary()?;
         loop {
@@ -87,7 +77,7 @@ impl Parser {
                 _ => 1,
             };
             let Some((r, _)) = self.unary() else {
-                self.i = at; // not a value after all: whatever is left decides
+                self.i = at;
                 if op == ' ' {
                     break;
                 }
@@ -114,7 +104,7 @@ impl Parser {
     fn signed(&mut self) -> Option<(f64, bool)> {
         match self.peek()? {
             '-' | '−' => {
-                self.i += 1; // a sign, not an operator: "-5" alone is no calculation
+                self.i += 1;
                 let (v, percent) = self.unary()?;
                 return Some((-v, percent));
             }
@@ -136,17 +126,16 @@ impl Parser {
         Some((base.powf(self.unary()?.0), false)) // right-associative
     }
 
-    /// A value and what may follow it directly: `!`, `%`, `°`, `²`.
     fn postfix(&mut self) -> Option<(f64, bool)> {
         let (mut v, mut percent) = (self.atom()?, false);
         loop {
             v = match self.peek() {
-                Some('!') if v >= 0.0 && v <= 170.0 && v.fract() == 0.0 => (1..=v as u64).map(|n| n as f64).product(),
-                // Degrees, as an angle is given in them. Before "C" and "F" the sign is part of a unit.
+                Some('!') if (0.0..=170.0).contains(&v) && v.fract() == 0.0 => (1..=v as u64).map(|n| n as f64).product(),
+                // A degree sign before C or F belongs to the unit.
                 Some('°') if !matches!(self.word_at(self.i + 1).as_str(), "c" | "f") => v.to_radians(),
                 Some('²') => v * v,
                 Some('³') => v * v * v,
-                // Between two values `%` is the remainder: "7 % 4".
+                // Between values, % means remainder.
                 Some('%') if !self.value_ahead(self.i + 1) => {
                     percent = true;
                     v / 100.0
@@ -180,7 +169,6 @@ impl Parser {
                     "e" => return Some(E),
                     _ => {}
                 }
-                // A function: its arguments in parentheses, separated by `;` or by `, `.
                 (self.peek()? == '(').then(|| self.i += 1)?;
                 self.listed += 1;
                 let mut arguments = vec![self.expr()?];
@@ -192,7 +180,6 @@ impl Parser {
                 (self.peek()? == ')').then(|| self.i += 1)?;
                 self.ops += 1;
                 let x = arguments[0];
-                // π is not exactly π, so the sine of it is not exactly 0: what is as small as that difference is 0.
                 let round = |y: f64| if y.abs() < 4e-16 * x.abs().max(1.0) { 0.0 } else { y };
                 Some(match (word.as_str(), arguments.len()) {
                     ("sqrt" | "wurzel", 1) => x.sqrt(),
@@ -221,7 +208,6 @@ impl Parser {
         }
     }
 
-    /// A number: "1.5", "1,5", "1.000.000", "1,000.50", "2.5e-3", "0xff", "0b1010".
     fn number(&mut self) -> Option<f64> {
         let radix = match (self.s[self.i], self.s.get(self.i + 1)) {
             ('0', Some('x')) => 16,
@@ -234,7 +220,6 @@ impl Parser {
             return u64::from_str_radix(&digits, radix).ok().map(|v| v as f64);
         }
         let (start, mut end) = (self.i, self.i);
-        // A point or comma belongs to the number only between two digits, so "max(1, 5)" has two arguments.
         while let Some(c) = self.s.get(end) {
             let digit = |at: usize| self.s.get(at).is_some_and(char::is_ascii_digit);
             if !(c.is_ascii_digit() || matches!(c, '.' | ',') && end >= self.plain && digit(end + 1) && (end == start || digit(end - 1))) {
@@ -245,7 +230,6 @@ impl Parser {
         let run: String = self.s[start..end].iter().collect();
         let (mut text, taken, plain) = written(&run, self.english, self.english && self.listed > 0);
         (self.i, self.plain) = (start + taken, self.plain.max(start + plain));
-        // "1e6", "2.5e-3": an exponent, if digits follow. Otherwise the `e` is Euler's number.
         let signed = matches!(self.s.get(self.i + 1), Some('+' | '-')) as usize;
         if self.s.get(self.i) == Some(&'e') && self.s.get(self.i + 1 + signed).is_some_and(char::is_ascii_digit) {
             let exponent: String = self.s[self.i..].iter().enumerate().take_while(|(at, c)| *at <= signed || c.is_ascii_digit()).map(|(_, c)| *c).collect();
@@ -256,23 +240,14 @@ impl Parser {
     }
 }
 
-/// What a run of digits with points and commas between them says, as a number is written here
-/// ("1.000,50" is "1000.50"), and how much of the run that number is. Of two kinds of marks the
-/// last one is the decimal one, and a mark that repeats groups thousands: one to three digits,
-/// then three at a time. A single mark is the decimal one, except, written the English way, a
-/// comma that groups thousands; and `listed`, among the arguments of a function written the
-/// English way, any other comma is what separates them: "max(10,20)". What is no number that
-/// way ends at a comma: "3.14159,2" is 3.14159 and then 2, and "1,2.5" is 1 and then 2.5,
-/// as the arguments of a function are. And where one mark repeats without grouping
-/// thousands, as in "max(1,5,3)", it is no part of any number: the third thing told is how
-/// much of the run that goes for.
+// Return the value, consumed length and end of any run with invalid grouping.
+// The last separator in mixed notation is decimal. In English argument lists,
+// commas separate arguments unless they group thousands.
 fn written(run: &str, english: bool, listed: bool) -> (String, usize, usize) {
     let grouped = |text: &str, mark: char| {
         let mut groups = text.split(mark);
         groups.next().is_some_and(|first| (1..=3).contains(&first.len())) && groups.all(|group| group.len() == 3)
     };
-    // The decimal mark of a run, if it has one, and whether the run is a number at all.
-    // Only digits, points and commas are in a run, so a byte is a character.
     let judged = |run: &str| {
         let (points, commas) = (run.matches('.').count(), run.matches(',').count());
         let last = run.rfind(['.', ',']).map(|at| (at, run.as_bytes()[at] as char));
@@ -284,7 +259,6 @@ fn written(run: &str, english: bool, listed: bool) -> (String, usize, usize) {
             (0, 1, _) => (Some(','), true),
             (0, _, _) => (None, grouped(run, ',')),
             (_, 0, _) => (None, grouped(run, '.')),
-            // Nobody who writes "1,000.5" writes a comma after the point: "2.567,2" is two numbers there.
             (_, _, Some((_, ','))) if english => (None, false),
             (_, _, Some((at, decimal))) => (Some(decimal), run.matches(decimal).count() == 1 && grouped(&run[..at], if decimal == '.' { ',' } else { '.' })),
         }
@@ -301,16 +275,13 @@ fn written(run: &str, english: bool, listed: bool) -> (String, usize, usize) {
         if !both(run) {
             return (run[..first].to_string(), first, run.len());
         }
-        // Of two kinds of marks, a comma is between two numbers then: the one after the longest
-        // number written with both, "1,000.5" in "1,000.5,2", or else the first comma.
         let commas = run.match_indices(',').map(|(at, _)| at);
         let whole = commas.clone().rev().find(|at| both(&run[..*at]) && judged(&run[..*at]).1);
         run = &run[..whole.or(commas.clone().next()).unwrap_or(first)];
     }
 }
 
-/// Units by what they measure: every spelling, and how many of the first unit of its group one is.
-/// The first spelling is the one shown.
+// Each unit lists its aliases and scale. The first alias is displayed.
 #[rustfmt::skip]
 const UNITS: [(u8, &[&str], f64); 63] = [
     (0, &["m", "meter", "metre", "meters"], 1.0), (0, &["mm"], 0.001), (0, &["cm"], 0.01), (0, &["km"], 1000.0),
@@ -333,7 +304,6 @@ const UNITS: [(u8, &[&str], f64); 63] = [
     (9, &["W", "w", "watt"], 1.0), (9, &["kW", "kw"], 1e3), (9, &["PS", "ps"], 735.49875), (9, &["hp"], 745.699_871_582_270_2),
 ];
 
-/// What a temperature in a unit lies above absolute zero at its own zero, in that unit: 0 °C is 273.15 degrees up.
 fn zero(unit: &str) -> f64 {
     match unit {
         "°C" => 273.15,
@@ -347,7 +317,6 @@ fn unit(name: &str, group: Option<u8>) -> Option<(u8, &'static str, f64)> {
     Some((known.0, known.1[0], known.2))
 }
 
-/// "5 km in mi", "(3+4) ft to m", "255 in hex": `left` in the unit or number system `target`.
 fn convert(left: &str, target: &str, english: bool) -> Option<String> {
     let mut p = Parser::new(left, english);
     let v = p.expr().filter(|v| v.is_finite())?;
@@ -358,36 +327,30 @@ fn convert(left: &str, target: &str, english: bool) -> Option<String> {
         ("hex", Some(v)) => return Some(format!("0x{v:X}")),
         ("bin" | "binary" | "binär", Some(v)) => return Some(format!("0b{v:b}")),
         ("oct", Some(v)) => return Some(format!("0o{v:o}")),
-        ("dec", Some(v)) if p.ops == 0 && left.trim().starts_with('0') => return Some(v.to_string()), // "0xff in dec"
+        ("dec", Some(v)) if p.ops == 0 && left.trim().starts_with('0') => return Some(v.to_string()),
         _ => {}
     }
-    // The same spelling can be two units ("w" is watts and weeks): the pair has to measure the same thing.
+    // Ambiguous units (e.g. watts and weeks) must match the target dimension.
     let (to, from) = UNITS.iter().filter(|known| known.1.contains(&target)).find_map(|known| Some(((known.0, known.1[0], known.2), unit(from.trim(), Some(known.0))?)))?;
     let base = (v + zero(from.1)) * from.2;
     Some(format!("{} {}", shown(base / to.2 - zero(to.1), 6), to.1))
 }
 
-/// `v` with at most `digits` decimals, and never more digits than a number can hold: no
-/// "0.30000000000000004". A small one has more decimals, so that six of its digits are left
-/// that say something: "0.000000621371", not "0.000001".
 fn shown(v: f64, digits: usize) -> String {
     let trimmed = |text: &str| if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() };
     if v != 0.0 && (v.abs() >= 1e15 || v.abs() < 1e-9) {
         if v.fract() == 0.0 && v.abs() < 9e15 {
-            return format!("{v:.0}"); // a whole number that is still exact to the last digit
+            return format!("{v:.0}");
         }
         let text = format!("{v:.*e}", (digits + 4).min(14));
         return text.split_once('e').map_or(text.clone(), |(digits, exponent)| format!("{}e{exponent}", trimmed(digits)));
     }
-    let size = if v == 0.0 { 0 } else { v.abs().log10().floor() as i32 }; // 0 for 1 to 9, -3 for 0.001
+    let size = if v == 0.0 { 0 } else { v.abs().log10().floor() as i32 };
     let decimals = if size < 0 { digits.max(5 + -size as usize) } else { digits.min((14 - size).max(0) as usize) };
     let text = trimmed(&format!("{v:.decimals$}"));
     if text == "-0" { "0".into() } else { text }
 }
 
-/// What `s` comes to, if it is a calculation or a conversion. A lone number or word is neither.
-/// `english` says how its numbers are written: with a comma for thousands, "1,000", where
-/// other languages take a single comma for the decimal one. "1,5" is one and a half in both.
 pub fn eval(s: &str, english: bool) -> Option<String> {
     let text = s.trim().to_lowercase();
     for word in [" in ", " to ", " as ", " -> ", " → ", " nach ", " zu ", " en ", " a "] {
@@ -405,7 +368,6 @@ pub fn eval(s: &str, english: bool) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    /// As every language but English writes numbers.
     fn eval(text: &str) -> Option<String> {
         super::eval(text, false)
     }
@@ -449,7 +411,6 @@ mod tests {
             ("15 % von 200", "30"),
             ("50%", "0.5"),
             ("3²", "9"),
-            // Nothing is left of what cancels, or of what is as small as π is inexact.
             ("0.1+0.2-0.3", "0"),
             ("sqrt(2)^2-2", "0"),
             ("sin(pi)", "0"),
@@ -457,20 +418,17 @@ mod tests {
             ("tan(pi)", "0"),
             ("1e-20*2", "2e-20"),
             ("1.15*100-115", "0"),
-            // What is left of numbers that are exact is left.
             ("100000000000001-100000000000000", "1"),
             ("99999999999999.5-99999999999999", "0.5"),
             ("1700000000000000-1699999999999990", "10"),
             ("1e14+1-1e14", "1"),
             ("9007199254740992-9007199254740991", "1"),
             ("1000000.5-1000000.25", "0.25"),
-            // No more digits than a number holds.
             ("1000000.1+0.2", "1000000.3"),
             ("1e9+0.1", "1000000000.1"),
             ("2e9/3", "666666666.666667"),
             ("2^70", "1.18059162071741e21"),
             ("1/30000000", "0.0000000333333"),
-            // Arguments without a space after the comma, where they can be told from one number.
             ("max(1,5,3)", "5"),
             ("min(4,2,8)", "2"),
             ("round(3.14159,2)", "3.14"),
@@ -483,16 +441,13 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(eval(input).as_deref(), Some(want), "{input}");
         }
-        // A comma before three digits: thousands in English, a decimal comma elsewhere.
         for (input, english, other) in [("1,000+1", "1001", "2"), ("2,500*2", "5000", "5"), ("12,345+0", "12345", "12.345"), ("1,5*2", "3", "3"), ("0,500*2", "1", "1"), ("1,000,000+1", "1000001", "1000001")] {
             assert_eq!((super::eval(input, true).as_deref(), eval(input).as_deref()), (Some(english), Some(other)), "{input}");
         }
-        // Between the arguments of a function a comma separates them in English, unless it groups thousands.
         for (input, english, other) in [("max(10,20)", "20", "10.2"), ("max(1,000, 5)", "1000", "5"), ("round(2.567,2)", "2.57", "2567"), ("min(1,5) + 1,5", "2.5", "3"), ("max(1,2.5)", "2.5", "2.5"), ("max(1,2,3.5)", "3.5", "3.5"), ("max(1,2.5,3)", "3", "3"), ("min(10,20,30.5)", "10", "10"), ("max(1.5,2.5)", "2.5", "2.5"), ("max(1,000.5,2)", "1000.5", "1000.5"), ("max(1.000,5,3)", "5", "1000.5")] {
             assert_eq!((super::eval(input, true).as_deref(), eval(input).as_deref()), (Some(english), Some(other)), "{input}");
         }
         assert_eq!((super::eval("1.000,5+1", true), eval("1.000,5+1").as_deref()), (None, Some("1001.5")));
-        // Deeper than anybody writes: no calculation, and no crash either.
         assert_eq!(eval(&format!("{}1{}+1", "(".repeat(150), ")".repeat(150))).as_deref(), Some("2"));
         assert_eq!(eval(&format!("{}1+1", "(".repeat(100_000))), None);
         assert_eq!(eval(&format!("{}1+1", "-".repeat(100_000))), None);
@@ -522,7 +477,6 @@ mod tests {
             ("20 °c in k", "293.15 K"),
             ("100 hp in kw", "74.569987 kW"),
             ("100 ps in kw", "73.549875 kW"),
-            // Small results keep digits that say something.
             ("1 b in gb", "0.000000001 GB"),
             ("1 mm in mi", "0.000000621371 mi"),
             ("1 ms in d", "0.0000000115741 d"),

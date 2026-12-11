@@ -1,24 +1,15 @@
 #!/bin/sh
-# Builds Vela.app next to this script, or in the folder named: ./bundle.sh /Applications
-# installs it, replacing the one that is there.
-#   VELA_FEATURES=updates   builds it as a release is built: looking for newer versions of itself
-#   VELA_UNIVERSAL=1        builds it for Intel as well as for Apple Silicon (needs both targets:
-#                           rustup target add aarch64-apple-darwin x86_64-apple-darwin)
-#   VELA_SIGN="..."         signs it with that certificate (see below)
+# ./bundle.sh [destination] replaces Vela.app. VELA_FEATURES=updates enables the updater.
+# VELA_UNIVERSAL=1 requires both Darwin targets. VELA_SIGN overrides the signing identity.
 set -e
-# Where to, found before leaving the folder that a path like "." is meant from.
 to="$(cd "${1:-$(dirname "$0")}" && pwd)"
 cd "$(dirname "$0")"
-# The version is said once, in Cargo.toml.
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-# Put together and signed where nothing else touches it: a synced folder (Desktop, iCloud) hangs
-# attributes on files as they appear, and signing refuses a bundle that has any.
+# Build outside synced folders to avoid extended attributes that break signing.
 work="$(mktemp -d)"
 app="$work/Vela.app"
 mkdir -p "$app/Contents/MacOS"
 if [ -n "$VELA_UNIVERSAL" ]; then
-	# One file with a part for each kind of Mac. A Mac runs its own part and never reads the
-	# other: measured, Vela starts and answers exactly as fast as built for that Mac alone.
 	for target in aarch64-apple-darwin x86_64-apple-darwin; do
 		cargo build --release --locked --target "$target" ${VELA_FEATURES:+--features "$VELA_FEATURES"}
 	done
@@ -28,7 +19,6 @@ else
 	cp target/release/vela "$app/Contents/MacOS/vela"
 fi
 
-# The icon, which Vela draws itself, in every size macOS asks for.
 mkdir -p "$app/Contents/Resources"
 icons="$work/Vela.iconset"
 mkdir "$icons"
@@ -61,17 +51,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# macOS ties the permissions it gives (Accessibility, Full Disk Access, folders) to who signed
-# the app, and keeps one set of them per name (com.siebels.vela). Signed with two certificates,
-# Vela is two apps of that one name to it, and each loses what the other was given: a build
-# signed "Apple Development" put in the place of a release, which is signed "Developer ID
-# Application" (see release.sh), or run beside it. So every build is signed as a release is, if
-# the keychain has what that takes: with the certificate named in VELA_SIGN, or else the first
-# "Developer ID Application" one, or else the first "Apple Development" one. Signed for this Mac
-# only ("-"), every build is a new app to macOS and has to be allowed again.
-# Apple notarizes only what runs hardened and carries a timestamp of Apple's. Hardened, Vela has
-# to be entitled to the commands it has osascript send. The timestamp takes a connection: without
-# one the build is signed all the same, since it is the same app to macOS either way.
+# Reuse the release identity so macOS retains permissions across builds.
 xattr -cr "$app"
 certificate() {
 	security find-identity -v -p codesigning 2>/dev/null | sed -n "s/.*\"\($1: [^\"]*\)\".*/\1/p" | head -1
@@ -87,8 +67,6 @@ if [ -n "$identity" ] && { codesign --force "$@" --sign "$identity" "$app" 2>/de
 else
 	codesign --force --sign - "$app" && echo "Signed for this Mac only: macOS will ask for Vela's permissions again" || echo "Vela.app is not signed: macOS will not remember its permissions"
 fi
-# Said while the Vela that is there still is: whether macOS takes this one for the same app,
-# which is whether it meets what the signature of that one stands for.
 if [ -d "$to/Vela.app" ]; then
 	was="$(codesign -d -r- "$to/Vela.app" 2>/dev/null | sed -n 's/^designated => //p')"
 	[ -z "$was" ] || codesign --verify -R="$was" "$app" 2>/dev/null || echo "Not signed as the Vela it replaces: macOS will ask for its permissions again"
