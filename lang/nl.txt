@@ -3,6 +3,7 @@ Command = Commando
 Calculator = Rekenmachine
 No results = Geen resultaten
 Open = Open
+Open in Browser = Openen in browser
 Run = Voer uit
 Copy = Kopieer
 Show in Finder = Toon in Finder

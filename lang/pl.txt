@@ -3,6 +3,7 @@ Command = Polecenie
 Calculator = Kalkulator
 No results = Brak wyników
 Open = Otwórz
+Open in Browser = Otwórz w przeglądarce
 Run = Uruchom
 Copy = Kopiuj
 Show in Finder = Pokaż w Finderze

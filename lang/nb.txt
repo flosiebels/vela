@@ -3,6 +3,7 @@ Command = Kommando
 Calculator = Kalkulator
 No results = Ingen resultater
 Open = Åpne
+Open in Browser = Åpne i nettleser
 Run = Kjør
 Copy = Kopier
 Show in Finder = Vis i Finder

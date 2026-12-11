@@ -96,7 +96,7 @@ pub struct Launcher {
     recalled: usize,
     hits: Vec<Hit>,
     good: usize,
-    calc: Option<String>,
+    answer: Option<Row>,
     notice: bool,
     update: State,
     arrived: bool,
@@ -122,11 +122,13 @@ pub struct Launcher {
     accent: Hsla,
 }
 
+#[derive(Clone)]
 enum Row {
     Update,
     Updated,
     Access,
-    Calc,
+    Calc(SharedString),
+    Link(SharedString),
     Entry(usize),
     File(usize),
     Clip(usize),
@@ -164,6 +166,48 @@ const LONGEST: usize = 1000;
 
 fn typed(text: &str) -> String {
     text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
+}
+
+fn web_link(query: &str) -> Option<url::Url> {
+    let text = query.trim();
+    let explicit = text.split_once("://").filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"));
+    let rest = explicit.map_or(text, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') || authority.ends_with(':') || text.contains('\\') || text.contains(char::is_whitespace) {
+        return None;
+    }
+    let url = if explicit.is_some() {
+        url::Url::parse(text).ok()?
+    } else {
+        let host = authority.split(':').next()?;
+        let (_, suffix) = host.rsplit_once('.')?;
+        // URL parsers also accept decimals like 1.5 as IPs.
+        if host.parse::<std::net::Ipv4Addr>().is_err() && (suffix.len() < 2 || !suffix.chars().all(char::is_alphabetic)) {
+            return None;
+        }
+        // Keep ordinary filenames in file search. An explicit scheme or path disambiguates them.
+        if text == host && files::common_extension(&suffix.to_lowercase()) {
+            return None;
+        }
+        url::Url::parse(&format!("https://{text}")).ok()?
+    };
+    if let Some(domain) = url.domain() {
+        let invalid = |label: &str| {
+            label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') || !label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        };
+        if domain.split('.').any(invalid) {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+fn answer(query: &str) -> Option<Row> {
+    let english = lang::code() == "en";
+    if let Some(result) = calc::eval(query, english) {
+        return Some(Row::Calc(if english { result } else { result.replace('.', ",") }.into()));
+    }
+    web_link(query).map(|url| Row::Link(String::from(url).into()))
 }
 
 impl Launcher {
@@ -213,7 +257,7 @@ impl Launcher {
             recalled: 0,
             hits: Vec::new(),
             good: 0,
-            calc: None,
+            answer: None,
             notice: false,
             update: State::Idle,
             arrived: false,
@@ -291,7 +335,7 @@ impl Launcher {
         if row < self.notices() {
             return Some(self.first().filter(|_| row == 0).unwrap_or(Row::Access));
         }
-        let Some(row) = row.checked_sub(self.above()) else { return Some(Row::Calc) };
+        let Some(row) = row.checked_sub(self.above()) else { return self.answer.clone() };
         // Files fall between strong and weak matches.
         let hit = |at: usize| self.hits.get(at).map(|hit| Row::Entry(hit.entry as usize));
         match row.checked_sub(self.good) {
@@ -310,7 +354,7 @@ impl Launcher {
     }
 
     fn above(&self) -> usize {
-        self.notices() + self.calc.is_some() as usize
+        self.notices() + self.answer.is_some() as usize
     }
 
     // Skip notices on Return unless there are no results.
@@ -390,8 +434,7 @@ impl Launcher {
             Mode::Search => {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
                 self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
-                let english = lang::code() == "en";
-                self.calc = calc::eval(&self.query, english).map(|result| if english { result } else { result.replace('.', ",") });
+                self.answer = answer(&self.query);
                 self.clips.clear();
                 // Keep matching files visible while Spotlight catches up.
                 self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));
@@ -402,7 +445,7 @@ impl Launcher {
             Mode::Clipboard => {
                 self.hits.clear();
                 self.files.clear();
-                (self.calc, self.pending, self.good) = (None, false, 0);
+                (self.answer, self.pending, self.good) = (None, false, 0);
                 let matches = |clip: &clipboard::Clip| {
                     let start: String = clip.text.chars().take(2000).flat_map(char::to_lowercase).collect();
                     words.iter().all(|word| start.contains(word))
@@ -578,8 +621,9 @@ impl Launcher {
             Some(Row::Update) if real => return self.upgrade(cx),
             Some(Row::Updated) if real => update::open_notes(update::VERSION),
             Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
-            Some(Row::Update | Row::Updated | Row::Access) => {}
-            Some(Row::Calc) => clipboard::copy(self.calc.as_deref().unwrap_or_default()),
+            Some(Row::Link(url)) if real => cx.open_url(&url),
+            Some(Row::Update | Row::Updated | Row::Access | Row::Link(_)) => {}
+            Some(Row::Calc(result)) => clipboard::copy(&result),
             Some(Row::Clip(at)) => {
                 clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
                 if access::allowed(access::KEYS) {
@@ -915,7 +959,9 @@ impl Launcher {
                 (t("Update available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
             }
             Some(Row::Updated) => (t("Vela was updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
-            _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
+            Some(Row::Calc(result)) => (format!("= {result}").into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
+            Some(Row::Link(url)) => (url, t("Open in Browser").into(), self.art("link", || art::tile("globe", 0x0a84ff, ICON as f64))),
+            None => return div(),
         };
         div()
             .absolute()
@@ -935,7 +981,8 @@ impl Launcher {
     fn footer(&mut self, colors: &Palette) -> Div {
         let (action, finder) = match self.row(self.sel) {
             Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("Paste"), false),
-            Some(Row::Calc | Row::Clip(_)) => (t("Copy"), false),
+            Some(Row::Calc(_) | Row::Clip(_)) => (t("Copy"), false),
+            Some(Row::Link(_)) => (t("Open"), false),
             Some(Row::File(_)) => (t("Open"), true),
             Some(Row::Entry(i)) => match self.index.entries[i].kind {
                 Kind::App(_) | Kind::File(_) => (t("Open"), true),
@@ -1432,6 +1479,33 @@ pub fn theme() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_links() {
+        for (query, expected) in [
+            (" youtube.com ", "https://youtube.com/"),
+            ("www.youtube.com/watch?v=AbC&t=42#clip", "https://www.youtube.com/watch?v=AbC&t=42#clip"),
+            ("HTTP://Example.org:8080/Path", "http://example.org:8080/Path"),
+            ("https://example.com/report.pdf", "https://example.com/report.pdf"),
+            ("https://example.md", "https://example.md/"),
+            ("127.0.0.1:8080", "https://127.0.0.1:8080/"),
+            ("bücher.de", "https://xn--bcher-kva.de/"),
+        ] {
+            assert!(matches!(answer(query), Some(Row::Link(url)) if url.as_str() == expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn keep_non_links_in_search() {
+        for query in [
+            "youtube", "find youtube.com", "user@example.com", "report.PDF", "main.rs", "/tmp/file.com", "1.5", "1.2.3",
+            "https://", "ftp://example.com", "file:///tmp/test", "javascript:alert(1)", "https://example.com@other.com",
+            "bad..com", "-bad.com", "example.com:99999", "example.com\\file",
+        ] {
+            assert!(web_link(query).is_none(), "{query}");
+        }
+        assert!(matches!(answer("1.5*2"), Some(Row::Calc(_))));
+    }
 
     #[test]
     fn locking_in() {
