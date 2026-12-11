@@ -641,7 +641,7 @@ impl Launcher {
         self.enter(Mode::Search, cx);
     }
 
-    /// Runs the selected row, then gets out of the way.
+    /// Runs the selected row.
     fn activate(&mut self, cx: &mut Context<Self>) {
         // A window shown nowhere, for a test or a picture, learns from a key press but opens and runs nothing.
         let real = !native::UNSEEN.load(Ordering::Relaxed);
@@ -676,7 +676,17 @@ impl Launcher {
             Some(Row::Entry(i)) => {
                 self.index.used(i, &self.query);
                 match &self.index.entries[i].kind {
-                    Kind::App(path) | Kind::File(path) => open(path),
+                    Kind::App(path) if real => {
+                        let path = path.clone();
+                        let threads = cx.background_executor().clone();
+                        return later(cx, move || {
+                            hide();
+                            // Resolving bundle symlinks can involve a slow volume.
+                            threads.spawn(async move { objc2::rc::autoreleasepool(|_| native::open_app(&path)) }).detach();
+                        });
+                    }
+                    Kind::App(_) => {}
+                    Kind::File(path) => open(path),
                     Kind::Pane { id, .. } => {
                         let page = NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:{id}")));
                         page.filter(|_| real).map(|page| NSWorkspace::sharedWorkspace().openURL(&page));
