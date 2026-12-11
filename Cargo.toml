@@ -15,6 +15,7 @@ gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
 unicode-segmentation = "1"
+url = "2"
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSArray", "NSDictionary", "NSFileManager", "NSGeometry", "NSLocale", "NSObject",

@@ -3,6 +3,7 @@ Command = Komento
 Calculator = Laskin
 No results = Ei tuloksia
 Open = Avaa
+Open in Browser = Avaa selaimessa
 Run = Suorita
 Copy = Kopioi
 Show in Finder = Näytä Finderissa

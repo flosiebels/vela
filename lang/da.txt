@@ -3,6 +3,7 @@ Command = Kommando
 Calculator = Lommeregner
 No results = Ingen resultater
 Open = Åbn
+Open in Browser = Åbn i browser
 Run = Kør
 Copy = Kopier
 Show in Finder = Vis i Finder

@@ -74,6 +74,10 @@ fn number(search: *mut c_void, name: *const c_void, index: isize) -> Option<f64>
 const DOCUMENTS: &[&str] = &["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "txt", "md", "rtf", "csv", "odt", "ods", "odp"];
 const MEDIA: &[&str] = &["png", "jpg", "jpeg", "heic", "gif", "webp", "svg", "tiff", "psd", "ai", "fig", "sketch", "mov", "mp4", "mp3", "m4a", "wav", "zip", "dmg", "epub", "html"];
 
+pub fn common_extension(extension: &str) -> bool {
+    DOCUMENTS.contains(&extension) || MEDIA.contains(&extension) || matches!(extension, "rs" | "toml" | "js" | "ts" | "py" | "json" | "css" | "log" | "plist")
+}
+
 struct Facts<'a> {
     name: &'a str,
     folder: bool,
