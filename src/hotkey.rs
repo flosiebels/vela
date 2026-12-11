@@ -1,10 +1,4 @@
-//! The global hotkeys: one opens the launcher, one the clipboard history, and one for each
-//! window control that was given one. They go
-//! through Carbon, which needs no Accessibility permission and never sees any
-//! other key the user presses.
-//!
-//! A hotkey is written as modifiers and one key joined by `+`: `alt+space`,
-//! `cmd+shift+k`, or with a raw key code, `ctrl+#49`.
+//! Carbon shortcuts use modifier+key, e.g. alt+space or ctrl+#49.
 
 use crate::lang::t;
 use std::ffi::c_void;
@@ -38,18 +32,14 @@ unsafe extern "C" {
     fn LMGetKbdType() -> u8;
     #[allow(clippy::too_many_arguments)]
     fn UCKeyTranslate(layout: *const u8, code: u16, action: u16, modifiers: u32, keyboard: u32, options: u32, dead: *mut u32, capacity: usize, length: *mut usize, text: *mut u16) -> i32;
-    fn CFRelease(object: *mut c_void);
 }
 
-/// (name in a hotkey, symbol shown, Carbon modifier bit, AppKit modifier flag)
+// Name, label, Carbon bit, AppKit flag.
 const MODIFIERS: [(&str, &str, u32, usize); 4] =
     [("ctrl", "⌃", 0x1000, 1 << 18), ("alt", "⌥", 0x800, 1 << 19), ("shift", "⇧", 0x200, 1 << 17), ("cmd", "⌘", 0x100, 1 << 20)];
 
-/// ANSI virtual key codes: a key's position in this string is its code.
 const KEYS: &[u8] = b"asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.";
 
-/// Keys with a name of their own: (key code, name in a hotkey, what is shown).
-/// The function keys come last, from `ALONE` on.
 const NAMED: [(u32, &str, &str); 36] = [
     (49, "space", ""),
     (36, "return", "↩"),
@@ -89,15 +79,13 @@ const NAMED: [(u32, &str, &str); 36] = [
     (90, "f20", "F20"),
 ];
 
-/// Where in `NAMED` the keys begin that can be a hotkey without a modifier.
 const ALONE: usize = 16;
 
-/// The hotkeys Vela listens for: what `set` and `clear` take as `slot`.
 pub const LAUNCHER: usize = 0;
 pub const CLIPBOARD: usize = 1;
-pub const WINDOWS: usize = 2; // the first of the window controls; the others follow in the order of `windows::CONTROLS`
+pub const WINDOWS: usize = 2;
 
-const SLOTS: usize = WINDOWS + crate::windows::CONTROLS.len();
+pub const SLOTS: usize = WINDOWS + crate::windows::CONTROLS.len();
 
 static REGISTERED: [AtomicPtr<c_void>; SLOTS] = [const { AtomicPtr::new(std::ptr::null_mut()) }; SLOTS];
 static HANDLING: AtomicBool = AtomicBool::new(false);
@@ -114,34 +102,25 @@ extern "C" fn pressed(_: *mut c_void, event: *mut c_void, _: *mut c_void) -> i32
     0
 }
 
-/// The hotkey the settings have for `slot`; empty if it has none.
 pub fn chosen(slot: usize) -> String {
-    let config = crate::config::get();
-    match slot {
-        LAUNCHER => config.hotkey.clone(),
-        CLIPBOARD => config.clipboard_hotkey.clone(),
-        slot => config.window_hotkeys.get(slot - WINDOWS).cloned().unwrap_or_default(),
-    }
+    crate::config::get().hotkeys.get(slot).cloned().unwrap_or_default()
 }
 
-/// Listens for the hotkey the settings have for `slot`. False if the system refuses it;
-/// a slot without a hotkey listens for nothing, and that is as it should be.
 pub fn listen(slot: usize) -> bool {
     let hotkey = chosen(slot);
     if hotkey.is_empty() {
         clear(slot);
+        return true;
     }
-    hotkey.is_empty() || set(slot, &hotkey)
+    set(slot, &hotkey)
 }
 
-/// Listens for the hotkeys of the window controls, or stops listening for them.
 pub fn windows(on: bool) {
     for slot in WINDOWS..SLOTS {
-        if on { listen(slot); } else { clear(slot) } // doing without one that another app has
+        if on { listen(slot); } else { clear(slot) }
     }
 }
 
-/// Parses a hotkey into a Carbon (key code, modifiers) pair.
 pub fn parse(hotkey: &str) -> Option<(u32, u32)> {
     let (mut code, mut modifiers) = (None, 0);
     for part in hotkey.trim().to_lowercase().split('+').map(str::trim) {
@@ -165,11 +144,9 @@ pub fn parse(hotkey: &str) -> Option<(u32, u32)> {
             return None;
         }
     }
-    // A key alone would be taken away from every other app, unless it is a function key.
     code.filter(|code| modifiers & !0x200 != 0 || NAMED[ALONE..].iter().any(|named| named.0 == *code)).map(|code| (code, modifiers))
 }
 
-/// The hotkey for a key press as AppKit reports it, if it can be one.
 pub fn from_event(code: u16, flags: usize) -> Option<String> {
     let mut hotkey: String = MODIFIERS.iter().filter(|modifier| flags & modifier.3 != 0).map(|modifier| format!("{}+", modifier.0)).collect();
     match NAMED.iter().find(|named| named.0 == code as u32) {
@@ -179,7 +156,6 @@ pub fn from_event(code: u16, flags: usize) -> Option<String> {
     parse(&hotkey).map(|_| hotkey)
 }
 
-/// How a hotkey is shown to the user: "⌥ Space", "⌃⇧K".
 pub fn label(hotkey: &str) -> String {
     let Some((code, modifiers)) = parse(hotkey) else { return hotkey.to_string() };
     let mut label: String = MODIFIERS.iter().filter(|modifier| modifiers & modifier.2 != 0).map(|modifier| modifier.1).collect();
@@ -187,7 +163,6 @@ pub fn label(hotkey: &str) -> String {
         Some((49, ..)) => label.push_str(&format!(" {}", t("Space"))),
         Some(named) => label.push_str(named.2),
         None => {
-            // A key that types nothing that can be shown, as those of the number pad's edge, is shown by its number.
             let typed = typed(code as u16, false).to_uppercase();
             label.push_str(&if typed.trim().is_empty() || typed.chars().any(char::is_control) { format!("#{code}") } else { typed });
         }
@@ -195,14 +170,11 @@ pub fn label(hotkey: &str) -> String {
     label
 }
 
-/// Whether a slot other than `slot` has `hotkey` already, listened for or not: a section of
-/// the settings that is switched off keeps its hotkeys for when it is switched on again.
 pub fn taken(slot: usize, hotkey: &str) -> bool {
     let wanted = parse(hotkey);
-    wanted.is_some() && (0..SLOTS).any(|other| other != slot && parse(&chosen(other)) == wanted)
+    wanted.is_some() && crate::config::get().hotkeys.iter().enumerate().any(|(other, key)| other != slot && parse(key) == wanted)
 }
 
-/// What the key with `code` types on the current keyboard layout, alone or with Shift.
 pub fn typed(code: u16, shift: bool) -> String {
     let (mut text, mut length, mut dead) = ([0u16; 4], 0, 0);
     // SAFETY: the layout data belongs to the input source, which is released after its last use;
@@ -216,12 +188,11 @@ pub fn typed(code: u16, shift: bool) -> String {
         if !layout.is_null() {
             UCKeyTranslate(CFDataGetBytePtr(layout), code, 0, if shift { 2 } else { 0 }, LMGetKbdType() as u32, 1, &mut dead, text.len(), &mut length, text.as_mut_ptr());
         }
-        CFRelease(source);
+        crate::CFRelease(source);
     }
     String::from_utf16_lossy(&text[..length.min(4)])
 }
 
-/// Stops listening for the hotkey in `slot`.
 pub fn clear(slot: usize) {
     let registered = REGISTERED[slot].swap(std::ptr::null_mut(), Ordering::Relaxed);
     if !registered.is_null() {
@@ -230,8 +201,6 @@ pub fn clear(slot: usize) {
     }
 }
 
-/// Makes `hotkey` the one for `slot`. False if it cannot be parsed or the
-/// system refuses it; that slot has no hotkey then.
 pub fn set(slot: usize, hotkey: &str) -> bool {
     clear(slot);
     let Some((code, modifiers)) = parse(hotkey) else { return false };
@@ -260,19 +229,18 @@ mod tests {
         assert_eq!(parse(" Cmd + Shift + K "), Some((40, 0x300)));
         assert_eq!(parse("ctrl+#49"), Some((49, 0x1000)));
         assert_eq!(parse("f5"), Some((96, 0)));
-        assert_eq!(parse("k"), None); // a plain key
-        assert_eq!(parse("shift+k"), None); // still typing
+        assert_eq!(parse("k"), None);
+        assert_eq!(parse("shift+k"), None);
         assert_eq!(parse("cmd"), None);
         assert_eq!(parse("cmd+nonsense"), None);
         assert_eq!(parse("f13"), Some((105, 0)));
-        assert_eq!(parse("home"), None); // typing, like a letter
+        assert_eq!(parse("home"), None);
         assert_eq!(parse("cmd+home"), Some((115, 0x100)));
         assert_eq!(parse("ctrl+#115"), Some((115, 0x1000)));
     }
 
     #[test]
     fn names() {
-        // No key has two names, no name two keys, and the function keys are the ones that can stand alone.
         for (at, named) in NAMED.iter().enumerate() {
             assert!(NAMED[at + 1..].iter().all(|other| other.0 != named.0 && other.1 != named.1), "{}", named.1);
             assert_eq!(at >= ALONE, named.1.starts_with('f') && named.1[1..].parse::<u8>().is_ok(), "{}", named.1);

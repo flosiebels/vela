@@ -1,12 +1,4 @@
-//! What Vela learns from being used, so that it finds next time what was meant this
-//! time: how often and how recently each thing was opened, which result was picked
-//! for which typed text, which files were opened, and what was searched last. All of
-//! it is in one text file that never leaves this Mac and that "Clear history" deletes.
-//!
-//! Each fact is one number, a heat: the count of uses, each use worth half as much
-//! for every month since. It is stored as the logarithm of what the uses would add
-//! up to at a fixed date. That way no use needs its date kept, nothing has to be
-//! updated as time passes, and what is hotter today is still hotter next year.
+//! Heat is the log2 of usage at a fixed epoch. Decay needs no per-use timestamps or periodic writes.
 
 use crate::config;
 use std::collections::HashMap;
@@ -16,42 +8,38 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HALF_LIFE: f64 = 30.0 * 86_400.0; // seconds after which a use counts half
-const PICKS: usize = 2000; // typed texts with their result
-const FILES: usize = 300; // files opened through Vela
-const QUERIES: usize = 30; // searches that ↑ brings back
-const LONGEST: usize = 40; // bytes of typed text; nobody types more twice
+const HALF_LIFE: f64 = 30.0 * 86_400.0;
+const PICKS: usize = 2000;
+const FILES: usize = 300;
+const QUERIES: usize = 30;
+const LONGEST: usize = 40;
 
-/// The time, in half-lives since 2026 began.
+// Half-lives since the start of 2026.
 pub fn now() -> f64 {
     (SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64()) - 1_767_225_600.0) / HALF_LIFE
 }
 
-/// A heat after one more use at the time `now`.
 fn add(heat: f64, now: f64) -> f64 {
     let (low, high) = (heat.min(now), heat.max(now));
     high + (1.0 + 2f64.powf(low - high)).log2()
 }
 
-/// How many uses a heat still counts for at `now`: 1 for a single use just now,
-/// a half for one a month ago, 0 for what was never used.
 pub fn worth(heat: f64, now: f64) -> f64 {
     2f64.powf(heat - now)
 }
 
 #[derive(Default)]
 pub struct Learned {
-    file: Option<PathBuf>,                 // where all this is kept; nowhere while testing
-    pub off: bool,                         // the user wants nothing remembered
-    pub used: HashMap<String, f64>,        // app path, command name or pane id -> heat
-    pub files: HashMap<String, f64>,       // path of a file opened through Vela -> heat
-    pub kinds: HashMap<String, f64>,       // extension of such a file, in lowercase -> heat
+    file: Option<PathBuf>,
+    pub off: bool,
+    pub used: HashMap<String, f64>,
+    pub files: HashMap<String, f64>,
+    pub kinds: HashMap<String, f64>,
     pub picks: Vec<(String, String, f64)>, // typed text (as it is matched), what was opened for it, heat
-    pub queries: Vec<String>,              // what was searched for, the latest last
+    pub queries: Vec<String>,
 }
 
 impl Learned {
-    /// Reads what was learned, unless the user switched that off.
     pub fn load() -> Learned {
         if !config::get().history {
             return Learned { off: true, ..Learned::default() };
@@ -59,7 +47,7 @@ impl Learned {
         let mut learned = match fs::read_to_string(file()) {
             Ok(text) => Learned::parse(&text),
             Err(_) => {
-                // Earlier versions counted launches and nothing else: each count becomes that many uses, as of now.
+                // Migrate legacy launch counts.
                 let (mut learned, now) = (Learned::default(), now());
                 let old = fs::read_to_string(old_file()).unwrap_or_default();
                 for (count, id) in old.lines().filter_map(|line| line.split_once('\t')) {
@@ -75,8 +63,7 @@ impl Learned {
     }
 
     fn parse(text: &str) -> Learned {
-        // No heat is far above what a use just now makes it: a million uses are 20 above. A file
-        // that says otherwise is damaged, and what it says would count for more than a score can hold.
+        // Cap corrupt heat values before converting to integer scores.
         let (mut learned, most) = (Learned::default(), now() + 30.0);
         for line in text.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
@@ -103,8 +90,6 @@ impl Learned {
         text
     }
 
-    /// Notes that `id` was opened, and for which text: `typed` as the user wrote it,
-    /// `query` as it is matched (lowercase, without accents).
     pub fn note(&mut self, id: &str, file: bool, typed: &str, query: &str) {
         let odd = |text: &str| text.contains(['\t', '\n', '\r']);
         if self.off || odd(id) {
@@ -113,13 +98,11 @@ impl Learned {
         let now = now();
         let heat = if file { &mut self.files } else { &mut self.used }.entry(id.to_string()).or_insert(f64::NEG_INFINITY);
         *heat = add(*heat, now);
-        // What kind of file it was is learned too: more of that kind are likely to be wanted.
         if let Some(kind) = Some(extension(id)).filter(|kind| file && !kind.is_empty()) {
             let heat = self.kinds.entry(kind).or_insert(f64::NEG_INFINITY);
             *heat = add(*heat, now);
         }
         if self.files.len() > FILES {
-            // The file that was opened least and longest ago makes room.
             let coldest = self.files.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(path, _)| path.clone());
             coldest.map(|path| self.files.remove(&path));
         }
@@ -142,7 +125,6 @@ impl Learned {
         self.save();
     }
 
-    /// Writes everything to its file, which only the user can read: it says what they typed.
     fn save(&self) {
         let Some(file) = &self.file else { return };
         let tmp = file.with_extension("tmp");
@@ -154,7 +136,6 @@ impl Learned {
     }
 }
 
-/// What comes after the last dot of a file's name, in lowercase: "pdf". Nothing for a name without one.
 pub fn extension(name: &str) -> String {
     let name = name.rsplit('/').next().unwrap_or(name);
     name.rsplit_once('.').map(|split| split.1.to_lowercase()).filter(|end| !end.is_empty() && end.len() <= 12 && end.chars().all(char::is_alphanumeric)).unwrap_or_default()
@@ -164,12 +145,10 @@ fn file() -> PathBuf {
     config::dir().join("learned")
 }
 
-/// Where launches were counted before there was more to learn.
 fn old_file() -> PathBuf {
     config::dir().join("usage.tsv")
 }
 
-/// Deletes everything that was learned.
 pub fn forget() {
     let _ = (fs::remove_file(file()), fs::remove_file(old_file()));
 }
@@ -182,11 +161,10 @@ mod tests {
     fn fading() {
         let once = add(f64::NEG_INFINITY, 5.0);
         assert!((worth(once, 5.0) - 1.0).abs() < 1e-9);
-        assert!((worth(once, 6.0) - 0.5).abs() < 1e-9); // a month later
+        assert!((worth(once, 6.0) - 0.5).abs() < 1e-9);
         assert!((worth(add(once, 5.0), 5.0) - 2.0).abs() < 1e-9);
         assert!((worth(add(once, 6.0), 6.0) - 1.5).abs() < 1e-9);
         assert_eq!(worth(f64::NEG_INFINITY, 5.0), 0.0);
-        // Which of two is hotter does not change with time.
         let (old, new) = (add(add(once, 5.0), 5.0), add(f64::NEG_INFINITY, 6.5));
         assert_eq!(worth(old, 7.0) > worth(new, 7.0), worth(old, 70.0) > worth(new, 70.0));
     }

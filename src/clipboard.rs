@@ -1,11 +1,3 @@
-//! The clipboard history: the texts that were copied, newest first.
-//!
-//! macOS does not announce copies, so the pasteboard's change count is looked
-//! at twice a second; that is one integer read. What password managers mark as
-//! concealed or transient is never recorded. The history is kept in
-//! `~/Library/Application Support/Vela/clipboard`, readable by this user only,
-//! and nowhere else. Everything here runs on the main thread.
-
 use crate::config;
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
@@ -14,12 +6,10 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// How many texts are kept, and how long one may be, in bytes.
 const KEEP: usize = 200;
 const LONGEST: usize = 100_000;
 
-/// Pasteboard types that say "do not record this" (see nspasteboard.org): the three agreed on,
-/// and the ones apps used before that, which some still set alone.
+// Skip concealed, transient and auto-generated items, including legacy markers.
 const PRIVATE: [&str; 8] = [
     "org.nspasteboard.ConcealedType",
     "org.nspasteboard.TransientType",
@@ -33,11 +23,10 @@ const PRIVATE: [&str; 8] = [
 
 pub struct Clip {
     pub text: String,
-    pub time: u64, // when it was copied, in seconds since 1970
+    pub time: u64,
 }
 
 impl Clip {
-    /// The text on one line, as a row of the list shows it.
     pub fn line(&self) -> String {
         let mut line = String::new();
         for word in self.text.split_whitespace() {
@@ -56,7 +45,7 @@ impl Clip {
 #[derive(Default)]
 struct State {
     clips: Vec<Clip>,
-    count: Option<isize>, // the pasteboard's change count when it was last looked at
+    count: Option<isize>,
 }
 
 thread_local! {
@@ -67,8 +56,7 @@ fn file() -> std::path::PathBuf {
     config::dir().join("clipboard")
 }
 
-/// Reads the saved history. Whatever is on the pasteboard right now is not recorded:
-/// it was copied before Vela was asked to watch.
+// Start at the current change count so earlier copies stay private.
 pub fn load() {
     let saved = std::fs::read_to_string(file()).unwrap_or_default();
     let clips = saved.lines().filter_map(|line| {
@@ -78,7 +66,6 @@ pub fn load() {
     STATE.with_borrow_mut(|state| *state = State { clips: clips.take(KEEP).collect(), count: Some(NSPasteboard::generalPasteboard().changeCount()) });
 }
 
-/// One line per text: newlines and backslashes are written as `\n`, `\r` and `\\`.
 fn escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('\n', "\\n").replace('\r', "\\r")
 }
@@ -102,14 +89,12 @@ fn save(clips: &[Clip]) {
     let (path, tmp) = (file(), file().with_extension("tmp"));
     let _ = std::fs::create_dir_all(config::dir());
     let _ = std::fs::remove_file(&tmp);
-    // Created for this user alone, then moved into place, so the file is never half written.
     let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
     if written.is_ok() {
         let _ = std::fs::rename(tmp, path);
     }
 }
 
-/// Looks at the pasteboard and records what was copied since the last look. True if that was something.
 pub fn poll() -> bool {
     let board = NSPasteboard::generalPasteboard();
     let count = board.changeCount();
@@ -119,13 +104,13 @@ pub fn poll() -> bool {
     let private = board.types().is_some_and(|types| types.to_vec().iter().any(|kind| PRIVATE.contains(&kind.to_string().as_str())));
     // SAFETY: the type constant is valid for the process lifetime.
     let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }).filter(|_| !private).map(|text| text.to_string()) else { return false };
-    // Copied over in between, the text may be one whose types were not the ones looked at: the next look takes it.
+    // Recheck the count in case private text replaced the item after the type check.
     if text.trim().is_empty() || text.len() > LONGEST || board.changeCount() != count {
         return false;
     }
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     STATE.with_borrow_mut(|state| {
-        state.clips.retain(|clip| clip.text != text); // copied again: it moves to the top
+        state.clips.retain(|clip| clip.text != text);
         state.clips.insert(0, Clip { text, time });
         state.clips.truncate(KEEP);
         save(&state.clips);
@@ -133,7 +118,6 @@ pub fn poll() -> bool {
     true
 }
 
-/// When a text was copied, the way the system writes it: "Today, 14:05".
 pub fn stamp(time: u64) -> String {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -146,8 +130,8 @@ pub fn stamp(time: u64) -> String {
             let locale: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(&language)];
             let _: () = msg_send![&formatter, setLocale: &*locale];
         }
-        let _: () = msg_send![&formatter, setDateStyle: 2usize]; // medium: "9 Dec 2026"
-        let _: () = msg_send![&formatter, setTimeStyle: 1usize]; // short: "14:05"
+        let _: () = msg_send![&formatter, setDateStyle: 2usize];
+        let _: () = msg_send![&formatter, setTimeStyle: 1usize];
         let _: () = msg_send![&formatter, setDoesRelativeDateFormatting: true];
         let date: Retained<AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSince1970: time as f64];
         let text: Retained<NSString> = msg_send![&formatter, stringFromDate: &*date];
@@ -155,12 +139,10 @@ pub fn stamp(time: u64) -> String {
     }
 }
 
-/// Runs `f` on the history, newest first.
 pub fn with<R>(f: impl FnOnce(&[Clip]) -> R) -> R {
     STATE.with_borrow(|state| f(&state.clips))
 }
 
-/// Puts `text` on the pasteboard, for the user to paste.
 pub fn copy(text: &str) {
     let board = NSPasteboard::generalPasteboard();
     board.clearContents();
@@ -168,11 +150,10 @@ pub fn copy(text: &str) {
     board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }
 
-/// Forgets everything, in memory and on disk.
 pub fn clear() {
     STATE.with_borrow_mut(|state| state.clips.clear());
     let _ = std::fs::remove_file(file());
-    let _ = std::fs::remove_file(file().with_extension("tmp")); // left by a save that the disk had no room for
+    let _ = std::fs::remove_file(file().with_extension("tmp"));
 }
 
 #[cfg(test)]

@@ -1,18 +1,15 @@
-//! Fuzzy subsequence scoring. Allocation-free: two stack rows of a small DP.
+//! Allocation-free subsequence scoring with two rows of dynamic programming.
 
-/// Only the first `MAX_KEY` bytes of a key take part in matching.
 pub const MAX_KEY: usize = 64;
 
 const NEG: i32 = i32::MIN / 2;
-const MATCH: i32 = 16; // every matched byte
-const CONSEC: i32 = 16; // matched right after the previous match
-const BOUND: i32 = 24; // matched at the start of a word
-const FIRST: i32 = 8; // ...and that word is the first one
-const GAP: i32 = 1; // per byte skipped between matches
-const LEAD_CAP: i32 = 6; // max penalty for bytes skipped before the first match
+const MATCH: i32 = 16;
+const CONSEC: i32 = 16;
+const BOUND: i32 = 24;
+const FIRST: i32 = 8;
+const GAP: i32 = 1;
+const LEAD_CAP: i32 = 6;
 
-/// Which of `[a-z0-9]` occur in `s`. One AND against this rejects most
-/// non-matching entries before any scoring happens.
 pub fn mask(s: &[u8]) -> u64 {
     s.iter().fold(0, |m, &b| {
         m | match b {
@@ -34,15 +31,13 @@ fn bonus(bounds: u64, j: usize) -> i32 {
     }
 }
 
-/// Scores lowercase `needle` as a subsequence of lowercase `hay`; higher is
-/// better, `None` means no match. Bit `j` of `bounds` marks `hay[j]` as the
-/// start of a word.
+// Bit j of bounds marks a word starting at hay[j].
 pub fn score(needle: &[u8], hay: &[u8], bounds: u64) -> Option<i32> {
     let (m, n) = (needle.len(), hay.len().min(MAX_KEY));
     if m == 0 || m > n {
         return None;
     }
-    // prev[j]: best score with needle[..i] matched and needle[i-1] sitting on hay[j].
+    // prev[j] is the best score for needle[..i] ending at hay[j].
     let (mut prev, mut cur) = ([NEG; MAX_KEY], [NEG; MAX_KEY]);
     for j in 0..n {
         if hay[j] == needle[0] {
@@ -80,7 +75,7 @@ mod tests {
         assert!(s("vsc", "Visual Studio Code").is_some());
         assert!(s("xyz", "Safari").is_none());
         assert!(s("safarii", "Safari").is_none());
-        assert!(s("ras", "Safari").is_none()); // order matters
+        assert!(s("ras", "Safari").is_none());
     }
 
     #[test]
@@ -90,7 +85,7 @@ mod tests {
         assert!(s("term", "Terminal") > s("term", "Font Determiner"));
         assert!(s("vsc", "Visual Studio Code") > s("vsc", "Vivascope"));
         assert!(s("gc", "Google Chrome") > s("gc", "Logic"));
-        assert!(s("ps", "PhotoShop") > s("ps", "Maps")); // camelCase boundary
+        assert!(s("ps", "PhotoShop") > s("ps", "Maps"));
     }
 
     #[test]

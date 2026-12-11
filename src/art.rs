@@ -1,7 +1,3 @@
-//! Pictures drawn with AppKit: the icons of apps and file types, SF Symbols and Vela's own mark. GPUI
-//! draws everything else; it has no access to system icons or symbols, so those
-//! are rasterized here once and handed to it as bitmaps.
-
 use gpui::RenderImage;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
@@ -29,16 +25,14 @@ static SRGB: LazyLock<Option<Space>> = LazyLock::new(|| unsafe { CGColorSpace::w
 pub type Image = CFRetained<CGImage>;
 pub type Sprite = Arc<RenderImage>;
 
-/// Pixels per point of everything drawn here (Retina).
 const SCALE: f64 = 2.0;
 
-/// Runs `draw` against a new BGRA bitmap of `width` x `height` points, origin
-/// bottom left, and returns the bitmap's context and its pixels, top row first.
+// BGRA at Retina scale, drawn bottom-up and stored top row first.
 fn paint(width: f64, height: f64, draw: impl FnOnce()) -> Option<(CFRetained<CGContext>, Vec<u8>, u32, u32)> {
     let Space(space) = SRGB.as_ref()?;
     let (columns, rows) = ((width * SCALE) as usize, (height * SCALE) as usize);
     let mut pixels = vec![0u8; columns * rows * 4];
-    let bgra = 2 | 2 << 12; // premultiplied alpha first, little endian
+    let bgra = 2 | 2 << 12;
     // SAFETY: `pixels` is `columns * 4 * rows` writable bytes, and the heap block it owns
     // does not move when the Vec does; the +1 reference is adopted.
     let context = unsafe { CFRetained::from_raw(CGBitmapContextCreate(pixels.as_mut_ptr().cast(), columns, rows, 8, columns * 4, space, bgra)?) };
@@ -50,17 +44,16 @@ fn paint(width: f64, height: f64, draw: impl FnOnce()) -> Option<(CFRetained<CGC
     Some((context, pixels, columns as u32, rows as u32))
 }
 
-/// A drawing as an image for AppKit.
 fn bake(width: f64, height: f64, draw: impl FnOnce()) -> Option<Image> {
     let (context, _pixels, ..) = paint(width, height, draw)?;
-    CGBitmapContextCreateImage(Some(&*context)) // copies the pixels
+    CGBitmapContextCreateImage(Some(&*context))
 }
 
-/// A drawing as a bitmap for GPUI, which wants alpha not multiplied into the colors.
+// GPUI expects straight alpha.
 fn sprite(width: f64, height: f64, draw: impl FnOnce()) -> Option<Sprite> {
     let (context, mut pixels, columns, rows) = paint(width, height, draw)?;
     drop(context);
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u32;
         if alpha > 0 && alpha < 255 {
             for channel in &mut pixel[..3] {
@@ -72,20 +65,16 @@ fn sprite(width: f64, height: f64, draw: impl FnOnce()) -> Option<Sprite> {
     Some(Arc::new(RenderImage::new(vec![frame])))
 }
 
-/// `image` in the middle of a square of `side` points.
 fn centered(image: &NSImage, side: f64) -> Option<Sprite> {
     let size = image.size();
     sprite(side, side, || image.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size)))
 }
 
-/// The icon of the file at `path`, as the Finder shows it, in a square of `side` points.
 pub fn file_icon(path: &str, side: f64) -> Option<Sprite> {
     let image = file_image(path)?;
     centered(&image, side)
 }
 
-/// The icon of the file at `path`, as the Finder shows it and as AppKit takes it. A file Vela
-/// may not touch (see `access::guarded`) gets the icon of its kind, which its name tells.
 pub fn file_image(path: &str) -> Option<Retained<NSImage>> {
     if crate::access::guarded(path) {
         let kind = crate::learn::extension(path);
@@ -96,25 +85,26 @@ pub fn file_image(path: &str) -> Option<Retained<NSImage>> {
         };
         return Some(icon);
     }
-    // A symlinked app (Safari is one) would get an alias badge on its icon.
+    // Resolve symlinks to avoid Finder alias badges.
     let real = std::fs::canonicalize(path).ok().and_then(|real| real.to_str().map(String::from)).unwrap_or_else(|| path.into());
     Some(objc2_app_kit::NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&real)))
 }
 
-/// An SF Symbol of `size` points in white or black of the given `opacity`, in the middle of a square of `side` points.
+fn symbol(name: &str, size: f64, weight: f64, color: &NSColor) -> Option<Retained<NSImage>> {
+    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, weight)
+        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(color));
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)
+}
+
 pub fn glyph(name: &str, size: f64, side: f64, white: bool, opacity: f64) -> Option<Sprite> {
     // SAFETY: the font weight constant is valid for the process lifetime.
-    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(size, unsafe { NSFontWeightRegular })
-        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::colorWithWhite_alpha(white as u8 as f64, opacity)));
-    let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)?;
-    centered(&symbol, side)
+    let image = symbol(name, size, unsafe { NSFontWeightRegular }, &NSColor::colorWithWhite_alpha(white as u8 as f64, opacity))?;
+    centered(&image, side)
 }
 
 #[link(name = "UniformTypeIdentifiers", kind = "framework")]
 unsafe extern "C" {}
 
-/// The icon the Finder shows for files of the content type `kind`, such as "com.adobe.pdf".
-/// It is the type's icon, not the file's own: the file is not touched, so no permission is needed.
 pub fn type_icon(kind: &str, side: f64) -> Option<Sprite> {
     // SAFETY: a class method that takes a string and returns a type or nil, and an instance method that takes that type.
     let icon: Retained<NSImage> = unsafe {
@@ -125,8 +115,6 @@ pub fn type_icon(kind: &str, side: f64) -> Option<Sprite> {
     centered(&icon, side)
 }
 
-/// Vela's mark, a V, stroked in the current color in a square of `side` points
-/// whose bottom left corner is `origin`.
 fn mark(origin: NSPoint, side: f64) {
     let at = |x: f64, y: f64| NSPoint::new(origin.x + x * side / 24.0, origin.y + y * side / 24.0);
     let path = NSBezierPath::bezierPath();
@@ -139,10 +127,8 @@ fn mark(origin: NSPoint, side: f64) {
     path.stroke();
 }
 
-/// Fills the shape of a macOS icon, a rounded square in a square of `side` points, with a
-/// gradient from `deep` at the bottom to `bright` at the top. Returns where the shape is.
 fn plate(side: f64, deep: &NSColor, bright: &NSColor) -> NSRect {
-    let margin = side * 0.1; // macOS icons leave this much room around their shape
+    let margin = side * 0.1;
     let body = NSRect::new(NSPoint::new(margin, margin), NSSize::new(side - 2.0 * margin, side - 2.0 * margin));
     let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, body.size.width * 0.225, body.size.width * 0.225);
     // SAFETY: NSGradient's initializer and drawing method, with two colors, a path and an angle in degrees.
@@ -156,27 +142,21 @@ fn plate(side: f64, deep: &NSColor, bright: &NSColor) -> NSRect {
     body
 }
 
-/// An SF Symbol in white on a rounded square of `color` (0xRRGGBB): an icon of the kind
-/// System Settings gives its pages, which sits well next to the icons of apps.
 pub fn tile(name: &str, color: u32, side: f64) -> Option<Sprite> {
     // SAFETY: the font weight constant is valid for the process lifetime.
-    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(side * 0.44, unsafe { NSFontWeightMedium })
-        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithHierarchicalColor(&NSColor::whiteColor()));
-    let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)?;
+    let symbol = symbol(name, side * 0.44, unsafe { NSFontWeightMedium }, &NSColor::whiteColor())?;
     let shade = |by: f64| {
         let channel = |shift: u32| ((color >> shift & 0xff) as f64 / 255.0 * by).min(1.0);
         NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.0)
     };
     sprite(side, side, || {
         let (body, size) = (plate(side, &shade(0.86), &shade(1.1)), symbol.size());
-        // A wide symbol is made smaller rather than let out of the square.
         let scale = (body.size.width * 0.72 / size.width.max(size.height)).min(1.0);
         let size = NSSize::new(size.width * scale, size.height * scale);
         symbol.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size));
     })
 }
 
-/// Vela's icon: the mark in white on a rounded square of graphite.
 fn draw_icon(side: f64) {
     let (deep, bright) = (NSColor::colorWithSRGBRed_green_blue_alpha(0.07, 0.07, 0.09, 1.0), NSColor::colorWithSRGBRed_green_blue_alpha(0.22, 0.23, 0.27, 1.0));
     let (body, margin) = (plate(side, &deep, &bright), side * 0.1);
@@ -189,9 +169,6 @@ pub fn icon(side: f64) -> Option<Image> {
     bake(side, side, || draw_icon(side))
 }
 
-/// What the window of Vela.dmg shows behind its two icons (see dmg.sh): an arrow from Vela on the
-/// left to the Applications folder on the right. Its middle is `x` points from the left of the
-/// picture and `y` from its top, which is how the Finder counts.
 pub fn backdrop(width: f64, height: f64, x: f64, y: f64) -> Option<Image> {
     bake(width, height, || {
         NSColor::colorWithSRGBRed_green_blue_alpha(0.96, 0.96, 0.97, 1.0).setFill();
@@ -215,7 +192,6 @@ pub fn icon_sprite(side: f64) -> Option<Sprite> {
     sprite(side, side, || draw_icon(side))
 }
 
-/// The mark as an image that takes the color of wherever AppKit shows it: the menu bar.
 pub fn mark_image(side: f64) -> Option<Retained<NSImage>> {
     let image = bake(side, side, || {
         NSColor::blackColor().setStroke();
