@@ -5925,6 +5925,7 @@ dependencies = [
  "objc2-foundation",
  "raw-window-handle",
  "unicode-segmentation",
+ "url",
 ]
 
 [[package]]
