@@ -12,6 +12,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
 use objc2::{MainThreadMarker, class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView, NSWindow, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -31,6 +32,16 @@ pub struct Native {
 /// Runs `f` once GPUI has returned to the run loop, which is a moment later.
 pub fn later(cx: &App, f: impl FnOnce() + 'static) {
     cx.spawn(async move |_| f()).detach();
+}
+
+/// Switch to an app that's ready, but let a new one start without taking the keyboard.
+pub fn open_app(path: &str) {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
+    let ready = workspace.runningApplications().iter().any(|app| app.isFinishedLaunching() && app.bundleURL().as_deref() == Some(&*url));
+    let config = NSWorkspaceOpenConfiguration::configuration();
+    config.setActivates(ready);
+    workspace.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
 }
 
 /// The view GPUI draws `window` into.
