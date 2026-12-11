@@ -84,10 +84,10 @@ fn main() {
         let asked = Instant::now();
         index.search(text, &mut hits);
         let took = asked.elapsed();
-        for (score, entry) in hits.iter().take(12) {
-            let entry = &index.entries[*entry as usize];
+        for hit in hits.iter().take(12) {
+            let entry = &index.entries[hit.entry as usize];
             let kind = if matches!(entry.kind, index::Kind::Command(_)) { "command" } else { entry.id() };
-            println!("{score:>5}  {:<36} {kind}", entry.name);
+            println!("{:>7.2} uses  {:>5}  {:<36} {kind}", hit.usage, hit.score, entry.name);
         }
         println!("{} of {} entries in {took:.1?}; languages {:?}; calculator: {:?}", hits.len(), index.entries.len(), lang::spoken(), calc::eval(text, lang::code() == "en"));
         println!("Full Disk Access: {}", if access::missing() { "missing" } else { "allowed" });

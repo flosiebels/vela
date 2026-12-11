@@ -124,8 +124,7 @@ struct Key {
 pub struct Entry {
     pub name: String,
     pub kind: Kind,
-    pub heat: f64,
-    warm: i32,
+    pub usage: f64,
     mask: u64, // union across all aliases
     keys: Vec<Key>,
 }
@@ -138,7 +137,7 @@ impl Entry {
                 keys.push(Key { mask: fuzzy::mask(&text), text, bounds });
             }
         }
-        Entry { mask: keys.iter().fold(0, |all, key| all | key.mask), keys, name, kind, heat: f64::NEG_INFINITY, warm: 0 }
+        Entry { mask: keys.iter().fold(0, |all, key| all | key.mask), keys, name, kind, usage: 0.0 }
     }
 
     pub fn id(&self) -> &str {
@@ -150,19 +149,23 @@ impl Entry {
     }
 
     #[inline]
-    fn score(&self, needle: &[u8], want: u64, typo: bool) -> Option<i32> {
+    fn score(&self, needle: &[u8], want: u64, typo: bool) -> Option<(i32, bool)> {
         if want & !self.mask != 0 {
             return None;
         }
         // Any close alias qualifies a typo. All aliases compete for the best score.
-        let mut eligible = !typo;
+        let (mut eligible, mut direct) = (!typo, false);
         let best = self.keys.iter().filter(|key| want & !key.mask == 0).filter_map(|key| {
             let score = fuzzy::score(needle, &key.text, key.bounds)?;
             eligible |= score + key.text.len() as i32 >= 32 * needle.len() as i32 - 15;
             let whole = key.text.windows(needle.len()).any(|part| part == needle);
+            // A single letter inside a word is usually incidental.
+            if whole && !direct && !typo {
+                direct = needle.len() > 1 || key.text.iter().enumerate().any(|(i, &c)| c == needle[0] && key.bounds >> i & 1 != 0);
+            }
             Some(if whole { score + 8 * needle.len() as i32 } else { score })
         }).max()?;
-        eligible.then_some(best)
+        eligible.then_some((best, direct))
     }
 }
 
@@ -310,6 +313,12 @@ fn scan(dir: PathBuf, depth: u8, apps: &mut Vec<PathBuf>, dirs: &mut Vec<(PathBu
     dirs.push((dir.clone(), mtime(&dir)));
 }
 
+pub struct Hit {
+    pub entry: u32,
+    pub score: i32,
+    pub usage: f64,
+}
+
 #[derive(Default)]
 pub struct Index {
     pub entries: Vec<Entry>,
@@ -317,7 +326,7 @@ pub struct Index {
     dirs: Vec<(PathBuf, Option<SystemTime>)>,
     learned: Learned,
     pub taste: Arc<HashMap<String, f32>>,
-    picks: Vec<(Box<[u8]>, u32, f32)>,
+    picks: Vec<(Box<[u8]>, u32, f64)>,
 }
 
 impl Index {
@@ -402,12 +411,11 @@ impl Index {
         let now = learn::now();
         for entry in &mut self.entries {
             let heats = if matches!(entry.kind, Kind::File(_)) { &self.learned.files } else { &self.learned.used };
-            entry.heat = heats.get(entry.id()).copied().unwrap_or(f64::NEG_INFINITY);
-            entry.warm = (8.0 * (1.0 + learn::worth(entry.heat, now)).log2()) as i32;
+            entry.usage = heats.get(entry.id()).map_or(0.0, |&heat| learn::worth(heat, now));
         }
         self.taste = Arc::new(self.learned.kinds.iter().map(|(kind, heat)| (kind.clone(), (12.0 * (1.0 + learn::worth(*heat, now)).log2()).min(40.0) as f32)).collect());
         let at: HashMap<&str, u32> = self.entries.iter().enumerate().map(|(i, entry)| (entry.id(), i as u32)).collect();
-        self.picks = self.learned.picks.iter().filter_map(|(query, id, heat)| Some((query.as_bytes().into(), *at.get(id.as_str())?, learn::worth(*heat, now) as f32))).collect();
+        self.picks = self.learned.picks.iter().filter_map(|(query, id, heat)| Some((query.as_bytes().into(), *at.get(id.as_str())?, learn::worth(*heat, now)))).collect();
     }
 
     pub fn searched(&self) -> &[String] {
@@ -419,15 +427,17 @@ impl Index {
     }
 
     // Return the normalized key length for the launcher's file insertion threshold.
-    pub fn search(&self, query: &str, out: &mut Vec<(i32, u32)>) -> usize {
+    pub fn search(&self, query: &str, out: &mut Vec<Hit>) -> usize {
         out.clear();
         let needle = normalized(query);
         if needle.is_empty() {
-            let now = learn::now();
-            out.extend(self.entries.iter().enumerate().map(|(i, e)| ((learn::worth(e.heat, now) * 1e4).min(1e9) as i32, i as u32)));
+            out.extend(self.entries.iter().enumerate().map(|(i, e)| Hit { entry: i as u32, score: 0, usage: e.usage }));
         } else {
             let want = fuzzy::mask(&needle);
-            out.extend(self.entries.iter().enumerate().filter_map(|(i, e)| Some((e.score(&needle, want, false)? + e.warm, i as u32))));
+            out.extend(self.entries.iter().enumerate().filter_map(|(i, e)| {
+                let (score, direct) = e.score(&needle, want, false)?;
+                Some(Hit { entry: i as u32, score, usage: if direct { e.usage } else { 0.0 } })
+            }));
         }
         if out.is_empty() && (4..=MAX_KEY + 1).contains(&needle.len()) {
             // Dropping each byte in turn recovers substitutions, duplicates and transpositions.
@@ -436,32 +446,26 @@ impl Index {
                 (fuzzy::mask(&part), part)
             }).collect();
             for (i, e) in self.entries.iter().enumerate() {
-                if let Some(score) = without.iter().filter_map(|(want, needle)| e.score(needle, *want, true)).max() {
-                    out.push((score - 30 + e.warm, i as u32));
+                if let Some((score, _)) = without.iter().filter_map(|(want, needle)| e.score(needle, *want, true)).max() {
+                    out.push(Hit { entry: i as u32, score: score - 30, usage: 0.0 });
                 }
             }
         }
-        // Share learned scores across prefixes, weighted by relative length.
-        let mut picked: Vec<(u32, f32, bool)> = Vec::new();
-        for (query, entry, worth) in self.picks.iter().filter(|_| !needle.is_empty()) {
-            let (short, long) = if query.len() <= needle.len() { (&query[..], &needle[..]) } else { (&needle[..], &query[..]) };
-            if long.starts_with(short) {
-                let (worth, typed_before) = (worth * short.len() as f32 / long.len() as f32, needle.len() <= query.len());
-                match picked.iter_mut().find(|pick| pick.0 == *entry) {
-                    Some(pick) => (pick.1, pick.2) = (pick.1 + worth, pick.2 || typed_before),
-                    None => picked.push((*entry, worth, typed_before)),
+        // Learned shortcuts count only the choices made for this prefix.
+        // Direct matches already have the full count, including those choices.
+        if !needle.is_empty() {
+            for (query, entry, worth) in &self.picks {
+                if query.starts_with(&needle) {
+                    let usage = worth * needle.len() as f64 / query.len() as f64;
+                    let total = self.entries[*entry as usize].usage;
+                    match out.iter_mut().find(|hit| hit.entry == *entry) {
+                        Some(hit) => hit.usage = (hit.usage + usage).min(total),
+                        None => out.push(Hit { entry: *entry, score: 0, usage: usage.min(total) }),
+                    }
                 }
             }
         }
-        for (entry, worth, typed_before) in picked {
-            let points = (120.0 * (1.0 + 3.0 * worth).log2()) as i32;
-            match out.iter_mut().find(|hit| hit.1 == entry) {
-                Some(hit) => hit.0 += points,
-                None if typed_before => out.push((points + self.entries[entry as usize].warm, entry)),
-                None => {}
-            }
-        }
-        let best_first = |a: &(i32, u32), b: &(i32, u32)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+        let best_first = |a: &Hit, b: &Hit| b.usage.total_cmp(&a.usage).then(b.score.cmp(&a.score)).then(a.entry.cmp(&b.entry));
         if out.len() > LIMIT {
             out.select_nth_unstable_by(LIMIT, best_first);
             out.truncate(LIMIT);
@@ -504,7 +508,7 @@ mod tests {
     fn first<'a>(index: &'a Index, query: &str) -> Option<&'a str> {
         let mut hits = Vec::new();
         index.search(query, &mut hits);
-        hits.first().map(|hit| index.entries[hit.1 as usize].name.as_str())
+        hits.first().map(|hit| index.entries[hit.entry as usize].name.as_str())
     }
 
     fn named(index: &Index, name: &str) -> usize {
@@ -520,6 +524,53 @@ mod tests {
         assert_eq!(first(&index, "uber"), Some("Über"));
         assert_eq!(first(&index, "u\u{308}ber"), Some("Über"));
         assert_eq!(key("Cafe\u{301}s"), (b"cafes"[..].into(), 1));
+    }
+
+    #[test]
+    fn shared_names_follow_usage_in_either_direction() {
+        let settings = COMMANDS.iter().find(|c| matches!(c.action, Action::Settings)).unwrap();
+        let mut index = Index::with(vec![
+            Entry::new("Settings".into(), &["Vela Settings".into(), "Einstellungen".into()], Kind::Command(settings)),
+            Entry::new("System Settings".into(), &["Systemeinstellungen".into()], Kind::App("/System/Applications/System Settings.app".into())),
+        ]);
+        let (command, app) = (named(&index, "Settings"), named(&index, "System Settings"));
+        let queries = ["", "s", "se", "set", "settings", "einst", "Einstellungen"];
+        assert_eq!(first(&index, "settings"), Some("Settings"));
+        index.used(command, "settings");
+        for query in ["sys", "", "system"] {
+            index.used(app, query);
+        }
+        for query in queries {
+            assert_eq!(first(&index, query), Some("System Settings"), "{query:?}");
+        }
+        assert_eq!(first(&index, "vela settings"), Some("Settings"));
+
+        index.used(app, "set");
+        for _ in 0..5 {
+            index.used(command, "vela");
+        }
+        for query in queries {
+            assert_eq!(first(&index, query), Some("Settings"), "{query:?}");
+        }
+        assert_eq!(first(&index, "system"), Some("System Settings"));
+    }
+
+    #[test]
+    fn incidental_matches_do_not_displace_direct_matches() {
+        let mut index = Index::with(["Settings", "Sunset Terrace"].map(app).into());
+        for _ in 0..50 {
+            index.used(named(&index, "Sunset Terrace"), "s");
+        }
+        assert_eq!(first(&index, "sett"), Some("Settings"));
+    }
+
+    #[test]
+    fn usage_applies_before_the_result_limit() {
+        let mut index = Index::with((0..=LIMIT).map(|i| app(&format!("Tool {i:03}"))).collect());
+        let last = index.entries.last().unwrap().name.clone();
+        index.used(named(&index, &last), "");
+        assert_eq!(first(&index, "tool"), Some(last.as_str()));
+        assert_eq!(first(&index, ""), Some(last.as_str()));
     }
 
     #[test]
