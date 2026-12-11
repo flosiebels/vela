@@ -34,13 +34,20 @@ pub fn later(cx: &App, f: impl FnOnce() + 'static) {
     cx.spawn(async move |_| f()).detach();
 }
 
+/// Either the index or macOS may refer to a bundle through a symlink.
+fn is_running(url: &NSURL, mut ready: impl Iterator<Item = Retained<NSURL>>) -> bool {
+    let target = url.URLByResolvingSymlinksInPath();
+    ready.any(|bundle| *bundle == *url || target.as_ref().is_some_and(|real| bundle.URLByResolvingSymlinksInPath().as_ref() == Some(real)))
+}
+
 /// Switch to an app that's ready, but let a new one start without taking the keyboard.
 pub fn open_app(path: &str) {
     let workspace = NSWorkspace::sharedWorkspace();
     let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
-    let ready = workspace.runningApplications().iter().any(|app| app.isFinishedLaunching() && app.bundleURL().as_deref() == Some(&*url));
+    let running = workspace.runningApplications();
+    let ready = running.iter().filter(|app| app.isFinishedLaunching()).filter_map(|app| app.bundleURL());
     let config = NSWorkspaceOpenConfiguration::configuration();
-    config.setActivates(ready);
+    config.setActivates(is_running(&url, ready));
     workspace.openApplicationAtURL_configuration_completionHandler(&url, &config, None);
 }
 
@@ -226,5 +233,25 @@ pub fn patch() {
             let method: Imp = std::mem::transmute(ended as extern "C-unwind" fn(&AnyObject, Sel, *mut AnyObject, NSPoint, usize));
             objc2::ffi::class_addMethod(class as *const AnyClass as *mut AnyClass, sel!(draggingSession:endedAtPoint:operation:), method, c"v@:@{CGPoint=dd}Q".as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_app_through_symlink() {
+        let dir = std::env::temp_dir().join(format!("vela-bundles-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("Real.app")).unwrap();
+        std::fs::create_dir(dir.join("Other.app")).unwrap();
+        std::os::unix::fs::symlink("Real.app", dir.join("Link.app")).unwrap();
+        let url = |name| NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir.join(name).to_str().unwrap()), true);
+        let (real, link, other) = (url("Real.app"), url("Link.app"), url("Other.app"));
+        assert!(is_running(&link, std::iter::once(real.clone())));
+        assert!(is_running(&real, std::iter::once(link.clone())));
+        assert!(!is_running(&other, std::iter::once(link)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

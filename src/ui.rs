@@ -678,9 +678,11 @@ impl Launcher {
                 match &self.index.entries[i].kind {
                     Kind::App(path) if real => {
                         let path = path.clone();
+                        let threads = cx.background_executor().clone();
                         return later(cx, move || {
                             hide();
-                            native::open_app(&path);
+                            // Resolving bundle symlinks can involve a slow volume.
+                            threads.spawn(async move { objc2::rc::autoreleasepool(|_| native::open_app(&path)) }).detach();
                         });
                     }
                     Kind::App(_) => {}
