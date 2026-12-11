@@ -7,12 +7,12 @@ use crate::{access, clipboard, config, hotkey, learn, update, windows};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClickEvent, Context, Corner, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, ScrollHandle, SharedString, Stateful,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, anchored, canvas, deferred, div, fill, img, point, px, rgb, size, transparent_black, white,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, anchored, canvas, deferred, div, fill, img, point, px, rgb, size, transparent_black, white,
 };
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEventType};
+use objc2_app_kit::{NSApplication, NSEventType, NSWorkspace};
 use objc2_foundation::{NSObject, NSString};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -24,9 +24,9 @@ unsafe extern "C" {}
 const SIDE: f32 = 192.0;
 const WIDTH: f32 = 460.0;
 const MARGIN: f32 = 24.0;
-const TOP: f32 = 36.0;
+const TOP: f32 = 64.0;
 const GAP: f32 = 20.0;
-const HEIGHT: f32 = 540.0;
+const HEIGHT: f32 = 580.0;
 
 #[derive(Default)]
 struct State {
@@ -84,14 +84,14 @@ enum Tab {
 const TABS: [Tab; 6] = [Tab::General, Tab::Appearance, Tab::Search, Tab::Clipboard, Tab::Windows, Tab::Privacy];
 
 impl Tab {
-    fn look(self) -> (&'static str, &'static str, u32) {
+    fn look(self) -> (&'static str, &'static str) {
         match self {
-            Tab::General => (t("General"), "gearshape.fill", 0x8e8e93),
-            Tab::Appearance => (t("Appearance"), "paintbrush.fill", 0x5e5ce6),
-            Tab::Search => (t("Search"), "magnifyingglass", 0x0a84ff),
-            Tab::Clipboard => (t("Clipboard"), "doc.on.clipboard.fill", 0xff9500),
-            Tab::Windows => (t("Windows"), "macwindow", 0x34c759),
-            Tab::Privacy => (t("Privacy"), "hand.raised.fill", 0x0a84ff),
+            Tab::General => (t("General"), "gearshape"),
+            Tab::Appearance => (t("Appearance"), "circle.lefthalf.filled"),
+            Tab::Search => (t("Search"), "magnifyingglass"),
+            Tab::Clipboard => (t("Clipboard"), "doc.on.clipboard"),
+            Tab::Windows => (t("Windows"), "macwindow"),
+            Tab::Privacy => (t("Privacy"), "hand.raised"),
         }
     }
 }
@@ -110,7 +110,7 @@ pub struct Settings {
     menu: Option<Menu>,
     chevron: Option<Sprite>,
     symbols: HashMap<&'static str, Option<Sprite>>,
-    tiles: HashMap<&'static str, Option<Sprite>>,
+    logo: Option<Sprite>,
     dark: bool,
     accent: Hsla,
 }
@@ -272,7 +272,7 @@ impl Settings {
             menu: None,
             chevron: None,
             symbols: HashMap::new(),
-            tiles: HashMap::new(),
+            logo: art::icon_sprite(36.0),
             dark: is_dark(window),
             accent: native::accent(),
         }
@@ -446,7 +446,9 @@ impl Settings {
             (false, true) => t("None").to_string(),
             (false, false) => hotkey::label(&chosen),
         };
-        let button = self.button(("hotkey", slot), title, colors).when(chosen.is_empty() && !recording, |button| button.text_color(colors.secondary));
+        let button = self.button(("hotkey", slot), title, colors)
+            .when(chosen.is_empty() && !recording, |button| button.text_color(colors.secondary))
+            .when(recording, |button| button.border_color(colors.highlight).bg(colors.selection));
         button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.finish(false);
             hotkey::clear(slot);
@@ -458,7 +460,7 @@ impl Settings {
 
     fn switch(&self, id: &'static str, setting: Setting, cx: &mut Context<Self>) -> Stateful<Div> {
         let (on, usable) = (state(setting), setting != Setting::Login || LOGIN.load(Ordering::Relaxed) != 0);
-        let track = if on { self.accent } else { palette(self.dark).primary.opacity(0.2) };
+        let track = if on { self.accent } else if self.dark { white().opacity(0.2) } else { gpui::black().opacity(0.2) };
         let knob = div().ml(px(if on { 16.0 } else { 2.0 })).size(px(16.0)).rounded_full().bg(white()).shadow_sm();
         let switch = div().id(id).w(px(34.0)).h(px(20.0)).flex().flex_none().items_center().rounded_full().bg(track).child(knob);
         if !usable {
@@ -567,7 +569,7 @@ impl Settings {
     fn layout(&self, compact: bool, chosen: bool, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let (title, detail) = if compact { (t("Compact"), t("Shows results only once you type.")) } else { (t("Expanded"), t("Always shows results.")) };
         let ring = if chosen { self.accent } else { transparent_black() };
-        let picture = div().h(px(124.0)).flex().items_start().justify_center().rounded(px(10.0)).bg(colors.faint).border_2().border_color(ring).child(small(!compact, colors));
+        let picture = div().h(px(124.0)).flex().items_center().justify_center().rounded(px(13.0)).bg(if chosen { colors.selection } else { colors.faint }).border_2().border_color(ring).child(small(!compact, colors));
         div()
             .id(("layout", compact as usize))
             .w(px((WIDTH - 16.0) / 2.0))
@@ -679,11 +681,11 @@ fn line() -> Div {
 }
 
 fn row(title: impl IntoElement, control: impl IntoElement) -> Div {
-    line().h(px(40.0)).justify_between().child(title).child(control)
+    line().h(px(44.0)).justify_between().child(title).child(control)
 }
 
 fn face(title: impl Into<SharedString>, colors: &Palette) -> Div {
-    div().h(px(24.0)).px(px(10.0)).flex().flex_none().items_center().rounded(px(6.0)).bg(colors.faint).border_1().border_color(colors.line).text_size(px(13.0)).child(title.into())
+    div().h(px(26.0)).px(px(10.0)).flex().flex_none().items_center().rounded(px(8.0)).bg(colors.faint).border_1().border_color(colors.line).text_size(px(13.0)).child(title.into())
 }
 
 fn detailed(title: impl Into<SharedString>, detail: impl IntoElement, control: impl IntoElement, colors: &Palette) -> Div {
@@ -693,7 +695,7 @@ fn detailed(title: impl Into<SharedString>, detail: impl IntoElement, control: i
 }
 
 fn card(rows: Vec<Div>, colors: &Palette) -> Div {
-    let mut card = div().w(px(WIDTH)).flex().flex_col().rounded(px(10.0)).bg(colors.raised).border_1().border_color(colors.line);
+    let mut card = div().w(px(WIDTH)).flex().flex_col().rounded(px(13.0)).bg(colors.raised).border_1().border_color(colors.line);
     for (i, row) in rows.into_iter().enumerate() {
         if i > 0 {
             card = card.child(div().mx(px(14.0)).h(px(1.0)).bg(colors.line));
@@ -712,7 +714,7 @@ fn small(expanded: bool, colors: &Palette) -> Div {
     let bar = |width: f32, height: f32, color: Hsla| div().w(px(width)).h(px(height)).flex_none().rounded(px(height / 2.0)).bg(color);
     let lens = div().size(px(7.0)).flex_none().rounded_full().border_1().border_color(colors.secondary);
     let field = div().h(px(20.0)).px(px(7.0)).flex().items_center().child(lens).child(bar(64.0, 4.0, colors.quiet).ml(px(6.0)));
-    let window = div().mt(px(14.0)).w(px(176.0)).flex().flex_none().flex_col().rounded(px(6.0)).bg(colors.window).border_1().border_color(colors.line).shadow_md().child(field);
+    let window = div().w(px(176.0)).flex().flex_none().flex_col().rounded(px(6.0)).bg(colors.glass).border_1().border_color(colors.line).shadow_md().child(field);
     if !expanded {
         return window;
     }
@@ -724,7 +726,7 @@ fn small(expanded: bool, colors: &Palette) -> Div {
             .flex()
             .items_center()
             .rounded(px(3.0))
-            .when(at == 0, |result| result.bg(colors.faint))
+            .when(at == 0, |result| result.bg(colors.selection))
             .child(div().size(px(8.0)).flex_none().rounded(px(2.0)).bg(rgb(tint)))
             .child(bar(name, 4.0, colors.primary.opacity(0.5)).ml(px(5.0)))
             .child(div().flex_1())
@@ -737,7 +739,8 @@ fn small(expanded: bool, colors: &Palette) -> Div {
 
 impl Render for Settings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (colors, config) = (palette(self.dark), config::get().clone());
+        let solid = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
+        let (colors, config) = (palette(self.dark, self.accent, solid), config::get().clone());
         let page = match self.tab {
             Tab::General => self.general(&config, &colors, cx),
             Tab::Appearance => self.appearance(&config, &colors, cx),
@@ -747,19 +750,24 @@ impl Render for Settings {
             Tab::Privacy => self.privacy(&config, &colors),
         };
 
-        let (lit, hover) = (colors.primary.opacity(0.1), colors.primary.opacity(0.05));
-        let mut side = div().w(px(SIDE)).h_full().pt(px(TOP + 10.0)).px(px(10.0)).flex().flex_none().flex_col().bg(colors.faint.opacity(0.5)).border_r_1().border_color(colors.line).text_size(px(13.0));
+        let (dark, hover) = (self.dark, colors.faint);
+        let brand = div().flex().items_center().ml(px(4.0)).mb(px(20.0)).gap(px(8.0))
+            .children(self.logo.clone().map(|logo| img(logo).size(px(36.0))))
+            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child("Vela"));
+        let mut side = div().w(px(SIDE)).h_full().pt(px(44.0)).px(px(12.0)).flex().flex_none().flex_col().bg(colors.glass)
+            .border_r_1().border_color(colors.line).text_size(px(13.0)).child(brand);
         for (at, tab) in TABS.into_iter().enumerate() {
-            let (title, symbol, color) = tab.look();
-            let tile = self.tiles.entry(symbol).or_insert_with(|| art::tile(symbol, color, 22.0)).clone();
-            let tile = div().size(px(22.0)).flex_none().children(tile.map(|tile| img(tile).size(px(22.0))));
-            let item = div().id(("tab", at)).h(px(30.0)).mb(px(2.0)).px(px(6.0)).flex().flex_none().items_center().rounded(px(7.0)).child(tile).child(div().ml(px(7.0)).min_w_0().truncate().child(title));
-            let item = if tab == self.tab { item.bg(lit) } else { item.hover(move |style| style.bg(hover)) };
+            let (title, symbol) = tab.look();
+            let icon = self.symbols.entry(symbol).or_insert_with(|| art::glyph(symbol, 14.0, 20.0, dark, 0.82)).clone();
+            let icon = div().size(px(20.0)).flex_none().children(icon.map(|icon| img(icon).size(px(20.0))));
+            let item = div().id(("tab", at)).h(px(36.0)).mb(px(3.0)).px(px(9.0)).flex().flex_none().items_center().rounded(px(10.0)).child(icon).child(div().ml(px(8.0)).min_w_0().truncate().child(title));
+            let item = if tab == self.tab { item.bg(colors.selection).font_weight(FontWeight::SEMIBOLD) } else { item.hover(move |style| style.bg(hover)) };
             side = side.child(item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show(tab, cx))));
         }
         let side = side.child(div().flex_1()).child(div().mb(px(14.0)).ml(px(8.0)).text_size(px(11.0)).text_color(colors.quiet).child(update::LABEL));
 
-        let scrolling = div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().pt(px(TOP)).pb(px(MARGIN)).px(px(MARGIN)).child(page));
+        let title = div().h(px(TOP)).flex_none().pl(px(MARGIN)).pt(px(12.0)).flex().items_center().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(self.tab.look().0);
+        let scrolling = div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().pb(px(MARGIN)).px(px(MARGIN)).child(page));
         let (scroll, thumb) = (self.scroll.clone(), colors.primary.opacity(0.22));
         let bar = canvas(
             |_, _, _| (),
@@ -782,7 +790,6 @@ impl Render for Settings {
             .track_focus(&self.focus)
             .size_full()
             .flex()
-            .bg(colors.window)
             .text_color(colors.primary)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
@@ -794,7 +801,7 @@ impl Render for Settings {
                 }),
             )
             .child(side)
-            .child(div().relative().flex_1().h_full().child(scrolling).child(bar))
+            .child(div().flex().flex_col().flex_1().h_full().bg(colors.window).child(title).child(div().relative().flex_1().min_h_0().child(scrolling).child(bar)))
     }
 }
 
@@ -818,6 +825,7 @@ pub fn open(cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(SIDE + WIDTH + 2.0 * MARGIN), px(HEIGHT)), cx))),
         titlebar: Some(TitlebarOptions { title: Some(t("Vela Settings").into()), appears_transparent: true, traffic_light_position: None }),
+        window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
         show: false,
         is_resizable: false,

@@ -11,7 +11,7 @@ use gpui::prelude::*;
 use gpui::{
     App, AsyncApp, Bounds, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, black, canvas, div, fill, img, point, px, rgb, size, white,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, black, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, white,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -27,24 +27,27 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 const W: f32 = 680.0;
-const INPUT_H: f32 = 56.0;
+const INPUT_H: f32 = 62.0;
 const ROW_H: f32 = 44.0;
 const ROWS: usize = 8;
-const PAD: f32 = 8.0;
+const PAD: f32 = 10.0;
 const LIST_Y: f32 = INPUT_H + PAD;
 const LIST_H: f32 = ROWS as f32 * ROW_H;
-const FOOTER_H: f32 = 36.0;
+const FOOTER_H: f32 = 42.0;
 const H: f32 = LIST_Y + LIST_H + PAD + FOOTER_H;
 const ICON: f32 = 32.0;
-const TEXT_X: f32 = 52.0;
+const ICON_X: f32 = PAD + 12.0;
+const TEXT_X: f32 = ICON_X + ICON + 10.0;
+const TOOLS_W: f32 = 132.0;
 const TEXT_SIZE: f32 = 17.0; // System font layout slows down at 18 pt.
 const CARET_H: f32 = 22.0;
 const ROOM: f32 = 4.0;
-const RADIUS: f32 = 14.0;
+const RADIUS: f32 = 19.0;
 const LIFT: f32 = 4.0;
 
 pub struct Palette {
     pub window: Hsla,
+    pub glass: Hsla,
     pub raised: Hsla,
     pub primary: Hsla,
     pub secondary: Hsla,
@@ -52,19 +55,26 @@ pub struct Palette {
     pub quiet: Hsla,
     pub faint: Hsla,
     pub line: Hsla,
+    pub selection: Hsla,
+    pub highlight: Hsla,
 }
 
-pub fn palette(dark: bool) -> Palette {
-    let ink = if dark { white() } else { black() };
+pub fn palette(dark: bool, accent: Hsla, solid: bool) -> Palette {
+    let ink = if dark { white() } else { rgb(0x121522).into() };
+    let window: Hsla = rgb(if dark { 0x191b22 } else { 0xf3f5fa }).into();
+    let highlight = accent.blend(ink.opacity(if dark { 0.34 } else { 0.18 }));
     Palette {
-        window: if dark { rgb(0x1e1e20) } else { rgb(0xf5f5f7) }.into(),
-        raised: if dark { rgb(0x2a2a2d) } else { rgb(0xffffff) }.into(),
-        primary: ink.opacity(if dark { 0.92 } else { 0.88 }),
-        secondary: ink.opacity(0.55),
+        window,
+        glass: window.opacity(if solid { 1.0 } else { 0.94 }),
+        raised: if dark { rgb(0x252831).into() } else { white() },
+        primary: ink.opacity(0.96),
+        secondary: ink.opacity(0.78),
         warning: rgb(if dark { 0xff6961 } else { 0xd70015 }).into(),
-        quiet: ink.opacity(0.36),
-        faint: ink.opacity(if dark { 0.09 } else { 0.06 }),
-        line: ink.opacity(if dark { 0.12 } else { 0.1 }),
+        quiet: ink.opacity(0.68),
+        faint: ink.opacity(if dark { 0.08 } else { 0.05 }),
+        line: ink.opacity(if dark { 0.105 } else { 0.09 }),
+        selection: highlight.opacity(if dark { 0.24 } else { 0.14 }),
+        highlight,
     }
 }
 
@@ -76,6 +86,34 @@ pub fn is_dark(window: &Window) -> bool {
 enum Mode {
     Search,
     Clipboard,
+}
+
+// Only the background travels. Actions follow sel immediately.
+struct SelectionMotion {
+    started: Instant,
+    shift: f32,
+    inset: f32,
+}
+
+impl SelectionMotion {
+    const DURATION: Duration = Duration::from_millis(130);
+
+    fn start(previous: Option<&Self>, from: usize, to: usize, now: Instant) -> Self {
+        let (shift, inset) = previous.map_or((0.0, 0.0), |motion| motion.sample(now));
+        let distance = (from as f32 - to as f32) * ROW_H + shift;
+        // Expand in place on large jumps instead of sweeping over unrelated results.
+        if distance.abs() > ROW_H * 1.75 {
+            Self { started: now, shift: 0.0, inset: 5.0 }
+        } else {
+            Self { started: now, shift: distance, inset }
+        }
+    }
+
+    fn sample(&self, now: Instant) -> (f32, f32) {
+        let t = (now.duration_since(self.started).as_secs_f32() / Self::DURATION.as_secs_f32()).min(1.0);
+        let remaining = (1.0 - t).powi(3);
+        (self.shift * remaining, self.inset * remaining)
+    }
 }
 
 pub struct Launcher {
@@ -105,6 +143,8 @@ pub struct Launcher {
     pending: bool,
     clips: Vec<usize>,
     sel: usize,
+    motion: Option<SelectionMotion>,
+    reduce_motion: bool,
     offset: f32,
     target: f32,
     bar: f32,
@@ -120,6 +160,7 @@ pub struct Launcher {
     rendered: Receiver<(usize, Sprite)>,
     dark: bool,
     accent: Hsla,
+    solid: bool,
 }
 
 enum Row {
@@ -222,6 +263,8 @@ impl Launcher {
             pending: false,
             clips: Vec::new(),
             sel: 0,
+            motion: None,
+            reduce_motion: false,
             offset: 0.0,
             target: 0.0,
             bar: 0.0,
@@ -230,6 +273,7 @@ impl Launcher {
             hover: None,
             dark: is_dark(window),
             accent: native::accent(),
+            solid: NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency(),
         };
         launcher.load(index, cx);
         launcher
@@ -332,6 +376,7 @@ impl Launcher {
         (self.update, self.arrived) = (self.known(), self.renewed());
         let after = self.notices();
         if after != before {
+            self.motion = None;
             self.sel = if self.sel >= before { self.sel + after - before } else { self.sel }.min(self.rows().saturating_sub(1));
             if self.target > 0.0 {
                 let moved = (after as f32 - before as f32) * ROW_H;
@@ -362,17 +407,21 @@ impl Launcher {
 
     fn step(&mut self, dt: f32) -> bool {
         let gap = self.target - self.offset;
-        self.offset = if gap.abs() < 0.3 { self.target } else { self.offset + gap * (1.0 - (-dt / 0.055).exp()) };
+        self.offset = if self.reduce_motion || gap.abs() < 0.3 { self.target } else { self.offset + gap * (1.0 - (-dt / 0.055).exp()) };
         let resting = self.offset == self.target && self.scrolled.is_none_or(|at| at.elapsed().as_secs_f32() > 0.8);
         self.bar = if resting { (self.bar - dt / 0.25).max(0.0) } else { 1.0 };
         resting && self.bar == 0.0
     }
 
     fn glide(&mut self, window: &mut Window) {
-        let Some(last) = self.ticked else { return };
-        let done = self.step(last.elapsed().as_secs_f32().min(0.05));
-        self.ticked = (!done).then(Instant::now);
-        if !done {
+        if let Some(last) = self.ticked {
+            let done = self.step(last.elapsed().as_secs_f32().min(0.05));
+            self.ticked = (!done).then(Instant::now);
+        }
+        if self.motion.as_ref().is_some_and(|motion| motion.started.elapsed() >= SelectionMotion::DURATION) {
+            self.motion = None;
+        }
+        if self.ticked.is_some() || self.motion.is_some() {
             window.request_animation_frame();
         }
     }
@@ -410,6 +459,7 @@ impl Launcher {
                 self.clips = clipboard::with(|clips| clips.iter().enumerate().filter(|(_, clip)| matches(clip)).map(|(at, _)| at).collect());
             }
         }
+        self.motion = None;
         (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (self.home(), 0.0, 0.0, 0.0, None, None);
         cx.notify();
     }
@@ -482,6 +532,7 @@ impl Launcher {
             self.sel = self.home();
         }
         if self.sel != selected {
+            self.motion = None;
             self.follow();
         }
         cx.notify();
@@ -539,8 +590,15 @@ impl Launcher {
         self.query.len() - word.len() + word.find(|c: char| !c.is_alphanumeric()).unwrap_or(word.len())
     }
 
+    fn select(&mut self, row: usize) {
+        if row != self.sel {
+            self.motion = (!self.reduce_motion).then(|| SelectionMotion::start(self.motion.as_ref(), self.sel, row, Instant::now()));
+            self.sel = row;
+        }
+    }
+
     fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
-        self.sel = self.sel.saturating_add_signed(by).min(self.rows().saturating_sub(1));
+        self.select(self.sel.saturating_add_signed(by).min(self.rows().saturating_sub(1)));
         self.follow();
         cx.notify();
     }
@@ -555,6 +613,12 @@ impl Launcher {
     }
 
     fn prepare(&mut self, cx: &mut Context<Self>) {
+        self.reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let solid = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
+        if self.solid != solid {
+            self.solid = solid;
+            cx.notify();
+        }
         if self.index.stale() {
             self.load(Index::load(), cx);
         }
@@ -690,10 +754,7 @@ impl Launcher {
                 self.put(selected, &text, cx);
             }
             (true, "enter") => self.reveal(cx),
-            (true, ",") => {
-                later(cx, hide);
-                settings::open(cx);
-            }
+            (true, ",") => Self::open_settings(cx),
             (true, "w") | (false, "escape") => later(cx, hide),
             (true, "backspace") => self.put(0..selected.end, "", cx),
             (true, "left") | (false, "home") => self.point(0, select, cx),
@@ -749,7 +810,7 @@ impl Launcher {
                 let moved = f32::from(event.position.x - from.x).hypot(f32::from(event.position.y - from.y));
                 if moved >= LIFT && let Some(moving) = native::dragged() && let Some((path, _)) = self.held.take() {
                     let top = LIST_Y + ((f32::from(from.y) - LIST_Y + self.offset) / ROW_H).floor() * ROW_H - self.offset + (ROW_H - ICON) / 2.0;
-                    let icon = NSRect::new(NSPoint::new((PAD + 12.0) as f64, top as f64), NSSize::new(ICON as f64, ICON as f64));
+                    let icon = NSRect::new(NSPoint::new(ICON_X as f64, top as f64), NSSize::new(ICON as f64, ICON as f64));
                     later(cx, move || carry(&path, icon, &moving));
                 }
                 return;
@@ -765,14 +826,14 @@ impl Launcher {
         let entered = self.hover.is_some_and(|before| before != row);
         self.hover = Some(row);
         if let Some(row) = row.filter(|row| entered && self.sel != *row) {
-            self.sel = row;
+            self.select(row);
             cx.notify();
         }
     }
 
     fn click(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.row_at(event.position) {
-            self.sel = row;
+            self.select(row);
             match self.path(row).map(String::from) {
                 Some(path) => self.held = Some((path, event.position)),
                 None => return self.activate(cx),
@@ -799,7 +860,7 @@ impl Launcher {
         if let Some((path, _)) = self.held.take()
             && let Some(row) = self.row_at(event.position).filter(|row| self.path(*row) == Some(&path))
         {
-            self.sel = row;
+            self.select(row);
             self.activate(cx);
         }
     }
@@ -811,6 +872,7 @@ impl Launcher {
     }
 
     fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.motion = None;
         match event.delta {
             // Trackpads supply their own momentum.
             ScrollDelta::Pixels(delta) => {
@@ -834,7 +896,7 @@ impl Launcher {
             let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
             let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
             let line = if empty {
-                let hint: SharedString = if this.mode == Mode::Clipboard { t("Search clipboard history") } else { t("Search apps and files, or calculate") }.into();
+                let hint: SharedString = if this.mode == Mode::Clipboard { t("Search clipboard history") } else { t("Search apps, files, and commands…") }.into();
                 window.text_system().shape_line(hint.clone(), px(TEXT_SIZE), &[run(hint.len(), quiet, None)], None)
             } else {
                 let composing = UnderlineStyle { thickness: px(1.0), color: Some(primary), wavy: false };
@@ -855,19 +917,60 @@ impl Launcher {
                     let chosen = Bounds::new(point(left + px(x(selected.start)), top), size(px(x(selected.end) - x(selected.start)), px(CARET_H)));
                     window.paint_quad(fill(chosen, accent.opacity(0.35)));
                 }
-                let _ = line.paint(point(left, bounds.top()), bounds.size.height, window, cx);
+                let origin = if empty { left + px(3.0) } else { left };
+                let _ = line.paint(point(origin, bounds.top()), bounds.size.height, window, cx);
                 if selected.is_empty() {
                     window.paint_quad(fill(caret, accent));
                 }
             });
             entity.update(cx, |this, _| (this.caret, this.field, this.shift, this.line) = (caret, bounds, shift, (!empty).then_some(line)));
         };
-        canvas(|_, _, _| (), paint).absolute().top_0().left(px(TEXT_X - ROOM)).w(px(W - TEXT_X - 16.0 + ROOM)).h(px(INPUT_H))
+        canvas(|_, _, _| (), paint).absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+    }
+
+    fn open_settings(cx: &mut Context<Self>) {
+        later(cx, hide);
+        settings::open(cx);
+    }
+
+    fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let (dark, hover) = (self.dark, colors.faint);
+        let gear = self.art("gear", || art::glyph("gearshape", 15.0, 20.0, dark, 0.72));
+        let settings = div().id("settings").h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
+            .hover(move |style| style.bg(hover))
+            .children(gear.map(|icon| img(icon).size(px(20.0))))
+            .child(keycap("⌘ ,", colors))
+            .on_click(cx.listener(|_, _, _, cx| Self::open_settings(cx)));
+        let mut tools = div().absolute().top(px((INPUT_H - 30.0) / 2.0)).right(px(14.0)).flex().items_center().gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !self.query.is_empty() {
+            let clear = self.art("clear", || art::glyph("xmark.circle.fill", 15.0, 20.0, dark, 0.56));
+            let button = div().id("clear").size(px(30.0)).flex().items_center().justify_center().rounded_full()
+                .hover(move |style| style.bg(hover))
+                .children(clear.map(|icon| img(icon).size(px(20.0))))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.put(0..this.query.len(), "", cx);
+                    later(cx, flush);
+                }));
+            tools = tools.child(button).child(div().w(px(1.0)).h(px(16.0)).bg(colors.line));
+        }
+        tools.child(settings)
+    }
+
+    fn highlight(&self, offset: f32, colors: &Palette) -> Div {
+        let (shift, inset) = self.motion.as_ref().map_or((0.0, 0.0), |motion| motion.sample(Instant::now()));
+        div()
+            .absolute()
+            .top(px(self.sel as f32 * ROW_H - offset + shift + inset))
+            .left(px(PAD + inset))
+            .w(px(W - 2.0 * (PAD + inset)))
+            .h(px(ROW_H - 2.0 * inset))
+            .rounded(px(11.0))
+            .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(colors.selection.opacity(0.58), 1.0)))
     }
 
     fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
-        let glyph = move |name: &str| art::glyph(name, 20.0, ICON as f64, dark, 0.85);
         let result = self.row(row);
         let warning = matches!(result, Some(Row::Access));
         let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match result {
@@ -901,9 +1004,10 @@ impl Launcher {
             Some(Row::Clip(at)) => {
                 let (line, time) = clipboard::with(|clips| clips.get(at).map_or_else(Default::default, |clip| (clip.line(), clip.time)));
                 let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
-                (line.into(), stamp, self.art("clip", || glyph("doc.on.clipboard")))
+                let symbol = if line.starts_with("https://") || line.starts_with("http://") { "link" } else { "text.alignleft" };
+                (line.into(), stamp, self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8)))
             }
-            Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Needed for reliable results that include all your files").into(), self.art("access", || art::tile("exclamationmark.triangle.fill", 0xff3b30, ICON as f64))),
+            Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Needed for reliable results that include all your files").into(), self.art("access", || art::tile("lock.shield.fill", 0xe39226, ICON as f64))),
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
                     State::Downloading(_) => update_status(&self.update).into(),
@@ -915,7 +1019,10 @@ impl Launcher {
             Some(Row::Updated) => (t("Vela was updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
             _ => (format!("= {}", self.calc.as_deref().unwrap_or_default()).into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
         };
-        div()
+        let icon = div().ml(px(ICON_X - PAD)).size(px(ICON)).flex_none().flex().items_center().justify_center()
+            .when(self.mode == Mode::Clipboard, |icon| icon.rounded(px(9.0)).bg(colors.faint))
+            .children(icon.map(|icon| img(icon).size(px(ICON))));
+        let item = div()
             .absolute()
             .top(px(y))
             .left(px(PAD))
@@ -923,14 +1030,19 @@ impl Launcher {
             .h(px(ROW_H))
             .flex()
             .items_center()
-            .rounded(px(8.0))
-            .when(selected, |row| row.bg(colors.faint))
-            .child(div().ml(px(12.0)).size(px(ICON)).flex_none().flex().items_center().justify_center().children(icon.map(|icon| img(icon))))
-            .child(div().ml(px(12.0)).flex_1().min_w_0().truncate().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).child(title))
-            .child(div().ml(px(12.0)).mr(px(14.0)).flex_none().max_w(px(330.0)).truncate().text_size(px(12.0)).text_color(if warning { colors.warning } else if selected { colors.secondary } else { colors.quiet }).child(detail))
+            .child(icon);
+        let label = div().ml(px(TEXT_X - ICON_X - ICON)).min_w_0().flex_1();
+        let detail = div().mr(px(14.0)).truncate().text_size(px(12.0)).text_color(if selected || warning { colors.secondary } else { colors.quiet }).child(detail);
+        if warning {
+            return item.child(label.flex().flex_col().line_height(px(17.0))
+                .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(detail));
+        }
+        item.child(label.truncate().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).child(title))
+            .child(detail.ml(px(12.0)).flex_none().max_w(px(330.0)))
     }
 
-    fn footer(&mut self, colors: &Palette) -> Div {
+    fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
             Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("Paste"), false),
             Some(Row::Calc | Row::Clip(_)) => (t("Copy"), false),
@@ -945,7 +1057,9 @@ impl Launcher {
             Some(Row::Updated) => (t("What’s New"), false),
             None => ("", false),
         };
-        let hints: [(&'static str, &[&'static str]); 3] = [(action, &["↵"]), (if finder { t("Show in Finder") } else { "" }, &["⌘", "↵"]), (t("Settings"), &["⌘", ","])];
+        let logo = self.art("vela", || art::icon_sprite(24.0));
+        let hover = colors.faint;
+        let button = |id: &'static str| div().id(id).px(px(8.0)).h(px(30.0)).flex().items_center().gap(px(7.0)).rounded(px(8.0)).hover(move |style| style.bg(hover));
         let mut bar = div()
             .absolute()
             .bottom(px(1.0))
@@ -955,22 +1069,31 @@ impl Launcher {
             .flex()
             .items_center()
             .rounded_b(px(RADIUS - 1.0))
-            .bg(colors.faint.opacity(0.04))
+            .px(px(12.0))
+            .bg(black().opacity(if self.dark { 0.13 } else { 0.025 }))
             .border_t_1()
             .border_color(colors.line)
             .text_size(px(12.0))
             .text_color(colors.secondary)
-            .child(div().ml(px(18.0)).child(if self.mode == Mode::Clipboard { t("Clipboard History") } else { "" }))
+            .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
+            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("Clipboard History") } else { "Vela" }))
             .child(div().flex_1());
-        for (text, keys) in hints.into_iter().filter(|hint| !hint.0.is_empty()) {
-            bar = bar.child(div().ml(px(18.0)).child(text));
-            for (i, key) in keys.iter().enumerate() {
-                let gap = if i == 0 { 7.0 } else { 3.0 };
-                bar = bar.child(div().ml(px(gap)).size(px(20.0)).flex_none().rounded(px(5.0)).bg(colors.faint).flex().items_center().justify_center().child(*key));
-            }
+        if finder {
+            bar = bar.child(button("finder").child(t("Show in Finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
+                .child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
         }
-        bar.child(div().w(px(14.0)).flex_none())
+        if !action.is_empty() {
+            bar = bar.child(button("activate").text_color(colors.primary).font_weight(FontWeight::SEMIBOLD).child(action)
+                .child(keycap("↵", colors).bg(colors.selection).text_color(colors.primary))
+                .on_click(cx.listener(|this, _, _, cx| this.activate(cx))));
+        }
+        bar
     }
+}
+
+fn keycap(keys: &'static str, colors: &Palette) -> Div {
+    div().h(px(20.0)).min_w(px(24.0)).px(px(5.0)).flex().flex_none().items_center().justify_center()
+        .rounded(px(6.0)).border_1().border_color(colors.line).bg(colors.faint).text_size(px(12.0)).text_color(colors.secondary).child(keys)
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -1043,33 +1166,37 @@ impl Render for Launcher {
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
-        let (colors, dark) = (palette(self.dark), self.dark);
+        let (colors, dark) = (palette(self.dark, self.accent, self.solid), self.dark);
         let lens = if self.mode == Mode::Clipboard {
-            self.art("clipboard", || art::glyph("doc.on.clipboard", 17.0, 28.0, dark, 0.55))
+            self.art("clipboard", || art::glyph("doc.on.clipboard", 18.0, 28.0, dark, 0.72))
         } else {
-            self.art("magnifier", || art::glyph("magnifyingglass", 18.0, 28.0, dark, 0.55))
+            self.art("magnifier", || art::glyph("magnifyingglass", 19.0, 28.0, dark, 0.72))
         };
         let root = div()
             .track_focus(&self.focus)
             .size_full()
             .relative()
-            .bg(colors.window)
+            .bg(colors.glass)
             .rounded(px(RADIUS))
             .border_1()
-            .border_color(colors.line)
+            .border_color(white().opacity(if dark { 0.22 } else { 0.72 }))
             .text_color(colors.primary)
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(Self::pointer))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
             .on_scroll_wheel(cx.listener(Self::wheel))
-            .child(div().absolute().top(px((INPUT_H - 28.0) / 2.0)).left(px(16.0)).size(px(28.0)).children(lens.map(|lens| img(lens).size(px(28.0)))))
-            .child(self.input(&colors, cx));
+            .child(div().absolute().top(px((INPUT_H - 28.0) / 2.0)).left(px(ICON_X + (ICON - 28.0) / 2.0)).size(px(28.0)).children(lens.map(|lens| img(lens).size(px(28.0)))))
+            .child(self.input(&colors, cx))
+            .child(self.tools(&colors, cx));
         if !self.expanded() {
             return root;
         }
         let offset = (self.offset * 2.0).round() / 2.0;
         let mut list = div().absolute().top(px(LIST_Y)).left_0().w_full().h(px(LIST_H)).overflow_hidden();
+        if self.sel < self.rows() {
+            list = list.child(self.highlight(offset, &colors));
+        }
         for row in (offset / ROW_H) as usize..self.rows() {
             let y = row as f32 * ROW_H - offset;
             if y >= LIST_H {
@@ -1078,17 +1205,21 @@ impl Render for Launcher {
             list = list.child(self.result(row, y, &colors));
         }
         if self.rows() == self.notices() && !self.pending {
-            let nothing = self.art("nothing", || art::glyph("magnifyingglass", 30.0, 48.0, dark, 0.25));
+            let nothing = self.art("nothing", || art::glyph("magnifyingglass", 26.0, 48.0, dark, 0.46));
+            let center = (LIST_H + self.notices() as f32 * ROW_H) / 2.0;
             list = list
-                .child(div().absolute().top(px(LIST_H * 0.4 - 48.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
-                .child(div().absolute().top(px(LIST_H * 0.4 + 6.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("No results")));
+                .child(div().absolute().top(px(center - 38.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
+                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("No results")));
         }
         if self.bar > 0.0 && self.rows() > ROWS {
             let length = (LIST_H * ROWS as f32 / self.rows() as f32).max(24.0);
             let start = (LIST_H - length) * offset / self.limit();
             list = list.child(div().absolute().top(px(start)).left(px(W - 6.0)).w(px(3.0)).h(px(length)).rounded(px(1.5)).bg(colors.primary.opacity(0.3 * self.bar)));
         }
-        root.child(div().absolute().top(px(INPUT_H)).left(px(1.0)).right(px(1.0)).h(px(1.0)).bg(colors.line)).child(list).child(self.footer(&colors))
+        // Keep the entire results area and its footer opaque even when blur is unavailable.
+        let body = div().absolute().top(px(INPUT_H)).bottom_0().left_0().right_0().rounded_b(px(RADIUS - 1.0)).bg(colors.window);
+        let divider = div().absolute().top(px(INPUT_H)).left(px(20.0)).right(px(20.0)).h(px(1.0)).bg(colors.line);
+        root.child(body).child(divider).child(list).child(self.footer(&colors, cx))
     }
 }
 
@@ -1430,6 +1561,43 @@ pub fn theme() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlight_reverses_from_its_current_position() {
+        let start = Instant::now();
+        let down = SelectionMotion::start(None, 1, 2, start);
+        assert_eq!(down.sample(start), (-ROW_H, 0.0));
+        let now = start + SelectionMotion::DURATION / 2;
+        let (shift, _) = down.sample(now);
+        assert!(shift > -ROW_H && shift < 0.0);
+        let up = SelectionMotion::start(Some(&down), 2, 1, now);
+        assert_eq!(up.sample(now).0, ROW_H + shift);
+        assert_eq!(up.sample(now + SelectionMotion::DURATION), (0.0, 0.0));
+    }
+
+    #[test]
+    fn highlight_expands_at_the_destination_on_long_jumps() {
+        let start = Instant::now();
+        let jump = SelectionMotion::start(None, 7, 0, start);
+        let (shift, inset) = jump.sample(start);
+        assert_eq!(shift, 0.0);
+        assert!(inset > 0.0 && inset < ROW_H / 2.0);
+        assert_eq!(jump.sample(start + SelectionMotion::DURATION), (0.0, 0.0));
+    }
+
+    #[test]
+    fn reduced_transparency_keeps_the_window_opaque() {
+        for dark in [false, true] {
+            let accent = rgb(0x0a84ff).into();
+            let normal = palette(dark, accent, false);
+            let reduced = palette(dark, accent, true);
+            assert_eq!(normal.window.a, 1.0);
+            assert!((0.94..1.0).contains(&normal.glass.a));
+            assert_eq!(reduced.glass.a, 1.0);
+            assert_eq!(reduced.glass, normal.window);
+            assert_eq!(reduced.selection, normal.selection);
+        }
+    }
 
     #[test]
     fn locking_in() {
