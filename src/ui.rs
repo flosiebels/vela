@@ -2,7 +2,7 @@
 
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
-use crate::index::{Action, Index, Kind};
+use crate::index::{Action, Hit, Index, Kind};
 use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
@@ -94,7 +94,7 @@ pub struct Launcher {
     moving: Option<(NSPoint, NSPoint)>,
     held: Option<(String, Point<Pixels>)>,
     recalled: usize,
-    hits: Vec<(i32, u32)>,
+    hits: Vec<Hit>,
     good: usize,
     calc: Option<String>,
     notice: bool,
@@ -135,7 +135,7 @@ enum Row {
 // Rasterize icons off the main thread, most used first.
 fn render_icons(index: &Index) -> Receiver<(usize, Sprite)> {
     let apps = index.entries.iter().enumerate().filter_map(|(i, e)| match &e.kind {
-        Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => Some((e.heat, i, path.clone())),
+        Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => Some((e.usage, i, path.clone())),
         Kind::Command(_) => None,
     });
     let mut apps: Vec<(f64, usize, String)> = apps.collect();
@@ -293,7 +293,7 @@ impl Launcher {
         }
         let Some(row) = row.checked_sub(self.above()) else { return Some(Row::Calc) };
         // Files fall between strong and weak matches.
-        let hit = |at: usize| self.hits.get(at).map(|hit| Row::Entry(hit.1 as usize));
+        let hit = |at: usize| self.hits.get(at).map(|hit| Row::Entry(hit.entry as usize));
         match row.checked_sub(self.good) {
             None => hit(row),
             Some(file) if file < self.files.len() => Some(Row::File(file)),
@@ -389,7 +389,7 @@ impl Launcher {
         match self.mode {
             Mode::Search => {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
-                self.good = self.hits.iter().take_while(|hit| hit.0 >= enough).count();
+                self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
                 let english = lang::code() == "en";
                 self.calc = calc::eval(&self.query, english).map(|result| if english { result } else { result.replace('.', ",") });
                 self.clips.clear();
@@ -415,7 +415,7 @@ impl Launcher {
     }
 
     fn fresh(&self, mut files: Vec<Found>) -> Vec<Found> {
-        files.retain(|file| !self.hits.iter().any(|hit| matches!(&self.index.entries[hit.1 as usize].kind, Kind::File(path) if *path == file.path)));
+        files.retain(|file| !self.hits.iter().any(|hit| matches!(&self.index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path)));
         files
     }
 
@@ -594,12 +594,14 @@ impl Launcher {
             Some(Row::File(at)) => {
                 let path = self.files[at].path.clone();
                 open(&path);
-                if self.index.opened(&path, &self.query) {
+                if real && self.index.opened(&path, &self.query) {
                     self.icons.push(art::file_icon(&path, ICON as f64));
                 }
             }
             Some(Row::Entry(i)) => {
-                self.index.used(i, &self.query);
+                if real {
+                    self.index.used(i, &self.query);
+                }
                 match &self.index.entries[i].kind {
                     Kind::App(path) if real => {
                         let path = path.clone();

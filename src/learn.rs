@@ -1,4 +1,4 @@
-//! Heat is the log2 of usage at a fixed epoch. Decay needs no per-use timestamps or periodic writes.
+//! Heat is the log2 of usage at a fixed epoch. Counts fade with time and new selections.
 
 use crate::config;
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HALF_LIFE: f64 = 30.0 * 86_400.0;
+const HISTORY_WEIGHT: f64 = 30.0;
 const PICKS: usize = 2000;
 const FILES: usize = 300;
 const QUERIES: usize = 30;
@@ -63,7 +64,7 @@ impl Learned {
     }
 
     fn parse(text: &str) -> Learned {
-        // Cap corrupt heat values before converting to integer scores.
+        // Bound corrupt heat values before converting them to usage counts.
         let (mut learned, most) = (Learned::default(), now() + 30.0);
         for line in text.lines() {
             let fields: Vec<&str> = line.split('\t').collect();
@@ -90,12 +91,28 @@ impl Learned {
         text
     }
 
+    // Leave room for one new selection. Scaling every count equally preserves
+    // the order and lets active users change habits without waiting a month.
+    fn make_room(&mut self, now: f64) {
+        let total: f64 = self.used.values().chain(self.files.values()).map(|heat| worth(*heat, now)).sum();
+        if total > HISTORY_WEIGHT - 1.0 {
+            let shift = (total / (HISTORY_WEIGHT - 1.0)).log2();
+            for heat in self.used.values_mut().chain(self.files.values_mut()).chain(self.kinds.values_mut()) {
+                *heat -= shift;
+            }
+            for (_, _, heat) in &mut self.picks {
+                *heat -= shift;
+            }
+        }
+    }
+
     pub fn note(&mut self, id: &str, file: bool, typed: &str, query: &str) {
         let odd = |text: &str| text.contains(['\t', '\n', '\r']);
         if self.off || odd(id) {
             return;
         }
         let now = now();
+        self.make_room(now);
         let heat = if file { &mut self.files } else { &mut self.used }.entry(id.to_string()).or_insert(f64::NEG_INFINITY);
         *heat = add(*heat, now);
         if let Some(kind) = Some(extension(id)).filter(|kind| file && !kind.is_empty()) {
@@ -167,6 +184,29 @@ mod tests {
         assert_eq!(worth(f64::NEG_INFINITY, 5.0), 0.0);
         let (old, new) = (add(add(once, 5.0), 5.0), add(f64::NEG_INFINITY, 6.5));
         assert_eq!(worth(old, 7.0) > worth(new, 7.0), worth(old, 70.0) > worth(new, 70.0));
+    }
+
+    #[test]
+    fn new_choices_can_overtake_a_long_history() {
+        let now = now();
+        let mut learned = Learned::default();
+        learned.used.insert("Editor".into(), now + 90f64.log2());
+        let file = "/notes.txt";
+        learned.files.insert(file.into(), now + 10f64.log2());
+        learned.kinds.insert("txt".into(), now + 10f64.log2());
+        learned.picks.push(("notes".into(), file.into(), now + 10f64.log2()));
+
+        learned.note(file, true, "notes", "notes");
+        assert!(learned.used["Editor"] > learned.files[file]);
+        for _ in 1..20 {
+            learned = Learned::parse(&learned.text());
+            learned.note(file, true, "notes", "notes");
+        }
+        assert!(learned.files[file] > learned.used["Editor"]);
+        assert_eq!(learned.files[file], learned.kinds["txt"]);
+        assert_eq!(learned.files[file], learned.picks[0].2);
+        let total = worth(learned.used["Editor"], now) + worth(learned.files[file], now);
+        assert!((total - HISTORY_WEIGHT).abs() < 0.001);
     }
 
     #[test]

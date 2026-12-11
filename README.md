@@ -11,6 +11,7 @@
 | | |
 | --- | --- |
 | Apps | Search by name in any of your system languages, even with typos. Vela closes immediately and starts the app in the background. Selecting an app that's already running brings it to the front. |
+| Recommendations | With “Learn from what I open” enabled, Vela ranks direct matches by how often you select them in the launcher. Apps, commands, settings panes and files follow the same rules. Older choices carry less weight as you make new ones. |
 | Files | Searches everything Spotlight has indexed. |
 | Clipboard history | Your last 200 copied texts, searchable and pasted straight into the app you are using. |
 | Window management | Snap the active window to a half of the screen, maximize or center it, or undo the last move. |
