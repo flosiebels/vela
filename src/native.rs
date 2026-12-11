@@ -3,10 +3,10 @@
 use gpui::{App, Hsla, Rgba};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-use objc2::{MainThreadMarker, class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSColor, NSColorSpace, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSView, NSWindow, NSWorkspace,
-    NSWorkspaceOpenConfiguration,
+    NSAutoresizingMaskOptions, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode, NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -51,8 +51,15 @@ pub fn view(window: &gpui::Window) -> Option<Retained<NSView>> {
 
 pub fn adopt(view: Retained<NSView>, radius: f64) -> Option<Native> {
     let window = view.window()?;
+    let content = window.contentView()?;
+    // Keep AppKit's material intact. GPUI's colorless blur can leave background text visible.
+    let backdrop = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(view.mtm()), content.bounds());
+    backdrop.setMaterial(NSVisualEffectMaterial::Popover);
+    backdrop.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    backdrop.setState(NSVisualEffectState::Active);
+    backdrop.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+    content.addSubview_positioned_relativeTo(&backdrop, NSWindowOrderingMode::Below, Some(&view));
     if radius > 0.0 {
-        let content = window.contentView()?;
         content.setWantsLayer(true);
         // SAFETY: CALayer properties, set with the types they are declared with.
         unsafe {

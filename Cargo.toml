@@ -22,10 +22,10 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString", "NSURL", "NSValue", "objc2-core-foundation",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "NSAppearance", "NSApplication", "NSBezierPath", "NSColor", "NSEvent",
+    "std", "NSAccessibility", "NSAppearance", "NSApplication", "NSBezierPath", "NSColor", "NSEvent",
     "NSFont", "NSFontDescriptor", "NSGraphics", "NSGraphicsContext", "NSImage",
     "NSPasteboard", "NSResponder", "NSRunningApplication", "NSScreen", "NSView",
-    "NSColorSpace", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-core-graphics",
+    "NSColorSpace", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-core-graphics",
 ] }
 
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std"] }
