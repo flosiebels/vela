@@ -37,6 +37,8 @@ pub enum Kind {
     FullScreen,
     Minimize,
     Close,
+    PreviousDisplay,
+    NextDisplay,
 }
 
 pub struct Control {
@@ -52,7 +54,7 @@ const fn control(kind: Kind, name: &'static str, id: &'static str, symbol: &'sta
     Control { kind, name, id, symbol, color, hotkey }
 }
 
-pub const CONTROLS: [Control; 10] = [
+pub const CONTROLS: [Control; 12] = [
     control(Kind::Left, "Left Half", "left", "rectangle.lefthalf.filled", 0x0a84ff, "ctrl+alt+left"),
     control(Kind::Right, "Right Half", "right", "rectangle.righthalf.filled", 0x0a84ff, "ctrl+alt+right"),
     control(Kind::Top, "Top Half", "top", "rectangle.tophalf.filled", 0x0a84ff, "ctrl+alt+up"),
@@ -63,6 +65,8 @@ pub const CONTROLS: [Control; 10] = [
     control(Kind::FullScreen, "Full Screen", "fullscreen", "arrow.up.left.and.arrow.down.right", 0x34c759, ""),
     control(Kind::Minimize, "Minimize Window", "minimize", "minus", 0xffb30f, ""),
     control(Kind::Close, "Close Window", "close", "xmark", 0xff3b30, ""),
+    control(Kind::PreviousDisplay, "Move to Previous Display", "previous_display", "arrow.left", 0x0a84ff, "ctrl+alt+shift+left"),
+    control(Kind::NextDisplay, "Move to Next Display", "next_display", "arrow.right", 0x0a84ff, "ctrl+alt+shift+right"),
 ];
 
 struct Element(*mut c_void);
@@ -114,10 +118,28 @@ impl Element {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Layout {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Maximized,
+    Floating { original: [f64; 2], anchor: [f64; 2] },
+}
+
+#[derive(Clone, Copy)]
+struct Move {
+    before: [f64; 4],
+    after: [f64; 4],
+    // Undoing a move also brings back the previous layout.
+    layout: Layout,
+}
+
 struct Moved {
     pid: i32,
     window: Element,
-    places: Vec<[f64; 4]>,
+    places: Vec<Move>,
 }
 
 static MOVED: Mutex<Vec<Moved>> = Mutex::new(Vec::new());
@@ -129,14 +151,29 @@ fn known(moved: &[Moved], pid: i32, window: &Element) -> Option<usize> {
     moved.iter().position(|known| known.pid == pid && unsafe { CFEqual(known.window.0, window.0) })
 }
 
-fn remember(pid: i32, window: Element, place: [f64; 4]) {
+fn last_move(pid: i32, window: &Element) -> Option<Move> {
+    let moved = crate::lock(&MOVED);
+    moved[known(&moved, pid, window)?].places.last().copied()
+}
+
+fn remember(pid: i32, window: Element, action: Move) {
     let mut moved = crate::lock(&MOVED);
-    let mut entry = match known(&moved, pid, &window) {
+    let known_at = known(&moved, pid, &window);
+    if action.before == action.after {
+        // Explicitly maximizing a window already fitted to the screen changes intent only.
+        if let Some(last) = known_at.and_then(|at| moved[at].places.last_mut()) {
+            *last = Move { before: last.before, ..action };
+        }
+        return;
+    }
+    let mut entry = match known_at {
         Some(at) => moved.remove(at),
         None => Moved { pid, window, places: Vec::new() },
     };
-    if entry.places.last() != Some(&place) {
-        entry.places.push(place);
+    if let Some(last) = entry.places.last_mut().filter(|last| last.before == action.before) {
+        *last = action;
+    } else {
+        entry.places.push(action);
     }
     let surplus = entry.places.len().saturating_sub(PLACES_KEPT);
     entry.places.drain(..surplus);
@@ -152,7 +189,7 @@ fn recall(pid: i32, window: &Element) -> Option<[f64; 4]> {
     if moved[at].places.is_empty() {
         moved.remove(at);
     }
-    place
+    place.map(|place| place.before)
 }
 
 // AX uses [left, top, width, height] from the primary screen’s top left. AppKit counts upward.
@@ -172,33 +209,97 @@ fn screen_of(window: [f64; 4], screens: &[Screen]) -> Option<[f64; 4]> {
     Some(if shown(most) > 0.0 { most.1 } else { screens[0].1 })
 }
 
-fn size(kind: Kind, size: [f64; 2], free: [f64; 4]) -> [f64; 2] {
-    let [_, _, width, height] = free;
-    let (half_width, half_height) = ((width / 2.0).floor(), (height / 2.0).floor());
-    match kind {
-        Kind::Left => [half_width, height],
-        Kind::Right => [width - half_width, height],
-        Kind::Top => [width, half_height],
-        Kind::Bottom => [width, height - half_height],
-        Kind::Maximize => [width, height],
-        _ => [size[0].min(width), size[1].min(height)],
-    }
+fn destination(kind: Kind, current: [f64; 4], screens: &[Screen]) -> Option<[f64; 4]> {
+    // Sort a copy so screen_of can still fall back to the primary display.
+    let mut ordered = screens.to_vec();
+    ordered.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    let at = ordered.iter().position(|screen| screen.1 == current)?;
+    let count = ordered.len();
+    let next = match kind {
+        Kind::PreviousDisplay => (at + count - 1) % count,
+        Kind::NextDisplay => (at + 1) % count,
+        _ => return None,
+    };
+    (ordered[next].1 != current).then_some(ordered[next].1)
 }
 
-// Recalculate after resizing because apps can enforce minimum sizes or increments.
-fn origin(kind: Kind, size: [f64; 2], free: [f64; 4]) -> [f64; 2] {
-    let [left, top, width, height] = free;
-    let x = match kind {
-        Kind::Right => left + width - size[0],
-        Kind::Center => left + ((width - size[0]) / 2.0).round(),
-        _ => left,
-    };
-    let y = match kind {
-        Kind::Bottom => top + height - size[1],
-        Kind::Center => top + ((height - size[1]) / 2.0).round(),
-        _ => top,
-    };
-    [x.max(left), y.max(top)]
+fn close_frame(a: [f64; 4], b: [f64; 4], tolerance: f64) -> bool {
+    a.into_iter().zip(b).all(|(x, y)| (x - y).abs() <= tolerance)
+}
+
+impl Layout {
+    fn for_action(kind: Kind, now: [f64; 4], free: [f64; 4], last: Option<Move>) -> Self {
+        match kind {
+            Kind::Left => return Self::Left,
+            Kind::Right => return Self::Right,
+            Kind::Top => return Self::Top,
+            Kind::Bottom => return Self::Bottom,
+            Kind::Maximize => return Self::Maximized,
+            _ => {}
+        }
+        // A floating window fitted to a smaller screen can look exactly maximized.
+        // An app's minimum width can also make a snapped window wider than half.
+        if kind != Kind::Center && let Some(previous) = last && close_frame(now, previous.after, 1.0) {
+            return previous.layout;
+        }
+        let original = match last {
+            Some(Move { after, layout: Self::Floating { original, .. }, .. }) if after[2..] == now[2..] => original,
+            _ => [now[2], now[3]],
+        };
+        if kind == Kind::Center {
+            return Self::Floating { original, anchor: [0.5; 2] };
+        }
+
+        // Recognize existing tiles even when another app placed the window.
+        // Allow small gaps and apps that round sizes to character cells.
+        for layout in [Self::Maximized, Self::Left, Self::Right, Self::Top, Self::Bottom] {
+            if close_frame(now, layout.target(free), 16.0) {
+                return layout;
+            }
+        }
+
+        let anchor = std::array::from_fn(|axis| {
+            let travel = free[axis + 2] - now[axis + 2];
+            let offset = now[axis] - free[axis];
+            if travel <= 0.0 || (offset - travel / 2.0).abs() <= 0.5 {
+                0.5
+            } else {
+                (offset / travel).clamp(0.0, 1.0)
+            }
+        });
+        Self::Floating { original, anchor }
+    }
+
+    fn size(self, free: [f64; 4]) -> [f64; 2] {
+        let [_, _, width, height] = free;
+        let (half_width, half_height) = ((width / 2.0).floor(), (height / 2.0).floor());
+        match self {
+            Self::Left => [half_width, height],
+            Self::Right => [width - half_width, height],
+            Self::Top => [width, half_height],
+            Self::Bottom => [width, height - half_height],
+            Self::Maximized => [width, height],
+            Self::Floating { original, .. } => [original[0].min(width), original[1].min(height)],
+        }
+    }
+
+    fn target(self, free: [f64; 4]) -> [f64; 4] {
+        self.frame(free, self.size(free))
+    }
+
+    // Re-anchor after resizing, since apps can enforce minimum sizes or increments.
+    fn frame(self, free: [f64; 4], given: [f64; 2]) -> [f64; 4] {
+        let anchor = match self {
+            Self::Right => [1.0, 0.0],
+            Self::Bottom => [0.0, 1.0],
+            Self::Left | Self::Top | Self::Maximized => [0.0, 0.0],
+            Self::Floating { anchor, .. } => anchor,
+        };
+        let [x, y] = std::array::from_fn(|axis| {
+            free[axis] + (anchor[axis] * (free[axis + 2] - given[axis]).max(0.0)).round()
+        });
+        [x, y, given[0], given[1]]
+    }
 }
 
 fn front(pid: i32) -> Option<Element> {
@@ -212,6 +313,23 @@ fn frame(window: &Element) -> Option<[f64; 4]> {
     Some([at[0], at[1], size[0], size[1]])
 }
 
+fn resize(window: &Element, now: [f64; 4], [x, y]: [f64; 2], wanted: [f64; 2], moving: bool) -> [f64; 2] {
+    // Shrink before positioning so the old frame doesn't extend past the
+    // destination. Grow only once the window is on the larger display.
+    let smaller = [wanted[0].min(now[2]), wanted[1].min(now[3])];
+    if smaller != [now[2], now[3]] {
+        window.put("AXSize", SIZE, smaller);
+    }
+    window.put("AXPosition", POINT, [x, y]);
+    if moving {
+        // Give AppKit time to update the window's screen before it constrains
+        // the new size to the old display's bounds. This runs on the AX worker.
+        std::thread::sleep(std::time::Duration::from_millis(35));
+    }
+    window.put("AXSize", SIZE, wanted);
+    window.pair("AXSize", SIZE).unwrap_or(wanted)
+}
+
 fn apply(kind: Kind, pid: i32, screens: &[Screen]) -> Option<()> {
     let window = front(pid)?;
     match kind {
@@ -221,22 +339,32 @@ fn apply(kind: Kind, pid: i32, screens: &[Screen]) -> Option<()> {
         Kind::FullScreen => window.turn("AXFullScreen", !window.is("AXFullScreen")),
         Kind::Back => {
             let [left, top, width, height] = recall(pid, &window)?;
+            let now = frame(&window).unwrap_or([left, top, width, height]);
+            let moving = screen_of(now, screens) != screen_of([left, top, width, height], screens);
+            resize(&window, now, [left, top], [width, height], moving);
             window.put("AXPosition", POINT, [left, top]);
-            window.put("AXSize", SIZE, [width, height]);
         }
         _ => {
             let now = frame(&window)?;
-            let free = screen_of(now, screens)?;
-            let wanted = size(kind, [now[2], now[3]], free);
-            // Move first so the requested size fits on the destination screen.
-            window.put("AXPosition", POINT, origin(kind, wanted, free));
-            window.put("AXSize", SIZE, wanted);
-            let given = window.pair("AXSize", SIZE).unwrap_or(wanted);
-            if given != wanted {
-                window.put("AXPosition", POINT, origin(kind, given, free));
-            }
-            if frame(&window).is_none_or(|after| after != now) {
-                remember(pid, window, now);
+            let current = screen_of(now, screens)?;
+            let moving = matches!(kind, Kind::PreviousDisplay | Kind::NextDisplay);
+            let free = if moving {
+                if window.is("AXFullScreen") {
+                    return None;
+                }
+                destination(kind, current, screens)?
+            } else {
+                current
+            };
+            let layout = Layout::for_action(kind, now, current, last_move(pid, &window));
+            let wanted = layout.size(free);
+            let [x, y, ..] = layout.frame(free, wanted);
+            let given = resize(&window, now, [x, y], wanted, moving);
+            let target = layout.frame(free, given);
+            window.put("AXPosition", POINT, [target[0], target[1]]);
+            let after = frame(&window).unwrap_or(target);
+            if !moving || screen_of(after, screens) == Some(free) {
+                remember(pid, window, Move { before: now, after, layout });
             }
         }
     }
@@ -274,6 +402,8 @@ fn worker() -> &'static Sender<(Kind, i32, Vec<Screen>)> {
 
 pub fn try_out(control: Option<&str>, pid: Option<i32>) {
     let Some(mtm) = MainThreadMarker::new() else { return };
+    // Without an application, visibleFrame includes the menu bar on secondary screens.
+    let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     let screens = screens(mtm);
     let Some(pid) = pid.or_else(native::front_pid) else { return println!("no app is in front") };
     println!("allowed: {}; app {pid}; screens {screens:?}", access::look_for_windows());
@@ -289,8 +419,8 @@ pub fn try_out(control: Option<&str>, pid: Option<i32>) {
         None => {
             let Some(free) = screen_of(now, &screens) else { return };
             for control in CONTROLS.iter().filter(|control| control.kind as usize <= Kind::Center as usize) {
-                let wanted = size(control.kind, [now[2], now[3]], free);
-                println!("{:<9} {:?} {wanted:?}", control.id, origin(control.kind, wanted, free));
+                let [x, y, w, h] = Layout::for_action(control.kind, now, free, None).target(free);
+                println!("{:<9} {:?} {:?}", control.id, [x, y], [w, h]);
             }
         }
     }
@@ -304,9 +434,7 @@ mod tests {
 
     fn placed(kind: Kind, window: [f64; 4]) -> [f64; 4] {
         let free = screen_of(window, &SCREENS).unwrap();
-        let size = size(kind, [window[2], window[3]], free);
-        let at = origin(kind, size, free);
-        [at[0], at[1], size[0], size[1]]
+        Layout::for_action(kind, window, free, None).target(free)
     }
 
     #[test]
@@ -324,10 +452,10 @@ mod tests {
     #[test]
     fn stubborn_windows() {
         let free = SCREENS[0].1;
-        assert_eq!(origin(Kind::Right, [900.0, 805.0], free), [540.0, 25.0]);
-        assert_eq!(origin(Kind::Left, [900.0, 805.0], free), [0.0, 25.0]);
-        assert_eq!(origin(Kind::Bottom, [1440.0, 500.0], free), [0.0, 330.0]);
-        assert_eq!(origin(Kind::Right, [1600.0, 805.0], free), [0.0, 25.0]);
+        assert_eq!(Layout::Right.frame(free, [900.0, 805.0]), [540.0, 25.0, 900.0, 805.0]);
+        assert_eq!(Layout::Left.frame(free, [900.0, 805.0]), [0.0, 25.0, 900.0, 805.0]);
+        assert_eq!(Layout::Bottom.frame(free, [1440.0, 500.0]), [0.0, 330.0, 1440.0, 500.0]);
+        assert_eq!(Layout::Right.frame(free, [1600.0, 805.0]), [0.0, 25.0, 1600.0, 805.0]);
     }
 
     #[test]
@@ -339,9 +467,113 @@ mod tests {
     }
 
     #[test]
-    fn going_back() {
+    fn display_order_and_wraparound() {
+        let [primary, right] = SCREENS;
+        let above = ([0.0, -900.0, 1440.0, 900.0], [0.0, -875.0, 1440.0, 875.0]);
+        let screens = [primary, right, above];
+        assert_eq!(destination(Kind::NextDisplay, primary.1, &screens), Some(right.1));
+        assert_eq!(destination(Kind::PreviousDisplay, primary.1, &screens), Some(above.1));
+        assert_eq!(destination(Kind::NextDisplay, right.1, &screens), Some(above.1));
+        assert_eq!(destination(Kind::PreviousDisplay, above.1, &screens), Some(right.1));
+        assert_eq!(destination(Kind::NextDisplay, primary.1, &[primary]), None);
+        assert_eq!(destination(Kind::PreviousDisplay, primary.1, &[]), None);
+    }
+
+    #[test]
+    fn recognize_tiles_without_history_in_both_directions() {
+        let [(_, small), (_, large)] = SCREENS;
+        for kind in [Kind::Left, Kind::Right, Kind::Top, Kind::Bottom, Kind::Maximize] {
+            let on_small = placed(kind, small);
+            let on_large = placed(kind, large);
+            assert_eq!(Layout::for_action(Kind::NextDisplay, on_small, small, None).target(large), on_large);
+            assert_eq!(Layout::for_action(Kind::PreviousDisplay, on_large, large, None).target(small), on_small);
+        }
+    }
+
+    #[test]
+    fn right_half_on_stacked_displays() {
+        let laptop = [0.0, 45.0, 1512.0, 866.0];
+        let external = [-516.0, -1410.0, 2560.0, 1410.0];
+        for now in [[756.0, 45.0, 756.0, 866.0], [760.0, 53.0, 744.0, 850.0]] {
+            let layout = Layout::for_action(Kind::NextDisplay, now, laptop, None);
+            assert_eq!(layout.target(external), [764.0, -1410.0, 1280.0, 1410.0]);
+        }
+    }
+
+    #[test]
+    fn remembered_snap_survives_minimum_width_until_manually_changed() {
+        let [(_, small), (_, large)] = SCREENS;
+        let layout = Layout::Right;
+        let after = layout.frame(small, [900.0, 805.0]);
+        let last = Some(Move { before: large, after, layout });
+        assert_eq!(Layout::for_action(Kind::NextDisplay, after, small, last).target(large), [2400.0, -155.0, 960.0, 1055.0]);
+        let resized = [540.0, 25.0, 900.0, 650.0];
+        assert_eq!(Layout::for_action(Kind::NextDisplay, resized, small, last).target(large), [2460.0, -155.0, 900.0, 650.0]);
+        let other_side = placed(Kind::Left, small);
+        assert_eq!(Layout::for_action(Kind::PreviousDisplay, other_side, small, last), Layout::Left);
+    }
+
+    #[test]
+    fn floating_windows_keep_their_anchor_and_center() {
+        let [(_, small), (_, large)] = SCREENS;
+        let centered = [320.0, 125.0, 800.0, 605.0];
+        let layout = Layout::for_action(Kind::NextDisplay, centered, small, None);
+        assert_eq!(layout.target(large), [2000.0, 70.0, 800.0, 605.0]);
+        let bottom_right = [640.0, 230.0, 800.0, 600.0];
+        let layout = Layout::for_action(Kind::NextDisplay, bottom_right, small, None);
+        assert_eq!(layout.frame(large, [900.0, 600.0]), [2460.0, 300.0, 900.0, 600.0]);
+        let centered = Layout::for_action(Kind::Center, bottom_right, small, None);
+        assert_eq!(centered.target(large), [2000.0, 73.0, 800.0, 600.0]);
+    }
+
+    fn test_window(pid: i32) -> Element {
         // SAFETY: creates an element for any process id.
-        let window = |pid: i32| Element::of(unsafe { AXUIElementCreateApplication(pid) }).unwrap();
+        Element::of(unsafe { AXUIElementCreateApplication(pid) }).unwrap()
+    }
+
+    #[test]
+    fn fitted_window_is_not_maximized_and_survives_undo() {
+        let pid = -10;
+        let window = || test_window(pid);
+        let [(_, small), (_, large)] = SCREENS;
+        let before = [1470.0, -140.0, 1800.0, 1000.0];
+        let layout = Layout::for_action(Kind::PreviousDisplay, before, large, None);
+        let after = layout.target(small);
+        assert_eq!(after, small);
+        remember(pid, window(), Move { before, after, layout });
+        let back = || Layout::for_action(Kind::NextDisplay, small, small, last_move(pid, &window()));
+        assert_eq!(back().target(large), before);
+        let medium = back().target([0.0, 0.0, 1600.0, 1200.0]);
+        assert_eq!(medium[2..], [1600.0, 1000.0]);
+        remember(pid, window(), Move { before: small, after: medium, layout: back() });
+        assert_eq!(recall(pid, &window()), Some(small));
+        assert_eq!(back().target(large), before);
+        // An explicit maximize overrides the fit even though its frame is identical.
+        remember(pid, window(), Move { before: small, after: small, layout: Layout::Maximized });
+        assert_eq!(back().target(large), large);
+        assert_eq!(recall(pid, &window()), Some(before));
+    }
+
+    #[test]
+    fn display_size_respects_resizing_and_other_windows() {
+        let pid = -11;
+        let [(_, small), (_, large)] = SCREENS;
+        let before = [1440.0, 0.0, 1750.0, 700.0];
+        let after = [0.0, 80.0, 1438.0, 700.0];
+        let layout = Layout::for_action(Kind::PreviousDisplay, before, large, None);
+        remember(pid, test_window(pid), Move { before, after, layout });
+        let next = |id, frame| Layout::for_action(Kind::NextDisplay, frame, small, last_move(pid, &test_window(id))).size(large);
+        assert_eq!(next(pid, after), [1750.0, 700.0]);
+        assert_eq!(next(-12, after), [1438.0, 700.0]);
+        assert_eq!(next(pid, [0.0, 50.0, 1438.0, 700.0]), [1750.0, 700.0]);
+        assert_eq!(next(pid, [0.0, 50.0, 1000.0, 700.0]), [1000.0, 700.0]);
+        recall(pid, &test_window(pid));
+    }
+
+    #[test]
+    fn going_back() {
+        let window = test_window;
+        let remember = |pid, window, before| remember(pid, window, Move { before, after: SCREENS[0].1, layout: Layout::Maximized });
         let (first, second) = ([10.0, 20.0, 800.0, 600.0], [0.0, 25.0, 720.0, 805.0]);
         assert_eq!(recall(-7, &window(-7)), None);
         remember(-7, window(-7), first);
