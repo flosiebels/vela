@@ -117,6 +117,9 @@ pub struct Settings {
 
 // SMAppService requires a bundle and macOS 13 or later.
 fn login_item() -> Option<Retained<AnyObject>> {
+    if config::test_instance() {
+        return None;
+    }
     // SAFETY: class and instance property getters returning objects.
     unsafe {
         let bundle: Retained<AnyObject> = msg_send![class!(NSBundle), mainBundle];
@@ -441,6 +444,9 @@ impl Settings {
 
     fn recorder(&self, slot: usize, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
         let (chosen, recording) = (hotkey::chosen(slot), self.recording == Some(slot));
+        if slot == hotkey::LAUNCHER && config::test_instance() {
+            return face(hotkey::label(&chosen), colors).id(("hotkey", slot));
+        }
         let title = match (recording, chosen.is_empty()) {
             (true, _) => t("Press a shortcut…").to_string(),
             (false, true) => t("None").to_string(),
@@ -542,7 +548,7 @@ impl Settings {
         let languages = std::iter::once(t("System language")).chain(lang::LANGUAGES.iter().map(|language| language.1)).collect();
         let language = lang::LANGUAGES.iter().position(|language| language.0 == config.language).map_or(0, |language| language + 1);
         let language = self.dropdown(Menu::Language, languages, language, Self::set_language, colors, cx);
-        let updates = update::ENABLED.then(|| self.updates(config, colors, cx));
+        let updates = update::enabled().then(|| self.updates(config, colors, cx));
         let system = vec![row(t("Open at login"), self.switch("login", Setting::Login, cx)), row(t("Menu bar icon"), self.switch("menu icon", Setting::MenuIcon, cx)), row(t("Language"), language)];
         page()
             .child(self.noted(card(vec![row(t("Hotkey"), self.recorder(hotkey::LAUNCHER, colors, cx))], colors), self.about == hotkey::LAUNCHER, colors))
@@ -638,7 +644,7 @@ impl Settings {
             allowed.push(access(t("Accessibility"), "ask keys", wanted, [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ")));
         }
         let nothing = t("No analytics, no crash reports, no account.");
-        let sent = match update::ENABLED {
+        let sent = match update::enabled() {
             true => {
                 let when = match config.updates >= update::CHECK {
                     true => t("Vela asks GitHub for the latest version when it starts and every 15 minutes, and downloads it from there."),
@@ -656,7 +662,7 @@ impl Settings {
         let stored = vec![
             detailed(t("Search history"), t("What you open and what you typed to find it."), on(config.history), colors),
             detailed(t("Clipboard history"), t("Keeps the last 200 texts you copied. Text from password managers is left out."), on(config.clipboard), colors),
-            row(quiet("~/Library/Application Support/Vela"), folder),
+            row(quiet(if config::test_instance() { "~/Library/Application Support/Vela Test" } else { "~/Library/Application Support/Vela" }), folder),
         ];
         let read = vec![
             row(t("Apps"), quiet(t("Names and icons"))),
@@ -753,7 +759,7 @@ impl Render for Settings {
         let (dark, hover) = (self.dark, colors.faint);
         let brand = div().flex().items_center().ml(px(4.0)).mb(px(20.0)).gap(px(8.0))
             .children(self.logo.clone().map(|logo| img(logo).size(px(36.0))))
-            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child("Vela"));
+            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(config::name()));
         let mut side = div().w(px(SIDE)).h_full().pt(px(44.0)).px(px(12.0)).flex().flex_none().flex_col().bg(colors.glass)
             .border_r_1().border_color(colors.line).text_size(px(13.0)).child(brand);
         for (at, tab) in TABS.into_iter().enumerate() {
@@ -899,13 +905,12 @@ pub fn status_item() {
         let item: Retained<AnyObject> = msg_send![&bar, statusItemWithLength: -2.0f64];
         let button: Option<Retained<AnyObject>> = msg_send![&item, button];
         if let Some(button) = button {
-            match art::mark_image(18.0) {
-                Some(sail) => {
-                    let _: () = msg_send![&button, setImage: &*sail];
-                }
-                None => {
-                    let _: () = msg_send![&button, setTitle: &*text("V")];
-                }
+            if config::test_instance() {
+                let _: () = msg_send![&button, setTitle: &*text(config::name())];
+            } else if let Some(sail) = art::mark_image(18.0) {
+                let _: () = msg_send![&button, setImage: &*sail];
+            } else {
+                let _: () = msg_send![&button, setTitle: &*text("V")];
             }
         }
         let allocated: Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];

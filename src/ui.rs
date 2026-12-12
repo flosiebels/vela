@@ -713,11 +713,9 @@ impl Launcher {
                 match &self.index.entries[i].kind {
                     Kind::App(path) if real => {
                         let path = path.clone();
-                        let threads = cx.background_executor().clone();
                         return later(cx, move || {
                             hide();
-                            // Resolving bundle symlinks can involve a slow volume.
-                            threads.spawn(async move { objc2::rc::autoreleasepool(|_| native::open_app(&path)) }).detach();
+                            native::open_app(&path);
                         });
                     }
                     Kind::App(_) => {}
@@ -1125,7 +1123,7 @@ impl Launcher {
             .text_size(px(12.0))
             .text_color(colors.secondary)
             .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
-            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("Clipboard History") } else { "Vela" }))
+            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("Clipboard History") } else { config::name() }))
             .child(div().flex_1());
         if finder {
             bar = bar.child(button("finder").child(t("Show in Finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))

@@ -10,7 +10,7 @@
 
 | | |
 | --- | --- |
-| Apps | Search by name in any of your system languages, even with typos. Vela closes immediately and starts the app in the background. Selecting an app that's already running brings it to the front. |
+| Apps | Search by name in any of your system languages, even with typos. Vela closes immediately and brings the selected app to the front, whether it's already running or just starting up. |
 | Recommendations | With “Learn from what I open” enabled, Vela ranks direct matches by how often you select them in the launcher. Apps, commands, settings panes and files follow the same rules. Older choices carry less weight as you make new ones. |
 | Files | Searches everything Spotlight has indexed. |
 | Web links | Type `youtube.com` or paste an HTTP or HTTPS link and press Return to open it in your default browser. Vela uses HTTPS when you leave out the scheme. |
@@ -50,6 +50,12 @@ nm -u target/release/vela | grep -E '_socket$|_connect$|_getaddrinfo|CFNetwork|N
 Settings, history and the clipboard are stored as plain text in `~/Library/Application Support/Vela`. A downloaded update waits there too.
 
 ## Build
+
+Run `cargo run` to test a development build alongside your installed copy. Press **⌥ Space** to open **Vela Test**. If your regular launcher uses the same shortcut, change its hotkey first. Quit the test copy from its **Vela Test** menu or press Ctrl+C in Terminal.
+
+Vela Test keeps its own settings and history in `~/Library/Application Support/Vela Test`. Clipboard history and window shortcuts start disabled. To test an optimized build, use `cargo run --release -- --test-instance`.
+
+To install a release build, run
 
 ```sh
 ./bundle.sh /Applications   # needs Rust: https://rustup.rs

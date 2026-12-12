@@ -358,7 +358,7 @@ impl Index {
             Action::Shell(_) => config.commands,
             Action::Clipboard => config.clipboard,
             Action::Window(_) => config.windows,
-            Action::Update => crate::update::ENABLED,
+            Action::Update => crate::update::enabled(),
             _ => true,
         };
         let mut entries = Vec::new();

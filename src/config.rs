@@ -1,7 +1,7 @@
 use crate::hotkey::{CLIPBOARD, LAUNCHER, SLOTS, WINDOWS};
 use crate::windows::CONTROLS;
 use std::path::PathBuf;
-use std::sync::{RwLock, RwLockReadGuard};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
 #[derive(Clone)]
 pub struct Config {
@@ -24,7 +24,7 @@ pub struct Config {
 const THEMES: [&str; 3] = ["system", "light", "dark"];
 pub const PLACE: (f64, f64) = (0.5, 0.8);
 
-static CONFIG: RwLock<Config> = RwLock::new(Config {
+const DEFAULT: Config = Config {
     hotkeys: [const { String::new() }; SLOTS],
     theme: 0,
     language: String::new(),
@@ -39,10 +39,21 @@ static CONFIG: RwLock<Config> = RwLock::new(Config {
     position: PLACE,
     windows: true,
     updates: crate::update::DOWNLOAD,
-});
+};
+
+static CONFIG: RwLock<Config> = RwLock::new(DEFAULT);
+static TEST_INSTANCE: OnceLock<bool> = OnceLock::new();
+
+pub fn test_instance() -> bool {
+    TEST_INSTANCE.get().copied().unwrap_or(false)
+}
+
+pub fn name() -> &'static str {
+    if test_instance() { "Vela Test" } else { "Vela" }
+}
 
 pub fn dir() -> PathBuf {
-    home().join("Library/Application Support/Vela")
+    home().join("Library/Application Support").join(name())
 }
 
 pub fn home() -> PathBuf {
@@ -53,19 +64,32 @@ pub fn get() -> RwLockReadGuard<'static, Config> {
     CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub fn load() {
-    let mut config = get().clone();
+pub fn load(test: bool) {
+    TEST_INSTANCE.set(test).expect("instance already selected");
+    let settings = std::fs::read_to_string(dir().join("settings")).unwrap_or_default();
+    let config = parse(&settings, test);
+    adjust(|current| *current = config);
+}
+
+fn parse(settings: &str, test: bool) -> Config {
+    let mut config = DEFAULT;
     config.hotkeys[LAUNCHER] = "alt+space".into();
-    config.hotkeys[CLIPBOARD] = "ctrl+alt+v".into();
-    for (slot, control) in config.hotkeys[WINDOWS..].iter_mut().zip(CONTROLS) {
-        *slot = control.hotkey.into();
+    if test {
+        config.clipboard = false;
+        config.windows = false;
+        config.asked = true;
+    } else {
+        config.hotkeys[CLIPBOARD] = "ctrl+alt+v".into();
+        for (slot, control) in config.hotkeys[WINDOWS..].iter_mut().zip(CONTROLS) {
+            *slot = control.hotkey.into();
+        }
     }
-    for line in std::fs::read_to_string(dir().join("settings")).unwrap_or_default().lines() {
+    for line in settings.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         let value = value.trim();
         let on = value == "yes";
         match key.trim() {
-            "hotkey" => config.hotkeys[LAUNCHER] = value.into(),
+            "hotkey" if !test => config.hotkeys[LAUNCHER] = value.into(),
             "theme" => config.theme = THEMES.iter().position(|theme| *theme == value).unwrap_or(0) as u8,
             "language" => config.language = value.into(),
             "history" => config.history = on,
@@ -90,7 +114,7 @@ pub fn load() {
             }
         }
     }
-    adjust(|current| *current = config);
+    config
 }
 
 pub fn adjust(change: impl FnOnce(&mut Config)) {
@@ -131,5 +155,23 @@ pub fn update(change: impl FnOnce(&mut Config)) {
         let _ = std::fs::rename(&tmp, file);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_instance_keeps_option_space_and_leaves_other_shortcuts_free() {
+        let settings = "hotkey = cmd+space\n";
+        let test = parse(settings, true);
+        assert_eq!(test.hotkeys[LAUNCHER], "alt+space");
+        assert!(test.hotkeys[CLIPBOARD..].iter().all(String::is_empty));
+        assert!(!test.clipboard && !test.windows);
+
+        let regular = parse(settings, false);
+        assert_eq!(regular.hotkeys[LAUNCHER], "cmd+space");
+        assert_eq!(regular.hotkeys[CLIPBOARD], "ctrl+alt+v");
     }
 }

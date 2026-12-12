@@ -55,14 +55,15 @@ fn main() {
     if updated {
         update::arrive();
     }
-    let first_run = !config::dir().join("settings").exists();
-    config::load();
+    let test_instance = mode == "--test-instance" || (cfg!(debug_assertions) && mode.is_empty());
+    config::load(test_instance);
+    let first_run = !test_instance && !config::dir().join("settings").exists();
 
     let _ = std::fs::create_dir_all(config::dir());
     let lock = std::fs::File::create(config::dir().join("lock")).ok();
     // SAFETY: We own the fd. Only a replacement process waits for the previous instance to exit.
     if exclusive && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
-        return eprintln!("vela is already running");
+        return eprintln!("{} is already running", config::name());
     }
     if mode == "--shot" {
         config::adjust(|config| {
@@ -148,6 +149,9 @@ fn main() {
                 std::process::exit(0);
             }
             let listening = hotkey::set(hotkey::LAUNCHER, &config::get().hotkeys[hotkey::LAUNCHER]);
+            if test_instance {
+                eprintln!("Vela Test — Option+Space {}", if listening { "ready" } else { "already in use" });
+            }
             if mode == "--startup" {
                 println!("ready in {:.1?}", start.elapsed());
                 std::process::exit(0);

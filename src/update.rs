@@ -27,7 +27,9 @@ unsafe extern "C" {
     fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
 }
 
-pub const ENABLED: bool = cfg!(feature = "updates");
+pub fn enabled() -> bool {
+    cfg!(feature = "updates") && !config::test_instance()
+}
 
 pub const CHECK: u8 = 1;
 pub const DOWNLOAD: u8 = 2;
@@ -374,7 +376,7 @@ pub fn follow() {
 }
 
 pub fn restore() {
-    if ENABLED && stage().exists() {
+    if enabled() && stage().exists() {
         match verified(&staged()) {
             Some(version) => set(State::Ready(version)),
             None => clear(),
@@ -384,7 +386,7 @@ pub fn restore() {
 
 // Use wall time so checks overdue after sleep run on wake.
 pub fn watch() {
-    if !ENABLED {
+    if !enabled() {
         return;
     }
     restore();
@@ -398,7 +400,7 @@ pub fn watch() {
 }
 
 pub fn due() -> bool {
-    ENABLED && config::get().updates == INSTALL && matches!(state(), State::Ready(_)) && !STUCK.load(Ordering::Relaxed)
+    enabled() && config::get().updates == INSTALL && matches!(state(), State::Ready(_)) && !STUCK.load(Ordering::Relaxed)
 }
 
 pub fn install() -> bool {
@@ -537,7 +539,7 @@ fn try_watching() {
 
 pub fn try_out(archive: Option<&str>) {
     println!("Vela {VERSION}, {}", bundle().map_or("not run from an app".into(), |app| format!("run from {}", app.display())));
-    if !ENABLED {
+    if !enabled() {
         return println!("built without the `updates` feature: this copy does not look for newer versions");
     }
     println!("updates: {}", MODES[config::get().updates.min(INSTALL) as usize]);
