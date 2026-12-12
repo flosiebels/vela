@@ -86,12 +86,12 @@ const TABS: [Tab; 6] = [Tab::General, Tab::Appearance, Tab::Search, Tab::Clipboa
 impl Tab {
     fn look(self) -> (&'static str, &'static str) {
         match self {
-            Tab::General => (t("General"), "gearshape"),
-            Tab::Appearance => (t("Appearance"), "circle.lefthalf.filled"),
-            Tab::Search => (t("Search"), "magnifyingglass"),
-            Tab::Clipboard => (t("Clipboard"), "doc.on.clipboard"),
-            Tab::Windows => (t("Window controls"), "macwindow"),
-            Tab::Privacy => (t("Privacy"), "hand.raised"),
+            Tab::General => (t("settings.tab.general.title"), "gearshape"),
+            Tab::Appearance => (t("settings.tab.appearance.title"), "circle.lefthalf.filled"),
+            Tab::Search => (t("settings.tab.search.title"), "magnifyingglass"),
+            Tab::Clipboard => (t("settings.tab.clipboard.title"), "doc.on.clipboard"),
+            Tab::Windows => (t("settings.tab.windows.title"), "macwindow"),
+            Tab::Privacy => (t("settings.tab.privacy.title"), "hand.raised"),
         }
     }
 }
@@ -282,9 +282,9 @@ impl Settings {
     }
 
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let detail = t("This is needed to show you reliable search results that include all files on this Mac. macOS grants it only in System Settings.");
-        let answers = [PromptButton::ok(t("Open System Settings")), PromptButton::cancel(t("Not Now"))];
-        let answer = window.prompt(PromptLevel::Info, t("Vela needs Full Disk Access"), Some(detail), &answers, cx);
+        let detail = t("permission.disk.prompt.message");
+        let answers = [PromptButton::ok(t("action.open_system_settings")), PromptButton::cancel(t("action.not_now"))];
+        let answer = window.prompt(PromptLevel::Info, t("permission.disk.prompt.title"), Some(detail), &answers, cx);
         cx.spawn(async move |this, cx| {
             if answer.await == Ok(0) {
                 access::open_settings(access::FULL_DISK);
@@ -305,7 +305,7 @@ impl Settings {
     fn finish(&mut self, failed: bool) {
         let Some(slot) = self.recording.take() else { return };
         self.warn = !hotkey::listen(slot) || failed;
-        self.note = if self.warn { t("That shortcut is not available.") } else { "" };
+        self.note = if self.warn { t("hotkey.unavailable") } else { "" };
     }
 
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -345,7 +345,7 @@ impl Settings {
             config::update(|config| config.language = code.into());
             lang::choose(code);
             (self.note, self.warn) = ("", false);
-            window.set_window_title(t("Vela Settings"));
+            window.set_window_title(t("settings.window.title"));
             ui::reload(cx);
             later(cx, status_item);
         }
@@ -371,13 +371,13 @@ impl Settings {
 
     fn updates(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
         use update::State;
-        let modes = vec![t("Install automatically"), t("Download automatically"), t("Check automatically"), t("Check manually")];
+        let modes = vec![t("updates.mode.install.title"), t("updates.mode.download.title"), t("updates.mode.check.title"), t("updates.mode.manual.title")];
         let chosen = (update::INSTALL - config.updates.min(update::INSTALL)) as usize;
         let about = [
-            t("Vela downloads and installs them on its own, while none of its windows is open."),
-            t("Vela downloads them on its own. They wait at the top of the results until you press ↵."),
-            t("Vela only looks for them. One it finds waits at the top of the results, and ↵ downloads and installs it."),
-            t("Vela connects to nothing until you tell it to look."),
+            t("updates.mode.install.description"),
+            t("updates.mode.download.description"),
+            t("updates.mode.check.description"),
+            t("updates.mode.manual.description"),
         ][chosen];
         let mode = self.dropdown(Menu::Updates, modes, chosen, Self::set_updates, colors, cx);
 
@@ -385,34 +385,34 @@ impl Settings {
         let named = |text: &str, version: &str| SharedString::from(text.replace("{}", version));
         let headline = match &state {
             State::Idle => update::LABEL.into(),
-            State::Checking => t("Checking…").into(),
-            State::Current => named(t("Vela {} is up to date"), update::VERSION),
-            State::Failed => t("GitHub did not answer").into(),
-            State::Found(version) if held => named(t("Vela {} could not be downloaded"), version),
-            State::Found(version) => named(t("Vela {} is available"), version),
-            State::Downloading(version) => named(t("Downloading Vela {}…"), version),
-            State::Ready(version) => named(t("Vela {} is ready to install"), version),
+            State::Checking => t("updates.status.checking").into(),
+            State::Current => named(t("updates.version.current"), update::VERSION),
+            State::Failed => t("updates.github_unavailable").into(),
+            State::Found(version) if held => named(t("updates.version.download_failed"), version),
+            State::Found(version) => named(t("updates.version.available"), version),
+            State::Downloading(version) => named(t("updates.version.downloading"), version),
+            State::Ready(version) => named(t("updates.version.ready"), version),
         };
-        let checked = || update::checked().map(|at| named(t("Last checked: {}"), &clipboard::stamp(at)));
-        let again = |from: u8| (config.updates >= from).then(|| SharedString::from(t("Vela will try again by itself.")));
+        let checked = || update::checked().map(|at| named(t("updates.last_checked"), &clipboard::stamp(at)));
+        let again = |from: u8| (config.updates >= from).then(|| SharedString::from(t("updates.retry")));
         let (note, news) = match &state {
             State::Current => (checked(), update::updated().then_some(update::VERSION.to_string())),
             State::Checking => (checked(), None),
             State::Failed => (again(update::CHECK).or_else(checked), None),
             State::Found(version) if held => (again(update::DOWNLOAD).filter(|_| update::retried()), Some(version.clone())),
-            State::Found(version) => (Some(named(t("You have Vela {}"), update::VERSION)), Some(version.clone())),
-            State::Ready(version) => (update::due().then(|| t("Installs by itself once this window is closed.").into()), Some(version.clone())),
+            State::Found(version) => (Some(named(t("updates.version.installed"), update::VERSION)), Some(version.clone())),
+            State::Ready(version) => (update::due().then(|| t("updates.install_on_close").into()), Some(version.clone())),
             State::Idle | State::Downloading(_) => (None, None),
         };
         let mut detail = div().flex().flex_wrap().gap_x(px(6.0)).children(note.map(|note| div().min_w_0().child(note)));
         if let Some(version) = news {
-            let link = div().id("news").text_color(self.accent).hover(|style| style.opacity(0.7)).child(t("What’s New"));
+            let link = div().id("news").text_color(self.accent).hover(|style| style.opacity(0.7)).child(t("updates.action.whats_new"));
             detail = detail.child(link.on_click(move |_, _, _| update::open_notes(&version)));
         }
         let next = match state {
-            State::Ready(_) => self.button("update", t("Install and Restart"), colors).on_click(|_, _, cx| ui::install(cx)).into_any_element(),
+            State::Ready(_) => self.button("update", t("updates.action.install"), colors).on_click(|_, _, cx| ui::install(cx)).into_any_element(),
             State::Found(_) => self
-                .button("update", t("Download and Install"), colors)
+                .button("update", t("updates.action.download"), colors)
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
                     if update::claim() {
                         ui::updating(cx, &[update::download], true);
@@ -420,13 +420,13 @@ impl Settings {
                     cx.notify();
                 }))
                 .into_any_element(),
-            State::Checking => face(t("Check Now"), colors).opacity(0.4).into_any_element(),
+            State::Checking => face(t("updates.action.check"), colors).opacity(0.4).into_any_element(),
             State::Downloading(_) => div().into_any_element(),
-            _ => self.button("update", t("Check Now"), colors).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check(cx))).into_any_element(),
+            _ => self.button("update", t("updates.action.check"), colors).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check(cx))).into_any_element(),
         };
         // Reserve height so the card stays put during checks.
         let status = detailed(headline, detail, next, colors).min_h(px(56.0));
-        section(t("Updates"), card(vec![status, detailed(t("New versions"), about, mode, colors)], colors), colors)
+        section(t("updates.title"), card(vec![status, detailed(t("updates.mode.title"), about, mode, colors)], colors), colors)
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
@@ -448,8 +448,8 @@ impl Settings {
             return face(hotkey::label(&chosen), colors).id(("hotkey", slot));
         }
         let title = match (recording, chosen.is_empty()) {
-            (true, _) => t("Press a shortcut…").to_string(),
-            (false, true) => t("None").to_string(),
+            (true, _) => t("hotkey.record").to_string(),
+            (false, true) => t("hotkey.none").to_string(),
             (false, false) => hotkey::label(&chosen),
         };
         let button = self.button(("hotkey", slot), title, colors)
@@ -459,7 +459,7 @@ impl Settings {
             this.finish(false);
             hotkey::clear(slot);
             (this.recording, this.about, this.warn) = (Some(slot), slot, false);
-            this.note = if slot == hotkey::LAUNCHER { "" } else { t("Press ⌫ to remove the shortcut.") };
+            this.note = if slot == hotkey::LAUNCHER { "" } else { t("hotkey.remove") };
             cx.notify();
         }))
     }
@@ -482,7 +482,7 @@ impl Settings {
     fn themes(&self, chosen: u8, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let lit = if self.dark { white().opacity(0.2) } else { white() };
         let mut row = div().flex().flex_none().p(px(2.0)).rounded(px(8.0)).bg(colors.faint).text_size(px(12.0));
-        for (i, title) in [t("Automatic"), t("Light"), t("Dark")].into_iter().enumerate() {
+        for (i, title) in [t("theme.automatic"), t("theme.light"), t("theme.dark")].into_iter().enumerate() {
             let part = div().id(("theme", i)).h(px(22.0)).px(px(11.0)).flex().items_center().rounded(px(6.0)).child(title);
             let part = if i == chosen as usize { part.bg(lit).shadow_sm() } else { part.text_color(colors.secondary) };
             row = row.child(part.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
@@ -545,22 +545,22 @@ impl Settings {
     }
 
     fn general(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let languages = std::iter::once(t("System language")).chain(lang::LANGUAGES.iter().map(|language| language.1)).collect();
+        let languages = std::iter::once(t("settings.general.system_language")).chain(lang::LANGUAGES.iter().map(|language| language.1)).collect();
         let language = lang::LANGUAGES.iter().position(|language| language.0 == config.language).map_or(0, |language| language + 1);
         let language = self.dropdown(Menu::Language, languages, language, Self::set_language, colors, cx);
         let updates = update::enabled().then(|| self.updates(config, colors, cx));
-        let system = vec![row(t("Open at login"), self.switch("login", Setting::Login, cx)), row(t("Menu bar icon"), self.switch("menu icon", Setting::MenuIcon, cx)), row(t("Language"), language)];
+        let system = vec![row(t("settings.general.open_at_login"), self.switch("login", Setting::Login, cx)), row(t("settings.general.menu_bar_icon"), self.switch("menu icon", Setting::MenuIcon, cx)), row(t("settings.general.language"), language)];
         page()
-            .child(self.noted(card(vec![row(t("Hotkey"), self.recorder(hotkey::LAUNCHER, colors, cx))], colors), self.about == hotkey::LAUNCHER, colors))
+            .child(self.noted(card(vec![row(t("hotkey.title"), self.recorder(hotkey::LAUNCHER, colors, cx))], colors), self.about == hotkey::LAUNCHER, colors))
             .child(card(system, colors))
             .children(updates)
-            .child(self.button("quit", t("Quit Vela"), colors).on_click(|_, _, cx| cx.quit()))
+            .child(self.button("quit", t("settings.general.quit"), colors).on_click(|_, _, cx| cx.quit()))
     }
 
     fn appearance(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let theme = self.themes(config.theme, colors, cx);
         let layouts = div().flex().gap(px(16.0)).child(self.layout(true, config.compact, colors, cx)).child(self.layout(false, !config.compact, colors, cx));
-        let reset = self.button("reset", t("Reset position"), colors);
+        let reset = self.button("reset", t("settings.appearance.reset_position"), colors);
         let reset = match config.position == config::PLACE {
             true => reset.opacity(0.4),
             false => reset.on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -568,12 +568,12 @@ impl Settings {
                 cx.notify();
             })),
         };
-        let drag = detailed(t("Move by dragging"), t("Drag the search field. It snaps to the edges and the middle of the screen."), self.switch("drag", Setting::Drag, cx), colors);
-        page().child(card(vec![row(t("Theme"), theme)], colors)).child(layouts).child(card(vec![drag], colors)).child(reset)
+        let drag = detailed(t("settings.appearance.drag.title"), t("settings.appearance.drag.description"), self.switch("drag", Setting::Drag, cx), colors);
+        page().child(card(vec![row(t("theme.title"), theme)], colors)).child(layouts).child(card(vec![drag], colors)).child(reset)
     }
 
     fn layout(&self, compact: bool, chosen: bool, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (title, detail) = if compact { (t("Compact"), t("Shows results only once you type.")) } else { (t("Expanded"), t("Always shows results.")) };
+        let (title, detail) = if compact { (t("settings.appearance.compact.title"), t("settings.appearance.compact.description")) } else { (t("settings.appearance.expanded.title"), t("settings.appearance.expanded.description")) };
         let ring = if chosen { self.accent } else { transparent_black() };
         let picture = div().h(px(124.0)).flex().items_center().justify_center().rounded(px(13.0)).bg(if chosen { colors.selection } else { colors.faint }).border_2().border_color(ring).child(small(!compact, colors));
         div()
@@ -593,22 +593,22 @@ impl Settings {
     }
 
     fn search(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let forget = self.button("forget", t("Clear history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+        let forget = self.button("forget", t("settings.search.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
             learn::forget();
             ui::reload(cx);
         }));
-        let commands = format!("{}, {}, {} …", t("Sleep"), t("Restart"), t("Empty Trash"));
-        let results = vec![row(t("Files and folders"), self.switch("files", Setting::Files, cx)), detailed(t("System commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];
-        let learn = t("Shows what you use most first. ↑ in the empty search field brings back earlier searches.");
-        page().child(card(results, colors)).child(card(vec![detailed(t("Learn from what I open"), learn, self.switch("history", Setting::History, cx), colors)], colors)).child(forget)
+        let commands = format!("{}, {}, {} …", t("command.system.sleep"), t("command.system.restart"), t("command.system.empty_trash"));
+        let results = vec![row(t("settings.search.files"), self.switch("files", Setting::Files, cx)), detailed(t("settings.search.system_commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];
+        let learn = t("settings.search.learn.description");
+        page().child(card(results, colors)).child(card(vec![detailed(t("settings.search.learn.title"), learn, self.switch("history", Setting::History, cx), colors)], colors)).child(forget)
     }
 
     fn clipboard(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let mut rows = vec![detailed(t("Clipboard history"), t("Keeps the last 200 texts you copied. Text from password managers is left out."), self.switch("clipboard", Setting::Clipboard, cx), colors)];
+        let mut rows = vec![detailed(t("settings.clipboard.history.title"), t("settings.clipboard.history.description"), self.switch("clipboard", Setting::Clipboard, cx), colors)];
         if config.clipboard {
-            rows.push(row(t("Hotkey"), self.recorder(hotkey::CLIPBOARD, colors, cx)));
+            rows.push(row(t("hotkey.title"), self.recorder(hotkey::CLIPBOARD, colors, cx)));
         }
-        let forget = self.button("forget clips", t("Clear clipboard history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+        let forget = self.button("forget clips", t("settings.clipboard.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
             clipboard::clear();
             ui::redraw(cx);
         }));
@@ -616,8 +616,8 @@ impl Settings {
     }
 
     fn windows(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let what = t("Arrange, minimize or close the window you are using, with a shortcut or from the search field.");
-        let page = page().child(card(vec![detailed(t("Window controls"), what, self.switch("windows", Setting::Windows, cx), colors)], colors));
+        let what = t("settings.windows.controls.description");
+        let page = page().child(card(vec![detailed(t("settings.windows.controls.title"), what, self.switch("windows", Setting::Windows, cx), colors)], colors));
         if !config.windows {
             return page;
         }
@@ -625,56 +625,56 @@ impl Settings {
         for (at, control) in windows::CONTROLS.iter().enumerate() {
             let symbol = self.symbols.entry(control.symbol).or_insert_with(|| art::glyph(control.symbol, 13.0, 18.0, dark, 0.75)).clone();
             let symbol = div().size(px(18.0)).flex_none().children(symbol.map(|symbol| img(symbol).size(px(18.0))));
-            rows.push(row(div().flex().items_center().child(symbol).child(div().ml(px(9.0)).child(t(control.name))), self.recorder(hotkey::WINDOWS + at, colors, cx)).h(px(36.0)));
+            rows.push(row(div().flex().items_center().child(symbol).child(div().ml(px(9.0)).child(t(control.key))), self.recorder(hotkey::WINDOWS + at, colors, cx)).h(px(36.0)));
         }
         page.child(self.noted(card(rows, colors), self.about >= hotkey::WINDOWS, colors))
     }
 
     fn privacy(&mut self, config: &config::Config, colors: &Palette) -> Div {
         let quiet = |text: &'static str| div().flex_none().text_size(px(12.0)).text_color(colors.secondary).child(text);
-        let on = |on: bool| quiet(if on { t("On") } else { t("Off") });
+        let on = |on: bool| quiet(if on { t("state.on") } else { t("state.off") });
         let access = |title: &'static str, id: &'static str, what: u8, why: String| match access::allowed(what) {
-            true => row(title, quiet(t("Allowed"))),
-            false => detailed(title, why, self.button(id, t("Allow…"), colors).on_click(move |_, _, _| access::open_settings(what)), colors),
+            true => row(title, quiet(t("permission.allowed"))),
+            false => detailed(title, why, self.button(id, t("permission.allow"), colors).on_click(move |_, _, _| access::open_settings(what)), colors),
         };
-        let (mut allowed, wanted) = (vec![access(t("Full Disk Access"), "ask disk", access::FULL_DISK, format!("{}. {}", t("Needed for reliable results that include all your files"), t("Reopen Vela after allowing it.")))], access::wanted());
+        let (mut allowed, wanted) = (vec![access(t("permission.disk.title"), "ask disk", access::FULL_DISK, format!("{}. {}", t("permission.disk.description"), t("permission.disk.reopen")))], access::wanted());
         if wanted != 0 {
-            let pasting = config.clipboard.then(|| t("Lets Vela paste a clipboard entry into the app you are using."));
-            let moving = config.windows.then(|| t("Lets the window controls move, resize and close the window you are using. Vela never reads what a window shows."));
-            allowed.push(access(t("Accessibility"), "ask keys", wanted, [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ")));
+            let pasting = config.clipboard.then(|| t("permission.accessibility.paste"));
+            let moving = config.windows.then(|| t("permission.accessibility.windows"));
+            allowed.push(access(t("permission.accessibility.title"), "ask keys", wanted, [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ")));
         }
-        let nothing = t("No analytics, no crash reports, no account.");
+        let nothing = t("settings.privacy.sent.no_analytics");
         let sent = match update::enabled() {
             true => {
                 let when = match config.updates >= update::CHECK {
-                    true => t("Vela asks GitHub for the latest version when it starts and every 15 minutes, and downloads it from there."),
-                    false => t("Vela asks GitHub for the latest version only when you tell it to, and downloads it from there."),
+                    true => t("settings.privacy.sent.automatic_updates"),
+                    false => t("settings.privacy.sent.manual_updates"),
                 };
-                let seen = t("GitHub sees your IP address, as any website does. Nothing else about you or this Mac is sent.");
-                vec![detailed(t("Updates"), format!("{when} {seen}"), div(), colors), detailed(t("Nothing else"), nothing, div(), colors)]
+                let seen = t("settings.privacy.sent.github");
+                vec![detailed(t("updates.title"), format!("{when} {seen}"), div(), colors), detailed(t("settings.privacy.sent.nothing_else"), nothing, div(), colors)]
             }
-            false => vec![detailed(t("Nothing"), format!("{} {nothing}", t("This copy of Vela never connects to the internet.")), div(), colors)],
+            false => vec![detailed(t("settings.privacy.sent.nothing"), format!("{} {nothing}", t("settings.privacy.sent.offline")), div(), colors)],
         };
-        let folder = self.button("folder", t("Show in Finder"), colors).on_click(|_, _, _| {
+        let folder = self.button("folder", t("action.show_in_finder"), colors).on_click(|_, _, _| {
             let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
             objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);
         });
         let stored = vec![
-            detailed(t("Search history"), t("What you open and what you typed to find it."), on(config.history), colors),
-            detailed(t("Clipboard history"), t("Keeps the last 200 texts you copied. Text from password managers is left out."), on(config.clipboard), colors),
+            detailed(t("settings.privacy.search_history.title"), t("settings.privacy.search_history.description"), on(config.history), colors),
+            detailed(t("settings.clipboard.history.title"), t("settings.clipboard.history.description"), on(config.clipboard), colors),
             row(quiet(if config::test_instance() { "~/Library/Application Support/Vela Test" } else { "~/Library/Application Support/Vela" }), folder),
         ];
         let read = vec![
-            row(t("Apps"), quiet(t("Names and icons"))),
-            row(t("Files"), quiet(t("Names and folders, from Spotlight"))),
-            row(t("Clipboard"), quiet(t("Twice a second, while its history is on"))),
-            row(t("Windows"), quiet(t("Position and size, never what they show"))),
+            row(t("settings.privacy.read.apps.title"), quiet(t("settings.privacy.read.apps.description"))),
+            row(t("settings.privacy.read.files.title"), quiet(t("settings.privacy.read.files.description"))),
+            row(t("settings.privacy.read.clipboard.title"), quiet(t("settings.privacy.read.clipboard.description"))),
+            row(t("windows.title"), quiet(t("settings.privacy.read.windows.description"))),
         ];
         page()
-            .child(section(t("Permissions"), card(allowed, colors), colors))
-            .child(section(t("Sent over the internet"), card(sent, colors), colors))
-            .child(section(t("Stored on this Mac"), card(stored, colors), colors))
-            .child(section(t("Read on this Mac"), card(read, colors), colors))
+            .child(section(t("settings.privacy.permissions.title"), card(allowed, colors), colors))
+            .child(section(t("settings.privacy.sent.title"), card(sent, colors), colors))
+            .child(section(t("settings.privacy.stored.title"), card(stored, colors), colors))
+            .child(section(t("settings.privacy.read.title"), card(read, colors), colors))
     }
 }
 
@@ -831,7 +831,7 @@ pub fn open(cx: &mut App) {
     }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(SIDE + WIDTH + 2.0 * MARGIN), px(HEIGHT)), cx))),
-        titlebar: Some(TitlebarOptions { title: Some(t("Vela Settings").into()), appears_transparent: true, traffic_light_position: None }),
+        titlebar: Some(TitlebarOptions { title: Some(t("settings.window.title").into()), appears_transparent: true, traffic_light_position: None }),
         window_background: WindowBackgroundAppearance::Transparent,
         focus: false,
         show: false,
@@ -920,14 +920,14 @@ pub fn status_item() {
             let entry: Retained<AnyObject> = msg_send![&menu, addItemWithTitle: &*text(title), action: action, keyEquivalent: &*text(key)];
             let _: () = msg_send![&entry, setTarget: to];
         };
-        add(t("Open"), sel!(launcher:), "", &target);
+        add(t("action.open"), sel!(launcher:), "", &target);
         if config::get().clipboard {
-            add(t("Clipboard History"), sel!(clipboard:), "", &target);
+            add(t("command.clipboard_history"), sel!(clipboard:), "", &target);
         }
-        add(t("Settings…"), sel!(settings:), ",", &target);
+        add(t("menu.settings"), sel!(settings:), ",", &target);
         let separator: Retained<AnyObject> = msg_send![class!(NSMenuItem), separatorItem];
         let _: () = msg_send![&menu, addItem: &*separator];
-        add(t("Quit"), sel!(terminate:), "q", &NSApplication::sharedApplication(mtm));
+        add(t("command.quit"), sel!(terminate:), "q", &NSApplication::sharedApplication(mtm));
         let _: () = msg_send![&item, setMenu: &*menu];
         STATE.with_borrow_mut(|state| state.status = Some(item));
     }

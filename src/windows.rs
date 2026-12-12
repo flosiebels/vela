@@ -43,30 +43,30 @@ pub enum Kind {
 
 pub struct Control {
     pub kind: Kind,
-    pub name: &'static str,
+    pub key: &'static str,
     pub id: &'static str,
     pub symbol: &'static str,
     pub color: u32,
     pub hotkey: &'static str,
 }
 
-const fn control(kind: Kind, name: &'static str, id: &'static str, symbol: &'static str, color: u32, hotkey: &'static str) -> Control {
-    Control { kind, name, id, symbol, color, hotkey }
+const fn control(kind: Kind, key: &'static str, id: &'static str, symbol: &'static str, color: u32, hotkey: &'static str) -> Control {
+    Control { kind, key, id, symbol, color, hotkey }
 }
 
 pub const CONTROLS: [Control; 12] = [
-    control(Kind::Left, "Left Half", "left", "rectangle.lefthalf.filled", 0x0a84ff, "ctrl+alt+left"),
-    control(Kind::Right, "Right Half", "right", "rectangle.righthalf.filled", 0x0a84ff, "ctrl+alt+right"),
-    control(Kind::Top, "Top Half", "top", "rectangle.tophalf.filled", 0x0a84ff, "ctrl+alt+up"),
-    control(Kind::Bottom, "Bottom Half", "bottom", "rectangle.bottomhalf.filled", 0x0a84ff, "ctrl+alt+down"),
-    control(Kind::Maximize, "Maximize Window", "maximize", "rectangle.inset.filled", 0x0a84ff, "ctrl+alt+return"),
-    control(Kind::Center, "Center Window", "center", "rectangle.center.inset.filled", 0x0a84ff, "ctrl+alt+c"),
-    control(Kind::Back, "Previous Position", "back", "arrow.uturn.backward", 0x0a84ff, "ctrl+alt+delete"),
-    control(Kind::FullScreen, "Full Screen", "fullscreen", "arrow.up.left.and.arrow.down.right", 0x34c759, ""),
-    control(Kind::Minimize, "Minimize Window", "minimize", "minus", 0xffb30f, ""),
-    control(Kind::Close, "Close Window", "close", "xmark", 0xff3b30, ""),
-    control(Kind::PreviousDisplay, "Move to Previous Display", "previous_display", "arrow.left", 0x0a84ff, "ctrl+alt+shift+left"),
-    control(Kind::NextDisplay, "Move to Next Display", "next_display", "arrow.right", 0x0a84ff, "ctrl+alt+shift+right"),
+    control(Kind::Left, "command.window.left", "left", "rectangle.lefthalf.filled", 0x0a84ff, "ctrl+alt+left"),
+    control(Kind::Right, "command.window.right", "right", "rectangle.righthalf.filled", 0x0a84ff, "ctrl+alt+right"),
+    control(Kind::Top, "command.window.top", "top", "rectangle.tophalf.filled", 0x0a84ff, "ctrl+alt+up"),
+    control(Kind::Bottom, "command.window.bottom", "bottom", "rectangle.bottomhalf.filled", 0x0a84ff, "ctrl+alt+down"),
+    control(Kind::Maximize, "command.window.maximize", "maximize", "rectangle.inset.filled", 0x0a84ff, "ctrl+alt+return"),
+    control(Kind::Center, "command.window.center", "center", "rectangle.center.inset.filled", 0x0a84ff, "ctrl+alt+c"),
+    control(Kind::Back, "command.window.previous_position", "back", "arrow.uturn.backward", 0x0a84ff, "ctrl+alt+delete"),
+    control(Kind::FullScreen, "command.window.fullscreen", "fullscreen", "arrow.up.left.and.arrow.down.right", 0x34c759, ""),
+    control(Kind::Minimize, "command.window.minimize", "minimize", "minus", 0xffb30f, ""),
+    control(Kind::Close, "command.window.close", "close", "xmark", 0xff3b30, ""),
+    control(Kind::PreviousDisplay, "command.window.previous_display", "previous_display", "arrow.left", 0x0a84ff, "ctrl+alt+shift+left"),
+    control(Kind::NextDisplay, "command.window.next_display", "next_display", "arrow.right", 0x0a84ff, "ctrl+alt+shift+right"),
 ];
 
 struct Element(*mut c_void);
@@ -603,7 +603,7 @@ mod tests {
         for (at, control) in CONTROLS.iter().enumerate() {
             assert!(control.hotkey.is_empty() || crate::hotkey::parse(control.hotkey).is_some(), "{}", control.id);
             for other in &CONTROLS[..at] {
-                assert!(other.id != control.id && other.name != control.name && (control.hotkey.is_empty() || other.hotkey != control.hotkey), "{}", control.id);
+                assert!(other.id != control.id && other.key != control.key && (control.hotkey.is_empty() || other.hotkey != control.hotkey), "{}", control.id);
             }
         }
     }

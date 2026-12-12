@@ -15,7 +15,7 @@ use std::time::SystemTime;
 const LIMIT: usize = 50;
 
 pub struct Command {
-    pub name: &'static str,
+    pub key: &'static str,
     pub symbol: &'static str,
     pub color: u32,
     pub action: Action,
@@ -57,30 +57,30 @@ const YELLOW: u32 = 0xffb30f;
 const ORANGE: u32 = 0xff9500;
 const RED: u32 = 0xff3b30;
 
-const fn command(name: &'static str, symbol: &'static str, color: u32, action: Action) -> Command {
-    Command { name, symbol, color, action }
+const fn command(key: &'static str, symbol: &'static str, color: u32, action: Action) -> Command {
+    Command { key, symbol, color, action }
 }
 
 const fn window(at: usize) -> Command {
     let control = &windows::CONTROLS[at];
-    command(control.name, control.symbol, control.color, Action::Window(at))
+    command(control.key, control.symbol, control.color, Action::Window(at))
 }
 
 pub static COMMANDS: &[Command] = &[
-    command("Settings", "gearshape.fill", GRAY, Action::Settings),
-    command("Quit", "", 0, Action::Quit),
-    command("Clipboard History", "doc.on.clipboard.fill", ORANGE, Action::Clipboard),
-    command("Compact mode", "rectangle.compress.vertical", INDIGO, Action::Toggle(Setting::Compact)),
-    command("Search files and folders", "doc.text.magnifyingglass", BLUE, Action::Toggle(Setting::Files)),
-    command("Keep clipboard history", "list.clipboard.fill", ORANGE, Action::Toggle(Setting::Clipboard)),
-    command("Show icon in the menu bar", "menubar.rectangle", GRAY, Action::Toggle(Setting::MenuIcon)),
-    command("Open at login", "arrow.right.to.line", GREEN, Action::Toggle(Setting::Login)),
-    command("Show system commands", "command", GRAPHITE, Action::Toggle(Setting::Commands)),
-    command("Learn from what I open", "sparkles", PURPLE, Action::Toggle(Setting::History)),
-    command("Move by dragging", "arrow.up.and.down.and.arrow.left.and.right", TEAL, Action::Toggle(Setting::Drag)),
-    command("Reset position", "scope", TEAL, Action::Center),
-    command("Check for Updates", "arrow.triangle.2.circlepath", GREEN, Action::Update),
-    command("Window controls", "macwindow", BLUE, Action::Toggle(Setting::Windows)),
+    command("command.settings", "gearshape.fill", GRAY, Action::Settings),
+    command("command.quit", "", 0, Action::Quit),
+    command("command.clipboard_history", "doc.on.clipboard.fill", ORANGE, Action::Clipboard),
+    command("command.toggle.compact", "rectangle.compress.vertical", INDIGO, Action::Toggle(Setting::Compact)),
+    command("command.toggle.files", "doc.text.magnifyingglass", BLUE, Action::Toggle(Setting::Files)),
+    command("command.toggle.clipboard_history", "list.clipboard.fill", ORANGE, Action::Toggle(Setting::Clipboard)),
+    command("command.toggle.menu_bar_icon", "menubar.rectangle", GRAY, Action::Toggle(Setting::MenuIcon)),
+    command("settings.general.open_at_login", "arrow.right.to.line", GREEN, Action::Toggle(Setting::Login)),
+    command("command.toggle.system_commands", "command", GRAPHITE, Action::Toggle(Setting::Commands)),
+    command("settings.search.learn.title", "sparkles", PURPLE, Action::Toggle(Setting::History)),
+    command("settings.appearance.drag.title", "arrow.up.and.down.and.arrow.left.and.right", TEAL, Action::Toggle(Setting::Drag)),
+    command("settings.appearance.reset_position", "scope", TEAL, Action::Center),
+    command("command.check_updates", "arrow.triangle.2.circlepath", GREEN, Action::Update),
+    command("settings.windows.controls.title", "macwindow", BLUE, Action::Toggle(Setting::Windows)),
     window(0),
     window(1),
     window(2),
@@ -93,17 +93,17 @@ pub static COMMANDS: &[Command] = &[
     window(9),
     window(10),
     window(11),
-    command("Automatic", "circle.lefthalf.filled", GRAY, Action::Theme(0)),
-    command("Light", "sun.max.fill", YELLOW, Action::Theme(1)),
-    command("Dark", "moon.fill", INDIGO, Action::Theme(2)),
-    command("Sleep", "moon.zzz.fill", INDIGO, Action::Shell(&["pmset", "sleepnow"])),
-    command("Turn Display Off", "display", BLUE, Action::Shell(&["pmset", "displaysleepnow"])),
-    command("Restart", "restart", ORANGE, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrrst»"])),
-    command("Shut Down", "power", RED, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrsdn»"])),
-    command("Log Out", "rectangle.portrait.and.arrow.right.fill", GRAY, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtlogo»"])),
-    command("Empty Trash", "trash.fill", GRAY, Action::Shell(&["osascript", "-e", "tell app \"Finder\" to empty trash"])),
+    command("theme.automatic", "circle.lefthalf.filled", GRAY, Action::Theme(0)),
+    command("theme.light", "sun.max.fill", YELLOW, Action::Theme(1)),
+    command("theme.dark", "moon.fill", INDIGO, Action::Theme(2)),
+    command("command.system.sleep", "moon.zzz.fill", INDIGO, Action::Shell(&["pmset", "sleepnow"])),
+    command("command.system.display_off", "display", BLUE, Action::Shell(&["pmset", "displaysleepnow"])),
+    command("command.system.restart", "restart", ORANGE, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrrst»"])),
+    command("command.system.shut_down", "power", RED, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtrsdn»"])),
+    command("command.system.log_out", "rectangle.portrait.and.arrow.right.fill", GRAY, Action::Shell(&["osascript", "-e", "tell app \"loginwindow\" to «event aevtlogo»"])),
+    command("command.system.empty_trash", "trash.fill", GRAY, Action::Shell(&["osascript", "-e", "tell app \"Finder\" to empty trash"])),
     command(
-        "Toggle Dark Mode",
+        "command.system.toggle_dark_mode",
         "circle.lefthalf.filled",
         GRAPHITE,
         Action::Shell(&["osascript", "-e", "tell app \"System Events\" to tell appearance preferences to set dark mode to not dark mode"]),
@@ -145,7 +145,7 @@ impl Entry {
     pub fn id(&self) -> &str {
         match &self.kind {
             Kind::App(path) | Kind::File(path) => path,
-            Kind::Command(c) => c.name,
+            Kind::Command(c) => c.key,
             Kind::Pane { id, .. } => id,
         }
     }
@@ -285,7 +285,7 @@ fn panes(spoken: &[String]) -> Vec<Pane> {
         let page = bundle.info(Some("EXAppExtensionAttributes"), "EXExtensionPointIdentifier").is_some_and(|point| point == "com.apple.Settings.extension.ui");
         let Some(id) = bundle.info(None, "CFBundleIdentifier").filter(|id| page && !NO_PANES.iter().any(|no| id.contains(no))) else { continue };
         let mut names: Vec<String> = if id.contains("Battery") {
-            vec![t("Battery").to_string(), "Battery".to_string()]
+            vec![t("system_settings.battery").to_string(), lang::english("system_settings.battery").to_string()]
         } else {
             spoken.iter().filter_map(|language| bundle.name(language)).collect()
         };
@@ -368,16 +368,16 @@ impl Index {
         let languages: Vec<_> = spoken.iter().filter_map(|language| lang::find(language)).collect();
         for command in COMMANDS.iter().filter(offered) {
             let title = |at: usize| {
-                let name = lang::translate(at, command.name);
+                let name = lang::translate(at, command.key);
                 match command.action {
-                    Action::Theme(_) => format!("{}: {name}", lang::translate(at, "Theme")),
+                    Action::Theme(_) => format!("{}: {name}", lang::translate(at, "theme.title")),
                     _ => name.to_string(),
                 }
             };
             let mut names: Vec<_> = languages.iter().copied().map(title).collect();
             match command.action {
                 Action::Shell(_) => {}
-                Action::Window(_) => names.extend(languages.iter().map(|&at| format!("{} {}", lang::translate(at, "Windows"), lang::translate(at, command.name)))),
+                Action::Window(_) => names.extend(languages.iter().map(|&at| format!("{} {}", lang::translate(at, "windows.title"), lang::translate(at, command.key)))),
                 _ => names.push(format!("Vela {}", title(0))),
             }
             entries.push(Entry::new(names[0].clone(), &names[1..], Kind::Command(command)));

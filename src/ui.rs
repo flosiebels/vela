@@ -940,7 +940,7 @@ impl Launcher {
             let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
             let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
             let line = if empty {
-                let hint: SharedString = if this.mode == Mode::Clipboard { t("Search clipboard history") } else { t("Search apps, files, and commands…") }.into();
+                let hint: SharedString = if this.mode == Mode::Clipboard { t("launcher.clipboard.placeholder") } else { t("launcher.search.placeholder") }.into();
                 window.text_system().shape_line(hint.clone(), px(TEXT_SIZE), &[run(hint.len(), quiet, None)], None)
             } else {
                 let composing = UnderlineStyle { thickness: px(1.0), color: Some(primary), wavy: false };
@@ -1024,18 +1024,18 @@ impl Launcher {
                     self.icons[i] = if command.symbol.is_empty() { art::icon_sprite(ICON as f64) } else { art::tile(command.symbol, command.color, ICON as f64) };
                 }
                 let detail: SharedString = match &entry.kind {
-                    Kind::App(_) => t("Application").into(),
+                    Kind::App(_) => t("launcher.result.application").into(),
                     Kind::File(path) => brief(&files::folder(path)).into(),
                     Kind::Pane { .. } => self.index.system.clone().into(),
                     Kind::Command(command) => match command.action {
-                        Action::Toggle(setting) => if settings::state(setting) { t("On") } else { t("Off") }.into(),
+                        Action::Toggle(setting) => if settings::state(setting) { t("state.on") } else { t("state.off") }.into(),
                         Action::Theme(theme) => if config::get().theme == theme { "✓" } else { "" }.into(),
                         Action::Window(at) => {
-                            let shortcut = || Some(hotkey::chosen(hotkey::WINDOWS + at)).filter(|chosen| !chosen.is_empty()).map_or(t("Command").into(), |chosen| hotkey::label(&chosen).into());
+                            let shortcut = || Some(hotkey::chosen(hotkey::WINDOWS + at)).filter(|chosen| !chosen.is_empty()).map_or(t("launcher.result.command").into(), |chosen| hotkey::label(&chosen).into());
                             self.shortcuts.entry(at).or_insert_with(shortcut).clone()
                         }
                         Action::Update => update_status(&self.update).into(),
-                        _ => t("Command").into(),
+                        _ => t("launcher.result.command").into(),
                     },
                 };
                 (entry.name.clone().into(), detail, self.icons[i].clone())
@@ -1051,18 +1051,18 @@ impl Launcher {
                 let symbol = if line.starts_with("https://") || line.starts_with("http://") { "link" } else { "text.alignleft" };
                 (line.into(), stamp, self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8)))
             }
-            Some(Row::Access) => (t("Allow Full Disk Access").into(), t("Needed for reliable results that include all your files").into(), self.art("access", || art::tile("lock.shield.fill", 0xe39226, ICON as f64))),
+            Some(Row::Access) => (t("permission.disk.request").into(), t("permission.disk.description").into(), self.art("access", || art::tile("lock.shield.fill", 0xe39226, ICON as f64))),
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
                     State::Downloading(_) => update_status(&self.update).into(),
-                    State::Found(_) if update::held() => t("Download failed").into(),
+                    State::Found(_) if update::held() => t("updates.status.download_failed").into(),
                     state => format!("Vela {}", state.offered().unwrap_or_default()).into(),
                 };
-                (t("Update available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
+                (t("updates.status.available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
             }
-            Some(Row::Updated) => (t("Vela was updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
-            Some(Row::Calc(result)) => (format!("= {result}").into(), t("Calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
-            Some(Row::Link(url)) => (url, t("Open in Browser").into(), self.art("globe", || art::tile("globe", 0x0a84ff, ICON as f64))),
+            Some(Row::Updated) => (t("updates.status.updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
+            Some(Row::Calc(result)) => (format!("= {result}").into(), t("launcher.result.calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
+            Some(Row::Link(url)) => (url, t("action.open_in_browser").into(), self.art("globe", || art::tile("globe", 0x0a84ff, ICON as f64))),
             None => return div(),
         };
         let icon = div().ml(px(ICON_X - PAD)).size(px(ICON)).flex_none().flex().items_center().justify_center()
@@ -1090,18 +1090,18 @@ impl Launcher {
 
     fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
-            Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("Paste"), false),
-            Some(Row::Calc(_) | Row::Clip(_)) => (t("Copy"), false),
-            Some(Row::Link(_)) => (t("Open"), false),
-            Some(Row::File(_)) => (t("Open"), true),
+            Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("action.paste"), false),
+            Some(Row::Calc(_) | Row::Clip(_)) => (t("action.copy"), false),
+            Some(Row::Link(_)) => (t("action.open"), false),
+            Some(Row::File(_)) => (t("action.open"), true),
             Some(Row::Entry(i)) => match self.index.entries[i].kind {
-                Kind::App(_) | Kind::File(_) => (t("Open"), true),
-                Kind::Pane { .. } => (t("Open"), false),
-                Kind::Command(_) => (t("Run"), false),
+                Kind::App(_) | Kind::File(_) => (t("action.open"), true),
+                Kind::Pane { .. } => (t("action.open"), false),
+                Kind::Command(_) => (t("action.run"), false),
             },
-            Some(Row::Access) => (t("Open System Settings"), false),
-            Some(Row::Update) => (if matches!(self.update, State::Ready(_)) { t("Install and Restart") } else if matches!(self.update, State::Found(_)) { t("Download and Install") } else { "" }, false),
-            Some(Row::Updated) => (t("What’s New"), false),
+            Some(Row::Access) => (t("action.open_system_settings"), false),
+            Some(Row::Update) => (if matches!(self.update, State::Ready(_)) { t("updates.action.install") } else if matches!(self.update, State::Found(_)) { t("updates.action.download") } else { "" }, false),
+            Some(Row::Updated) => (t("updates.action.whats_new"), false),
             None => ("", false),
         };
         let logo = self.art("vela", || art::icon_sprite(24.0));
@@ -1123,10 +1123,10 @@ impl Launcher {
             .text_size(px(12.0))
             .text_color(colors.secondary)
             .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
-            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("Clipboard History") } else { config::name() }))
+            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
             .child(div().flex_1());
         if finder {
-            bar = bar.child(button("finder").child(t("Show in Finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
+            bar = bar.child(button("finder").child(t("action.show_in_finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
                 .child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
         }
         if !action.is_empty() {
@@ -1256,7 +1256,7 @@ impl Render for Launcher {
             let center = (LIST_H + self.notices() as f32 * ROW_H) / 2.0;
             list = list
                 .child(div().absolute().top(px(center - 38.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
-                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("No results")));
+                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("launcher.no_results")));
         }
         if self.bar > 0.0 && self.rows() > ROWS {
             let length = (LIST_H * ROWS as f32 / self.rows() as f32).max(24.0);
@@ -1360,12 +1360,12 @@ pub fn visible() -> bool {
 
 fn update_status(state: &State) -> &'static str {
     match state {
-        State::Idle => t("Command"),
-        State::Checking => t("Checking…"),
-        State::Current => t("Vela is up to date"),
-        State::Failed => t("Could not check for updates"),
-        State::Downloading(_) => t("Downloading…"),
-        State::Found(_) | State::Ready(_) => t("Update available"),
+        State::Idle => t("launcher.result.command"),
+        State::Checking => t("updates.status.checking"),
+        State::Current => t("updates.status.current"),
+        State::Failed => t("updates.status.check_failed"),
+        State::Downloading(_) => t("updates.status.downloading"),
+        State::Found(_) | State::Ready(_) => t("updates.status.available"),
     }
 }
 
