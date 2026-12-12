@@ -29,6 +29,50 @@ pub fn worth(heat: f64, now: f64) -> f64 {
     2f64.powf(heat - now)
 }
 
+// Older versions saved command selections under their original English names.
+// Keep these historical IDs independent of the current wording in lang/en.txt.
+fn history_id(id: &str) -> &str {
+    match id {
+        "Automatic" => "theme.automatic",
+        "Bottom Half" => "command.window.bottom",
+        "Center Window" => "command.window.center",
+        "Check for Updates" => "command.check_updates",
+        "Clipboard History" => "command.clipboard_history",
+        "Close Window" => "command.window.close",
+        "Compact mode" => "command.toggle.compact",
+        "Dark" => "theme.dark",
+        "Empty Trash" => "command.system.empty_trash",
+        "Full Screen" => "command.window.fullscreen",
+        "Keep clipboard history" => "command.toggle.clipboard_history",
+        "Learn from what I open" => "settings.search.learn.title",
+        "Left Half" => "command.window.left",
+        "Light" => "theme.light",
+        "Log Out" => "command.system.log_out",
+        "Maximize Window" => "command.window.maximize",
+        "Minimize Window" => "command.window.minimize",
+        "Move by dragging" => "settings.appearance.drag.title",
+        "Move to Next Display" => "command.window.next_display",
+        "Move to Previous Display" => "command.window.previous_display",
+        "Open at login" => "settings.general.open_at_login",
+        "Previous Position" => "command.window.previous_position",
+        "Quit" => "command.quit",
+        "Reset position" => "settings.appearance.reset_position",
+        "Restart" => "command.system.restart",
+        "Right Half" => "command.window.right",
+        "Search files and folders" => "command.toggle.files",
+        "Settings" => "command.settings",
+        "Show icon in the menu bar" => "command.toggle.menu_bar_icon",
+        "Show system commands" => "command.toggle.system_commands",
+        "Shut Down" => "command.system.shut_down",
+        "Sleep" => "command.system.sleep",
+        "Toggle Dark Mode" => "command.system.toggle_dark_mode",
+        "Top Half" => "command.window.top",
+        "Turn Display Off" => "command.system.display_off",
+        "Window controls" => "settings.windows.controls.title",
+        _ => id,
+    }
+}
+
 #[derive(Default)]
 pub struct Learned {
     file: Option<PathBuf>,
@@ -53,7 +97,7 @@ impl Learned {
                 let old = fs::read_to_string(old_file()).unwrap_or_default();
                 for (count, id) in old.lines().filter_map(|line| line.split_once('\t')) {
                     if let Ok(count) = count.parse::<f64>() {
-                        learned.used.insert(id.to_string(), now + count.clamp(1.0, 30.0).log2());
+                        learned.used.insert(history_id(id).to_string(), now + count.clamp(1.0, 30.0).log2());
                     }
                 }
                 learned
@@ -70,10 +114,10 @@ impl Learned {
             let fields: Vec<&str> = line.split('\t').collect();
             let heat = fields.get(1).and_then(|heat| heat.parse::<f64>().ok()).filter(|heat| heat.is_finite()).map(|heat| heat.min(most));
             match (fields.as_slice(), heat) {
-                (["use", _, id], Some(heat)) => _ = learned.used.insert(id.to_string(), heat),
+                (["use", _, id], Some(heat)) => _ = learned.used.insert(history_id(id).to_string(), heat),
                 (["file", _, path], Some(heat)) => _ = learned.files.insert(path.to_string(), heat),
                 (["kind", _, extension], Some(heat)) => _ = learned.kinds.insert(extension.to_string(), heat),
-                (["pick", _, query, id], Some(heat)) => learned.picks.push((query.to_string(), id.to_string(), heat)),
+                (["pick", _, query, id], Some(heat)) => learned.picks.push((query.to_string(), history_id(id).to_string(), heat)),
                 (["query", text], _) => learned.queries.push(text.to_string()),
                 _ => {}
             }
@@ -207,6 +251,15 @@ mod tests {
         assert_eq!(learned.files[file], learned.picks[0].2);
         let total = worth(learned.used["Editor"], now) + worth(learned.files[file], now);
         assert!((total - HISTORY_WEIGHT).abs() < 0.001);
+    }
+
+    #[test]
+    fn old_command_history_uses_stable_keys() {
+        let history = Learned::parse("use\t1.0\tSleep\npick\t1.0\tsl\tSleep\nuse\t2.0\t/Applications/Sleep.app\n");
+        let saved = Learned::parse(&history.text());
+        assert_eq!(saved.used["command.system.sleep"], 1.0);
+        assert_eq!(saved.picks[0].1, "command.system.sleep");
+        assert_eq!(saved.used["/Applications/Sleep.app"], 2.0);
     }
 
     #[test]

@@ -160,7 +160,7 @@ pub fn label(hotkey: &str) -> String {
     let Some((code, modifiers)) = parse(hotkey) else { return hotkey.to_string() };
     let mut label: String = MODIFIERS.iter().filter(|modifier| modifiers & modifier.2 != 0).map(|modifier| modifier.1).collect();
     match NAMED.iter().find(|named| named.0 == code) {
-        Some((49, ..)) => label.push_str(&format!(" {}", t("Space"))),
+        Some((49, ..)) => label.push_str(&format!(" {}", t("hotkey.space"))),
         Some(named) => label.push_str(named.2),
         None => {
             let typed = typed(code as u16, false).to_uppercase();

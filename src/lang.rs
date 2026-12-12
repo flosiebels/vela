@@ -1,4 +1,4 @@
-//! Translation keys double as the English fallback.
+//! Stable keys map to localized text, with English as the fallback.
 
 use objc2_foundation::NSLocale;
 use std::collections::HashMap;
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 pub static LANGUAGES: [(&str, &str, &str); 13] = [
-    ("en", "English", ""),
+    ("en", "English", include_str!("../lang/en.txt")),
     ("de", "Deutsch", include_str!("../lang/de.txt")),
     ("fr", "Français", include_str!("../lang/fr.txt")),
     ("es", "Español", include_str!("../lang/es.txt")),
@@ -26,7 +26,11 @@ static TEXTS: [OnceLock<Texts>; LANGUAGES.len()] = [const { OnceLock::new() }; L
 static CHOSEN: AtomicUsize = AtomicUsize::new(0);
 
 fn parse(file: &'static str) -> Texts {
-    file.lines().filter_map(|line| line.split_once(" = ")).collect()
+    file.lines().filter_map(|line| line.split_once(" = ")).filter(|(_, value)| !value.trim().is_empty()).collect()
+}
+
+fn texts(at: usize) -> &'static Texts {
+    TEXTS[at].get_or_init(|| parse(LANGUAGES[at].2))
 }
 
 pub fn find(locale: &str) -> Option<usize> {
@@ -43,7 +47,7 @@ pub fn find(locale: &str) -> Option<usize> {
 pub fn choose(code: &str) {
     let system = || NSLocale::preferredLanguages().to_vec().iter().find_map(|locale| find(&locale.to_string()));
     let language = find(code).or_else(system).unwrap_or(0);
-    TEXTS[language].get_or_init(|| parse(LANGUAGES[language].2));
+    texts(language);
     CHOSEN.store(language, Ordering::Relaxed);
 }
 
@@ -62,13 +66,20 @@ pub fn spoken() -> Vec<String> {
     spoken
 }
 
-pub fn translate(at: usize, english: &'static str) -> &'static str {
-    let texts = TEXTS[at].get_or_init(|| parse(LANGUAGES[at].2));
-    texts.get(english).copied().unwrap_or(english)
+pub fn english(key: &'static str) -> &'static str {
+    texts(0).get(key).copied().unwrap_or(key)
 }
 
-pub fn t(english: &'static str) -> &'static str {
-    translate(CHOSEN.load(Ordering::Relaxed), english)
+fn lookup(localized: &Texts, key: &'static str) -> &'static str {
+    localized.get(key).copied().unwrap_or_else(|| english(key))
+}
+
+pub fn translate(at: usize, key: &'static str) -> &'static str {
+    lookup(texts(at), key)
+}
+
+pub fn t(key: &'static str) -> &'static str {
+    translate(CHOSEN.load(Ordering::Relaxed), key)
 }
 
 #[cfg(test)]
@@ -76,20 +87,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn complete() {
+    fn keys_in_use() {
         let sources = [include_str!("ui.rs"), include_str!("settings.rs"), include_str!("index.rs"), include_str!("hotkey.rs"), include_str!("main.rs"), include_str!("access.rs")];
-        let calls = |source: &'static str| {
-            let own = move |(at, _): &(usize, &str)| !source[..*at].ends_with(|before: char| before.is_alphanumeric() || before == '_');
-            source.match_indices("t(\"").filter(own).filter_map(move |(at, _)| source[at + 3..].split('"').next())
-        };
-        let used: Vec<&str> = sources.into_iter().flat_map(calls).chain(crate::index::COMMANDS.iter().map(|command| command.name)).collect();
-        assert!(used.len() > 30);
-        for (code, _, file) in &LANGUAGES[1..] {
-            let texts = parse(file);
-            for text in &used {
-                assert!(texts.get(text).is_some_and(|translation| !translation.is_empty()), "{code} lacks \"{text}\"");
+        let en = texts(0);
+        for source in sources {
+            for prefix in ["t(\"", "english(\"", "translate(at, \""] {
+                for (at, _) in source.match_indices(prefix) {
+                    if source[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let key = source[at + prefix.len()..].split('"').next().unwrap();
+                    assert!(en.contains_key(key), "en lacks {key}");
+                }
             }
-            assert_eq!(texts.len(), file.lines().count(), "{code} has a malformed or duplicate line");
+        }
+        for command in crate::index::COMMANDS {
+            assert!(en.contains_key(command.key), "en lacks {}", command.key);
+        }
+    }
+
+    #[test]
+    fn complete() {
+        let en = texts(0);
+        for key in en.keys() {
+            let valid = |part: &str| !part.is_empty() && part.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
+            assert!(key.contains('.') && key.split('.').all(valid), "invalid key {key}");
+        }
+        for (at, (code, _, file)) in LANGUAGES.iter().enumerate() {
+            let localized = texts(at);
+            assert_eq!(localized.len(), file.lines().count(), "{code} has an empty, malformed or duplicate line");
+            for (&key, value) in en {
+                let translation = localized.get(key).unwrap_or_else(|| panic!("{code} lacks {key}"));
+                assert_eq!(translation.matches("{}").count(), value.matches("{}").count(), "{code} placeholders for {key}");
+            }
+            assert_eq!(localized.len(), en.len(), "{code} has extra keys");
+        }
+    }
+
+    #[test]
+    fn missing_or_empty_values_fall_back_to_english() {
+        let partial = parse("settings.tab.general.title = Custom\nsettings.tab.privacy.title = ");
+        assert_eq!(lookup(&partial, "settings.tab.general.title"), "Custom");
+        for key in ["settings.tab.privacy.title", "settings.tab.search.title"] {
+            assert_eq!(lookup(&partial, key), texts(0)[key]);
         }
     }
 

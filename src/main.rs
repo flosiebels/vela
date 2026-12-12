@@ -187,7 +187,7 @@ fn main() {
                 }
                 if !listening {
                     settings::open(cx);
-                    settings::note(cx, t("That shortcut is not available."));
+                    settings::note(cx, t("hotkey.unavailable"));
                 }
             });
             let mut told = update::changes();

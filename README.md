@@ -66,6 +66,12 @@ open /Applications/Vela.app
 
 `./release.sh` publishes the version in `Cargo.toml` as a release: signed with a Developer ID certificate, notarized, and uploaded to GitHub.
 
+## Translations
+
+Edit English wording in `lang/en.txt`. For example, in `settings.tab.general.title = General`, change only the value after ` = `. All languages use the same stable keys. Missing translations fall back to English.
+
+For new text, add the key to each file in `lang/` and use `t("settings.tab.general.title")` with the appropriate key in Rust. Keep any `{}` placeholders in each translation. Run `cargo test lang::` to check the catalogs.
+
 ## Credits
 
 - [GPUI](https://www.gpui.rs)
