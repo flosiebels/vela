@@ -15,7 +15,7 @@
 | Files | Searches everything Spotlight has indexed. |
 | Web links | Type `youtube.com` or paste an HTTP or HTTPS link and press Return to open it in your default browser. Vela uses HTTPS when you leave out the scheme. |
 | Clipboard history | Your last 200 copied texts, searchable and pasted straight into the app you are using. |
-| Window management | Snap the active window to a half of the screen, maximize or center it, or undo the last move. |
+| Window management | Move the active window to the previous (⌃⌥⇧←) or next (⌃⌥⇧→) display, snap it to half the screen, maximize or center it, or undo the last move. |
 | Hotkeys | Global shortcuts for the launcher, the clipboard and each window action, all configurable. |
 | System | Opens System Settings panes directly; sleep, restart, shut down, empty trash, toggle dark mode. |
 | Calculator | Math expressions and unit conversions, copied with Return. |

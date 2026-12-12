@@ -90,7 +90,7 @@ impl Tab {
             Tab::Appearance => (t("Appearance"), "circle.lefthalf.filled"),
             Tab::Search => (t("Search"), "magnifyingglass"),
             Tab::Clipboard => (t("Clipboard"), "doc.on.clipboard"),
-            Tab::Windows => (t("Windows"), "macwindow"),
+            Tab::Windows => (t("Window controls"), "macwindow"),
             Tab::Privacy => (t("Privacy"), "hand.raised"),
         }
     }
@@ -766,7 +766,8 @@ impl Render for Settings {
             let (title, symbol) = tab.look();
             let icon = self.symbols.entry(symbol).or_insert_with(|| art::glyph(symbol, 14.0, 20.0, dark, 0.82)).clone();
             let icon = div().size(px(20.0)).flex_none().children(icon.map(|icon| img(icon).size(px(20.0))));
-            let item = div().id(("tab", at)).h(px(36.0)).mb(px(3.0)).px(px(9.0)).flex().flex_none().items_center().rounded(px(10.0)).child(icon).child(div().ml(px(8.0)).min_w_0().truncate().child(title));
+            let label = div().ml(px(8.0)).flex_1().min_w_0().line_height(px(16.0)).child(title);
+            let item = div().id(("tab", at)).min_h(px(36.0)).mb(px(3.0)).px(px(9.0)).py(px(4.0)).flex().flex_none().items_center().rounded(px(10.0)).child(icon).child(label);
             let item = if tab == self.tab { item.bg(colors.selection).font_weight(FontWeight::SEMIBOLD) } else { item.hover(move |style| style.bg(hover)) };
             side = side.child(item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.show(tab, cx))));
         }
