@@ -862,6 +862,7 @@ impl Launcher {
         }
         if self.dragging && event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
+            cx.notify();
         }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
@@ -899,7 +900,9 @@ impl Launcher {
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.dragging = false;
+        if std::mem::take(&mut self.dragging) {
+            cx.notify();
+        }
         self.let_go(cx);
         if let Some((path, _)) = self.held.take()
             && let Some(row) = self.row_at(event.position).filter(|row| self.path(*row) == Some(&path))
@@ -911,6 +914,7 @@ impl Launcher {
 
     fn let_go(&mut self, cx: &mut Context<Self>) {
         if self.moving.take().is_some() {
+            cx.notify();
             later(cx, keep);
         }
     }
@@ -955,6 +959,12 @@ impl Launcher {
             let left = bounds.left() + px(ROOM - shift);
             let top = bounds.top() + (bounds.size.height - px(CARET_H)) / 2.0;
             let caret = Bounds::new(point(left + px(caret - 1.0), top), size(px(2.0), px(CARET_H)));
+            // Keep the drag cursor even when the pointer leaves the text bounds.
+            if this.moving.is_some() {
+                window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);
+            } else if this.dragging {
+                window.set_window_cursor_style(gpui::CursorStyle::IBeam);
+            }
             window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if !selected.is_empty() {
@@ -969,7 +979,9 @@ impl Launcher {
             });
             entity.update(cx, |this, _| (this.caret, this.field, this.shift, this.line) = (caret, bounds, shift, (!empty).then_some(line)));
         };
-        canvas(|_, _, _| (), paint).absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+        div().absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(canvas(|_, _, _| (), paint).size_full())
     }
 
     fn open_settings(cx: &mut Context<Self>) {
@@ -980,7 +992,7 @@ impl Launcher {
     fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (dark, hover) = (self.dark, colors.faint);
         let gear = self.art("gear", || art::glyph("gearshape", 15.0, 20.0, dark, 0.72));
-        let settings = div().id("settings").h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
+        let settings = div().id("settings").cursor_pointer().h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
             .children(gear.map(|icon| img(icon).size(px(20.0))))
             .child(keycap("⌘ ,", colors))
@@ -989,7 +1001,7 @@ impl Launcher {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !self.query.is_empty() {
             let clear = self.art("clear", || art::glyph("xmark.circle.fill", 15.0, 20.0, dark, 0.56));
-            let button = div().id("clear").size(px(30.0)).flex().items_center().justify_center().rounded_full()
+            let button = div().id("clear").cursor_pointer().size(px(30.0)).flex().items_center().justify_center().rounded_full()
                 .hover(move |style| style.bg(hover))
                 .children(clear.map(|icon| img(icon).size(px(20.0))))
                 .on_click(cx.listener(|this, _, _, cx| {
