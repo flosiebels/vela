@@ -122,6 +122,19 @@ impl ResultLayout {
         (y / ROW_H) as usize
     }
 
+    fn follow(self, selected: usize, offset: f32, limit: f32) -> f32 {
+        let target = offset.clamp(self.top(selected + 1) - LIST_H, self.top(selected));
+        // Avoid leaving a sliver of the widget behind on keyboard navigation.
+        // At the end of the list, prefer filling the viewport over blank space.
+        let start = self.top(self.answer);
+        let end = self.top(self.answer + 1);
+        if self.extra > 0.0 && selected > self.answer && target > start && target < end && end <= limit {
+            end
+        } else {
+            target.clamp(0.0, limit)
+        }
+    }
+
     // Only fully visible results can be selected by paging or wheel scrolling.
     fn fully_visible(self, offset: f32) -> (usize, usize) {
         let row = self.at(offset);
@@ -665,6 +678,10 @@ impl Launcher {
         if self.sel != selected {
             self.motion = None;
             self.follow();
+            // Spotlight may insert a whole page above the selected item.
+            if (self.target - self.offset).abs() >= LIST_H {
+                self.offset = self.target;
+            }
         }
         cx.notify();
         if matches!(self.answer, Some(Row::Widget(_))) && self.rows() != rows {
@@ -742,8 +759,8 @@ impl Launcher {
     }
 
     fn follow(&mut self) {
-        let (layout, before) = (self.layout(), self.target);
-        self.target = self.target.clamp(layout.top(self.sel + 1) - LIST_H, layout.top(self.sel)).clamp(0.0, self.limit());
+        let before = self.target;
+        self.target = self.layout().follow(self.sel, before, self.limit());
         if self.target != before {
             self.scrolled = Some(Instant::now());
             self.ticked.get_or_insert_with(Instant::now);
@@ -1854,6 +1871,16 @@ mod tests {
             assert!(web_link(query).is_none(), "{query}");
         }
         assert!(matches!(answer("1.5*2"), Some(Row::Calc(_))));
+    }
+
+    #[test]
+    fn keyboard_scroll_keeps_the_widget_intact_when_there_is_room() {
+        let layout = ResultLayout::new(0, Some(widgets::Kind::Music));
+        assert_eq!(layout.follow(6, 0.0, 220.0), 0.0);
+        assert_eq!(layout.follow(7, 0.0, 220.0), 88.0);
+        assert_eq!(layout.follow(0, 88.0, 220.0), 0.0);
+        assert_eq!(layout.follow(7, 0.0, 44.0), 44.0);
+        assert_eq!(ResultLayout::new(0, None).follow(8, 0.0, 220.0), 44.0);
     }
 
     #[test]
