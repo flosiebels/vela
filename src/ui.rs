@@ -1083,11 +1083,11 @@ impl Launcher {
         let tile = self.art(symbol, || art::tile(symbol, tint, ICON as f64));
         let mut item = div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X)).h(px(ROW_H))
             .flex().items_center().gap(px(10.0))
-            .child(div().size(px(ICON)).flex_none().children(tile.map(|icon| img(icon).size(px(ICON)))))
-            .child(div().flex_1().min_w_0().flex().flex_col()
-                .child(div().truncate().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone()))
-                .child(div().truncate().text_size(px(12.0)).line_height(px(16.0)).text_color(colors.secondary).child(widget.detail.clone())));
+            .child(div().size(px(ICON)).flex_none().children(tile.map(|icon| img(icon).size(px(ICON)))));
+        let title = div().truncate().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone());
+        let detail = div().truncate().text_size(px(12.0)).line_height(px(16.0)).text_color(colors.secondary).child(widget.detail.clone());
         if let widgets::Action::Control(default) = widget.action {
+            item = item.child(div().flex_1().min_w_0().flex().flex_col().child(title).child(detail));
             use widgets::Control::*;
             for (name, command) in [("backward.fill", Previous), ("playpause.fill", Toggle), ("forward.fill", Next)] {
                 let dark = self.dark;
@@ -1105,9 +1105,8 @@ impl Launcher {
                         }
                     })));
             }
-        } else if !widget.label().is_empty() {
-            item = item.child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(colors.highlight)
-                .rounded(px(7.0)).bg(colors.faint).px(px(10.0)).py(px(4.0)).child(widget.label()));
+        } else {
+            item = item.child(title.flex_1().min_w_0()).child(detail.max_w(px(360.0)).flex_none());
         }
         item
     }
