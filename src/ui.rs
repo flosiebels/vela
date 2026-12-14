@@ -991,10 +991,10 @@ impl Launcher {
 
     fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (dark, hover) = (self.dark, colors.faint);
-        let gear = self.art("gear", || art::glyph("gearshape", 15.0, 20.0, dark, 0.72));
+        let sliders = self.art("sliders", || art::glyph("slider.horizontal.3", 15.0, 20.0, dark, 0.72));
         let settings = div().id("settings").h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
-            .children(gear.map(|icon| img(icon).size(px(20.0))))
+            .children(sliders.map(|icon| img(icon).size(px(20.0))))
             .on_click(cx.listener(|_, _, _, cx| Self::open_settings(cx)));
         let mut tools = div().absolute().top(px((INPUT_H - 30.0) / 2.0)).right(px(14.0)).flex().items_center().gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -1053,6 +1053,7 @@ impl Launcher {
                             let shortcut = || Some(hotkey::chosen(hotkey::WINDOWS + at)).filter(|chosen| !chosen.is_empty()).map_or(t("launcher.result.command").into(), |chosen| hotkey::label(&chosen).into());
                             self.shortcuts.entry(at).or_insert_with(shortcut).clone()
                         }
+                        Action::Settings => "⌘ ,".into(),
                         Action::Update => update_status(&self.update).into(),
                         _ => t("launcher.result.command").into(),
                     },
