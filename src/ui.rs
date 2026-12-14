@@ -1140,7 +1140,7 @@ impl Launcher {
             .text_color(colors.secondary)
             .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
             .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
-            .when(!self.query.is_empty() && self.sel < self.rows(), |bar| {
+            .when(!self.query.is_empty() && self.rows() > 1 && self.sel < self.rows(), |bar| {
                 bar.child(div().ml(px(10.0)).text_color(colors.quiet).child(format!("{} / {}", self.sel + 1, self.rows())))
             })
             .child(div().flex_1());
