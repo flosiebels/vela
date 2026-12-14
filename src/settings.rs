@@ -732,7 +732,7 @@ fn small(expanded: bool, colors: &Palette) -> Div {
             .flex()
             .items_center()
             .rounded(px(3.0))
-            .when(at == 0, |result| result.bg(colors.selection))
+            .when(at == 0, |result| result.bg(colors.primary.opacity(0.1)))
             .child(div().size(px(8.0)).flex_none().rounded(px(2.0)).bg(rgb(tint)))
             .child(bar(name, 4.0, colors.primary.opacity(0.5)).ml(px(5.0)))
             .child(div().flex_1())

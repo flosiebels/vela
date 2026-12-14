@@ -11,7 +11,7 @@ use gpui::prelude::*;
 use gpui::{
     App, AsyncApp, Bounds, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, black, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, white,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, fill, img, point, px, rgb, size, white,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -27,22 +27,22 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 const W: f32 = 680.0;
-const INPUT_H: f32 = 62.0;
+const INPUT_H: f32 = 58.0;
 const ROW_H: f32 = 44.0;
 const ROWS: usize = 8;
-const PAD: f32 = 10.0;
+const PAD: f32 = 8.0;
 const LIST_Y: f32 = INPUT_H + PAD;
 const LIST_H: f32 = ROWS as f32 * ROW_H;
-const FOOTER_H: f32 = 42.0;
+const FOOTER_H: f32 = 38.0;
 const H: f32 = LIST_Y + LIST_H + PAD + FOOTER_H;
 const ICON: f32 = 32.0;
 const ICON_X: f32 = PAD + 12.0;
 const TEXT_X: f32 = ICON_X + ICON + 10.0;
-const TOOLS_W: f32 = 132.0;
+const TOOLS_W: f32 = 88.0;
 const TEXT_SIZE: f32 = 17.0; // System font layout slows down at 18 pt.
 const CARET_H: f32 = 22.0;
 const ROOM: f32 = 4.0;
-const RADIUS: f32 = 19.0;
+const RADIUS: f32 = 15.0;
 const LIFT: f32 = 4.0;
 
 pub struct Palette {
@@ -75,6 +75,18 @@ pub fn palette(dark: bool, accent: Hsla, solid: bool) -> Palette {
         line: ink.opacity(if dark { 0.105 } else { 0.09 }),
         selection: highlight.opacity(if dark { 0.24 } else { 0.14 }),
         highlight,
+    }
+}
+
+// Keep the panel and result selection neutral regardless of the system accent.
+fn launcher_palette(dark: bool, solid: bool) -> Palette {
+    let window: Hsla = rgb(if dark { 0x202021 } else { 0xfafafa }).into();
+    let base = palette(dark, window, solid);
+    Palette {
+        window,
+        glass: window.opacity(if solid { 1.0 } else { 0.94 }),
+        selection: base.primary.opacity(if dark { 0.115 } else { 0.085 }),
+        ..base
     }
 }
 
@@ -983,7 +995,6 @@ impl Launcher {
         let settings = div().id("settings").h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
             .children(gear.map(|icon| img(icon).size(px(20.0))))
-            .child(keycap("⌘ ,", colors))
             .on_click(cx.listener(|_, _, _, cx| Self::open_settings(cx)));
         let mut tools = div().absolute().top(px((INPUT_H - 30.0) / 2.0)).right(px(14.0)).flex().items_center().gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
@@ -996,20 +1007,17 @@ impl Launcher {
                     this.put(0..this.query.len(), "", cx);
                     later(cx, flush);
                 }));
-            tools = tools.child(button).child(div().w(px(1.0)).h(px(16.0)).bg(colors.line));
+            tools = tools.child(button);
         }
         tools.child(settings)
     }
 
-    fn search_badge(&mut self, colors: &Palette) -> Div {
+    fn search_symbol(&mut self) -> Div {
         let (key, symbol) = if self.mode == Mode::Clipboard { ("clipboard", "doc.on.clipboard") } else { ("magnifier", "magnifyingglass") };
-        let icon = self.art(key, || art::glyph(symbol, 16.0, 24.0, true, 1.0));
-        let start = self.accent.blend(Hsla::from(rgb(0x2257c7)).opacity(0.42));
-        div().absolute().top(px((INPUT_H - ICON) / 2.0)).left(px(ICON_X)).size(px(ICON))
-            .flex().items_center().justify_center().rounded(px(10.0))
-            .bg(linear_gradient(135.0, linear_color_stop(start, 0.0), linear_color_stop(rgb(0x7955d9), 1.0)))
-            .border_1().border_color(colors.primary.opacity(0.12))
-            .children(icon.map(|icon| img(icon).size(px(24.0))))
+        let dark = self.dark;
+        let icon = self.art(key, || art::glyph(symbol, 18.0, 26.0, dark, 0.62));
+        div().absolute().top(px((INPUT_H - 26.0) / 2.0)).left(px(ICON_X + (ICON - 26.0) / 2.0)).size(px(26.0))
+            .children(icon.map(|icon| img(icon).size(px(26.0))))
     }
 
     fn highlight(&self, offset: f32, colors: &Palette) -> Div {
@@ -1020,10 +1028,8 @@ impl Launcher {
             .left(px(PAD + inset))
             .w(px(W - 2.0 * (PAD + inset)))
             .h(px(ROW_H - 2.0 * inset))
-            .rounded(px(11.0))
-            .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(Hsla::from(rgb(0x8866e8)).opacity(if self.dark { 0.16 } else { 0.09 }), 1.0)))
-            .border_1().border_color(colors.highlight.opacity(0.20))
-            .child(div().absolute().left(px(3.0)).top(px(10.0)).bottom(px(10.0)).w(px(3.0)).rounded_full().bg(colors.highlight))
+            .rounded(px(7.0))
+            .bg(colors.selection)
     }
 
     fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
@@ -1097,10 +1103,10 @@ impl Launcher {
                 .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(detail));
         }
-        let style = gpui::HighlightStyle { color: Some(colors.highlight), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        let style = gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
         let matched = title_match(&title, &self.query).map(|range| (range, style));
         let title = gpui::StyledText::new(title).with_highlights(matched);
-        item.child(label.truncate().text_size(px(15.0)).font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).child(title))
+        item.child(label.truncate().text_size(px(15.0)).font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child(title))
             .child(detail.ml(px(12.0)).flex_none().max_w(px(330.0)))
     }
 
@@ -1120,9 +1126,8 @@ impl Launcher {
             Some(Row::Updated) => (t("updates.action.whats_new"), false),
             None => ("", false),
         };
-        let logo = self.art("vela", || art::icon_sprite(24.0));
         let hover = colors.faint;
-        let button = |id: &'static str| div().id(id).px(px(8.0)).h(px(30.0)).flex().items_center().gap(px(7.0)).rounded(px(8.0)).hover(move |style| style.bg(hover));
+        let button = |id: &'static str| div().id(id).cursor_pointer().px(px(8.0)).h(px(26.0)).flex().items_center().gap(px(6.0)).rounded(px(5.0)).hover(move |style| style.bg(hover));
         let mut bar = div()
             .absolute()
             .bottom(px(1.0))
@@ -1133,24 +1138,19 @@ impl Launcher {
             .items_center()
             .rounded_b(px(RADIUS - 1.0))
             .px(px(12.0))
-            .bg(black().opacity(if self.dark { 0.13 } else { 0.025 }))
             .border_t_1()
             .border_color(colors.line)
             .text_size(px(12.0))
             .text_color(colors.secondary)
-            .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
-            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
-            .when(!self.query.is_empty() && self.rows() > 1 && self.sel < self.rows(), |bar| {
-                bar.child(div().ml(px(10.0)).text_color(colors.quiet).child(format!("{} / {}", self.sel + 1, self.rows())))
-            })
+            .child(div().ml(px(8.0)).text_color(colors.quiet).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
             .child(div().flex_1());
         if finder {
             bar = bar.child(button("finder").child(t("action.show_in_finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
                 .child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
         }
         if !action.is_empty() {
-            bar = bar.child(button("activate").bg(colors.selection).text_color(colors.primary).font_weight(FontWeight::SEMIBOLD).child(action)
-                .child(keycap("↵", colors).bg(colors.raised).text_color(colors.primary))
+            bar = bar.child(button("activate").text_color(colors.primary).font_weight(FontWeight::MEDIUM).child(action)
+                .child(keycap("↵", colors))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(cx))));
         }
         bar
@@ -1180,8 +1180,8 @@ fn title_match(title: &str, query: &str) -> Option<Range<usize>> {
 }
 
 fn keycap(keys: &'static str, colors: &Palette) -> Div {
-    div().h(px(20.0)).min_w(px(24.0)).px(px(5.0)).flex().flex_none().items_center().justify_center()
-        .rounded(px(6.0)).border_1().border_color(colors.line).bg(colors.faint).text_size(px(12.0)).text_color(colors.secondary).child(keys)
+    div().h(px(18.0)).min_w(px(21.0)).px(px(4.0)).flex().flex_none().items_center().justify_center()
+        .rounded(px(4.0)).bg(colors.faint).text_size(px(12.0)).text_color(colors.secondary).child(keys)
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -1254,10 +1254,8 @@ impl Render for Launcher {
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
-        let (colors, dark) = (palette(self.dark, self.accent, self.solid), self.dark);
-        let header = div().absolute().top_0().left_0().right_0().h(px(INPUT_H))
-            .bg(linear_gradient(105.0, linear_color_stop(self.accent.opacity(if dark { 0.15 } else { 0.09 }), 0.0),
-                linear_color_stop(Hsla::from(rgb(0x8966e5)).opacity(0.055), 1.0)));
+        let dark = self.dark;
+        let colors = launcher_palette(dark, self.solid);
         let root = div()
             .track_focus(&self.focus)
             .size_full()
@@ -1272,8 +1270,7 @@ impl Render for Launcher {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
             .on_scroll_wheel(cx.listener(Self::wheel))
-            .child(header)
-            .child(self.search_badge(&colors))
+            .child(self.search_symbol())
             .child(self.input(&colors, cx))
             .child(self.tools(&colors, cx));
         if !self.expanded() {
@@ -1305,7 +1302,7 @@ impl Render for Launcher {
         }
         // Keep the entire results area and its footer opaque even when blur is unavailable.
         let body = div().absolute().top(px(INPUT_H)).bottom_0().left_0().right_0().rounded_b(px(RADIUS - 1.0)).bg(colors.window);
-        let divider = div().absolute().top(px(INPUT_H)).left(px(20.0)).right(px(20.0)).h(px(1.0)).bg(colors.line);
+        let divider = div().absolute().top(px(INPUT_H)).left(px(1.0)).right(px(1.0)).h(px(1.0)).bg(colors.line);
         root.child(body).child(divider).child(list).child(self.footer(&colors, cx))
     }
 }
@@ -1675,9 +1672,8 @@ mod tests {
     #[test]
     fn reduced_transparency_keeps_the_window_opaque() {
         for dark in [false, true] {
-            let accent = rgb(0x0a84ff).into();
-            let normal = palette(dark, accent, false);
-            let reduced = palette(dark, accent, true);
+            let normal = launcher_palette(dark, false);
+            let reduced = launcher_palette(dark, true);
             assert_eq!(normal.window.a, 1.0);
             assert!((0.94..1.0).contains(&normal.glass.a));
             assert_eq!(reduced.glass.a, 1.0);
