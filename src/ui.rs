@@ -496,11 +496,7 @@ impl Launcher {
                 let query = files::Query::new(&self.query);
                 let enabled = config::get().files;
                 self.good = if enabled && query.hinted() {
-                    // Preserve literal app names such as "Image Capture".
-                    self.hits.iter().take_while(|hit| {
-                        let entry = &self.index.entries[hit.entry as usize];
-                        !matches!(entry.kind, Kind::File(_)) && entry.name.eq_ignore_ascii_case(self.query.trim())
-                    }).count()
+                    self.index.prioritize_exact_nonfiles(&self.query, &mut self.hits)
                 } else {
                     self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count()
                 };
@@ -1631,6 +1627,31 @@ pub fn theme() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_localized_app_aliases_stay_above_hinted_images() {
+        use crate::index::Entry;
+
+        let mut learned_file = Entry::new("Image Capture".into(), &[], Kind::File("/test/Image Capture".into()));
+        learned_file.usage = 20.0;
+        let index = Index::with(vec![
+            Entry::new("Digitale Bilder".into(), &["Image Capture".into()], Kind::App("/test/Image Capture.app".into())),
+            learned_file,
+        ]);
+        let mut hits = vec![];
+        for text in ["Image Capture", "  IMAGE CAPTURE ", "Image Captur"] {
+            assert!(files::Query::new(text).hinted(), "{text}");
+            index.search(text, &mut hits);
+            assert!(matches!(index.entries[hits[0].entry as usize].kind, Kind::File(_)));
+            let good = index.prioritize_exact_nonfiles(text, &mut hits);
+            if text == "Image Captur" {
+                assert_eq!(good, 0);
+            } else {
+                assert_eq!(good, 1);
+                assert_eq!(index.entries[hits[0].entry as usize].name, "Digitale Bilder");
+            }
+        }
+    }
 
     #[test]
     fn learned_matches_appear_once_in_the_right_group() {
