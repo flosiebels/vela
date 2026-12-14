@@ -41,6 +41,7 @@ const TEXT_X: f32 = ICON_X + ICON + 10.0;
 const TOOLS_W: f32 = 132.0;
 const TEXT_SIZE: f32 = 17.0; // System font layout slows down at 18 pt.
 const CARET_H: f32 = 22.0;
+const BLINK: Duration = Duration::from_millis(530);
 const ROOM: f32 = 4.0;
 const RADIUS: f32 = 19.0;
 const LIFT: f32 = 4.0;
@@ -127,6 +128,8 @@ pub struct Launcher {
     line: Option<ShapedLine>,
     field: Bounds<Pixels>,
     caret: Bounds<Pixels>,
+    caret_visible: bool,
+    blink: Option<gpui::Task<()>>,
     shift: f32,
     dragging: bool,
     moving: Option<(NSPoint, NSPoint)>,
@@ -291,6 +294,8 @@ impl Launcher {
             line: None,
             field: Bounds::default(),
             caret: Bounds::default(),
+            caret_visible: true,
+            blink: None,
             shift: 0.0,
             dragging: false,
             moving: None,
@@ -522,6 +527,7 @@ impl Launcher {
         if let Some(text) = searched.len().checked_sub(back).map(|at| searched[at].clone()) {
             self.put(0..self.query.len(), &text, cx);
             (self.recalled, self.anchor) = (back, 0);
+            self.restart_caret(cx);
         }
         back > 1 || !self.query.is_empty()
     }
@@ -586,6 +592,7 @@ impl Launcher {
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
         self.query.clear();
+        self.restart_caret(cx);
         self.stamps.clear();
         self.refresh(cx);
     }
@@ -598,11 +605,33 @@ impl Launcher {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
+    // Replacing the task cancels the previous timer. Give each edit a full
+    // visible interval and leave no timer running while hidden or selecting.
+    fn restart_caret(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.blink = None;
+        if self.reduce_motion || !self.selection().is_empty() || self.marked.is_some() || !visible() {
+            return;
+        }
+        self.blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK).await;
+                if this.update(cx, |this, cx| {
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                }).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn point(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
         self.cursor = to;
         if !select {
             self.anchor = to;
         }
+        self.restart_caret(cx);
         cx.notify();
     }
 
@@ -611,6 +640,7 @@ impl Launcher {
         text.truncate(text.floor_char_boundary(room));
         self.query.replace_range(range.clone(), &text);
         (self.cursor, self.anchor, self.marked) = (range.start + text.len(), range.start + text.len(), None);
+        self.restart_caret(cx);
         self.refresh(cx);
     }
 
@@ -890,6 +920,9 @@ impl Launcher {
                 2 => (self.anchor, self.cursor) = (self.word_before(self.after(at).min(self.query.len())), self.word_after(at)),
                 _ => (self.anchor, self.cursor) = (0, self.query.len()),
             }
+            if event.click_count > 1 {
+                self.restart_caret(cx);
+            }
             let x = event.position.x - self.field.left() - px(ROOM - self.shift);
             let beside = self.line.as_ref().is_none_or(|line| x < px(-8.0) || x > line.width + px(12.0));
             self.moving = if event.click_count == 1 && beside && config::get().drag { hold() } else { None };
@@ -937,6 +970,7 @@ impl Launcher {
         let (primary, quiet, accent) = (colors.primary, colors.quiet, self.accent);
         let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
             let this = entity.read(cx);
+            let caret_visible = this.caret_visible;
             let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
             let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
             let line = if empty {
@@ -963,7 +997,7 @@ impl Launcher {
                 }
                 let origin = if empty { left + px(3.0) } else { left };
                 let _ = line.paint(point(origin, bounds.top()), bounds.size.height, window, cx);
-                if selected.is_empty() {
+                if selected.is_empty() && caret_visible {
                     window.paint_quad(fill(caret, accent));
                 }
             });
@@ -1177,8 +1211,10 @@ impl EntityInputHandler for Launcher {
         self.marked.as_ref().map(|marked| utf16(&self.query, marked))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.restart_caret(cx);
+        cx.notify();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
@@ -1194,6 +1230,7 @@ impl EntityInputHandler for Launcher {
         self.marked = (!text.is_empty()).then(|| start..start + text.len());
         let selected = selected.map_or(text.len()..text.len(), |selected| byte_range(&text, selected));
         (self.anchor, self.cursor) = (start + selected.start, start + selected.end);
+        self.restart_caret(cx);
         self.refresh(cx);
         later(cx, flush);
     }
@@ -1426,6 +1463,7 @@ pub fn clipboard_changed() {
 pub fn show() {
     present();
     focus();
+    update(|this, _, cx| this.restart_caret(cx));
 }
 
 // Present before focus, which takes several window server round trips.
