@@ -67,7 +67,7 @@ const fn window(at: usize) -> Command {
 }
 
 pub static COMMANDS: &[Command] = &[
-    command("command.settings", "gearshape.fill", GRAY, Action::Settings),
+    command("command.settings", "", 0, Action::Settings),
     command("command.quit", "", 0, Action::Quit),
     command("command.clipboard_history", "doc.on.clipboard.fill", ORANGE, Action::Clipboard),
     command("command.toggle.compact", "rectangle.compress.vertical", INDIGO, Action::Toggle(Setting::Compact)),
