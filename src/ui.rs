@@ -119,6 +119,7 @@ impl SelectionMotion {
 pub struct Launcher {
     focus: FocusHandle,
     index: Index,
+    reindex: Option<gpui::Task<()>>,
     mode: Mode,
     query: String,
     cursor: usize,
@@ -269,7 +270,12 @@ impl Launcher {
         .detach();
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
-                later(cx, hide);
+                // A second hotkey press may have reopened the panel before this runs.
+                later(cx, || {
+                    if with_stage(|stage| stage.native.window.isVisible() && !stage.native.window.isKeyWindow()) == Some(true) {
+                        hide();
+                    }
+                });
             }
         })
         .detach();
@@ -283,6 +289,7 @@ impl Launcher {
             art: HashMap::new(),
             rendered: channel().1,
             index: Index::default(),
+            reindex: None,
             mode: Mode::Search,
             query: String::new(),
             cursor: 0,
@@ -324,6 +331,7 @@ impl Launcher {
     }
 
     fn load(&mut self, index: Index, cx: &mut Context<Self>) {
+        self.reindex = None;
         let old = std::mem::replace(&mut self.icons, vec![None; index.entries.len()]);
         self.stale.extend(old.into_iter().flatten());
         self.rendered = render_icons(&index);
@@ -662,8 +670,20 @@ impl Launcher {
             self.solid = solid;
             cx.notify();
         }
-        if self.index.stale() {
-            self.load(Index::load(), cx);
+        // Never wait on filesystem metadata or an index rebuild to present the panel.
+        if self.reindex.is_none() {
+            let check = self.index.check_for_changes();
+            self.reindex = Some(cx.spawn(async move |this, cx| {
+                let fresh = cx.background_executor().spawn(async move { check() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reindex = None;
+                    // Don't move the user's selection while they are navigating results.
+                    if let Some(index) = fresh && this.sel == this.home() && this.held.is_none() {
+                        this.load(index, cx);
+                        later(cx, flush);
+                    }
+                });
+            }));
         }
         if self.notice != self.wanting() || self.update != self.known() || self.arrived != self.renewed() {
             self.refresh(cx);
@@ -679,6 +699,8 @@ impl Launcher {
     }
 
     fn activate(&mut self, cx: &mut Context<Self>) {
+        // A pending snapshot predates any usage learned by this activation.
+        self.reindex = None;
         let real = !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
         match self.row(self.sel) {
@@ -1397,7 +1419,12 @@ pub fn install(cx: &mut App) {
 }
 
 pub fn toggle() {
-    if visible() { hide() } else { show() }
+    // orderOut can lag behind resignation. A shortcut in that gap means reopen.
+    if with_stage(|stage| stage.native.window.isVisible() && stage.native.window.isKeyWindow()) == Some(true) {
+        hide();
+    } else {
+        show();
+    }
 }
 
 pub fn toggle_clipboard() {
