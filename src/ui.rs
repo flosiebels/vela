@@ -89,6 +89,48 @@ enum Mode {
     Clipboard,
 }
 
+// A widget is a single selectable result, immediately after any notices.
+// Its extra space affects pixel positions, never the indexes used by search.
+#[derive(Clone, Copy)]
+struct ResultLayout {
+    answer: usize,
+    extra: f32,
+}
+
+impl ResultLayout {
+    fn new(answer: usize, widget: Option<widgets::Kind>) -> Self {
+        use widgets::Kind::*;
+        let extra = match widget {
+            Some(Music | Spotify | Weather) => ROW_H,
+            Some(Clock | Currency | Units) => ROW_H / 2.0,
+            None => 0.0,
+        };
+        Self { answer, extra }
+    }
+
+    fn top(self, row: usize) -> f32 {
+        row as f32 * ROW_H + if row > self.answer { self.extra } else { 0.0 }
+    }
+
+    fn height(self, row: usize) -> f32 {
+        if row == self.answer { ROW_H + self.extra } else { ROW_H }
+    }
+
+    fn at(self, y: f32) -> usize {
+        let start = self.top(self.answer);
+        let y = if y < start { y } else { (y - self.extra).max(start) };
+        (y / ROW_H) as usize
+    }
+
+    // Only fully visible results can be selected by paging or wheel scrolling.
+    fn fully_visible(self, offset: f32) -> (usize, usize) {
+        let row = self.at(offset);
+        let first = row + usize::from(self.top(row) < offset);
+        let last = self.at(offset + LIST_H).saturating_sub(1);
+        (first, last)
+    }
+}
+
 // Only the background travels. Actions follow sel immediately.
 struct SelectionMotion {
     started: Instant,
@@ -375,11 +417,19 @@ impl Launcher {
         self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact || self.first().is_some()
     }
 
+    fn layout(&self) -> ResultLayout {
+        let widget = match &self.answer {
+            Some(Row::Widget(widget)) => Some(widget.kind),
+            _ => None,
+        };
+        ResultLayout::new(self.notices(), widget)
+    }
+
     fn height(&self) -> f32 {
         if !self.expanded() {
             INPUT_H
         } else if matches!(self.answer, Some(Row::Widget(_))) && config::get().compact {
-            H - ROWS.saturating_sub(self.rows()) as f32 * ROW_H
+            H - LIST_H + self.layout().top(self.rows()).min(LIST_H)
         } else {
             H
         }
@@ -466,7 +516,7 @@ impl Launcher {
     }
 
     fn limit(&self) -> f32 {
-        self.rows().saturating_sub(ROWS) as f32 * ROW_H
+        (self.layout().top(self.rows()) - LIST_H).max(0.0)
     }
 
     fn step(&mut self, dt: f32) -> bool {
@@ -609,6 +659,9 @@ impl Launcher {
         if alone && self.sel == 0 {
             self.sel = self.home();
         }
+        // Later Spotlight passes can shrink the list under a scrolled widget.
+        self.offset = self.offset.min(self.limit());
+        self.target = self.target.min(self.limit());
         if self.sel != selected {
             self.motion = None;
             self.follow();
@@ -674,7 +727,10 @@ impl Launcher {
 
     fn select(&mut self, row: usize) {
         if row != self.sel {
-            self.motion = (!self.reduce_motion).then(|| SelectionMotion::start(self.motion.as_ref(), self.sel, row, Instant::now()));
+            let layout = self.layout();
+            // Don't slide a tall highlight over a shorter neighbor.
+            self.motion = (!self.reduce_motion && layout.height(self.sel) == layout.height(row))
+                .then(|| SelectionMotion::start(self.motion.as_ref(), self.sel, row, Instant::now()));
             self.sel = row;
         }
     }
@@ -686,8 +742,8 @@ impl Launcher {
     }
 
     fn follow(&mut self) {
-        let (top, before) = (self.sel as f32 * ROW_H, self.target);
-        self.target = self.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, self.limit());
+        let (layout, before) = (self.layout(), self.target);
+        self.target = self.target.clamp(layout.top(self.sel + 1) - LIST_H, layout.top(self.sel)).clamp(0.0, self.limit());
         if self.target != before {
             self.scrolled = Some(Instant::now());
             self.ticked.get_or_insert_with(Instant::now);
@@ -842,7 +898,7 @@ impl Launcher {
     // Leave unhandled keys to EntityInputHandler for composition and dead keys.
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
-        let (page, end, selected, select) = (ROWS as isize - 1, self.query.len(), self.selection(), held.shift);
+        let (end, selected, select) = (self.query.len(), self.selection(), held.shift);
         if !self.expanded() && (matches!(key, "enter" | "down" | "tab" | "pagedown" | "pageup") || held.control && matches!(key, "n" | "p")) {
             return cx.stop_propagation();
         }
@@ -874,8 +930,15 @@ impl Launcher {
             (false, "up") => self.move_selection(-1, cx),
             (false, "tab") => self.move_selection(if held.shift { -1 } else { 1 }, cx),
             (false, "n" | "p") if held.control => self.move_selection(if key == "n" { 1 } else { -1 }, cx),
-            (false, "pagedown") => self.move_selection(page, cx),
-            (false, "pageup") => self.move_selection(-page, cx),
+            (false, "pagedown" | "pageup") => {
+                let layout = self.layout();
+                let page = if key == "pagedown" {
+                    layout.fully_visible(layout.top(self.sel)).1
+                } else {
+                    layout.fully_visible((layout.top(self.sel + 1) - LIST_H).max(0.0)).0
+                };
+                self.move_selection(page as isize - self.sel as isize, cx);
+            }
             (false, "left") if held.alt => self.point(self.word_before(self.cursor), select, cx),
             (false, "right") if held.alt => self.point(self.word_after(self.cursor), select, cx),
             (false, "left") => self.point(if select || selected.is_empty() { self.before(self.cursor) } else { selected.start }, select, cx),
@@ -895,7 +958,7 @@ impl Launcher {
 
     fn row_at(&self, position: Point<Pixels>) -> Option<usize> {
         let y = f32::from(position.y) - LIST_Y;
-        (self.expanded() && (0.0..LIST_H).contains(&y)).then(|| ((y + self.offset) / ROW_H) as usize).filter(|row| *row < self.rows())
+        (self.expanded() && (0.0..LIST_H).contains(&y)).then(|| self.layout().at(y + self.offset)).filter(|row| *row < self.rows())
     }
 
     fn place_at(&self, position: Point<Pixels>) -> usize {
@@ -918,7 +981,9 @@ impl Launcher {
             } else {
                 let moved = f32::from(event.position.x - from.x).hypot(f32::from(event.position.y - from.y));
                 if moved >= LIFT && let Some(moving) = native::dragged() && let Some((path, _)) = self.held.take() {
-                    let top = LIST_Y + ((f32::from(from.y) - LIST_Y + self.offset) / ROW_H).floor() * ROW_H - self.offset + (ROW_H - ICON) / 2.0;
+                    let layout = self.layout();
+                    let row = layout.at(f32::from(from.y) - LIST_Y + self.offset);
+                    let top = LIST_Y + layout.top(row) - self.offset + (ROW_H - ICON) / 2.0;
                     let icon = NSRect::new(NSPoint::new(ICON_X as f64, top as f64), NSSize::new(ICON as f64, ICON as f64));
                     later(cx, move || carry(&path, icon, &moving));
                 }
@@ -990,8 +1055,8 @@ impl Launcher {
             }
             ScrollDelta::Lines(delta) => self.target = (self.target - delta.y * ROW_H).clamp(0.0, self.limit()),
         }
-        let (first, end) = ((self.target / ROW_H).ceil() as usize, ((self.target + LIST_H) / ROW_H) as usize);
-        self.sel = self.sel.clamp(first, end.saturating_sub(1).max(first)).min(self.rows().saturating_sub(1));
+        let (first, last) = self.layout().fully_visible(self.target);
+        self.sel = self.sel.clamp(first, last).min(self.rows().saturating_sub(1));
         self.scrolled = Some(Instant::now());
         self.ticked.get_or_insert_with(Instant::now);
         cx.notify();
@@ -1067,35 +1132,54 @@ impl Launcher {
     }
 
     fn highlight(&self, offset: f32, colors: &Palette) -> Div {
+        let layout = self.layout();
         let (shift, inset) = self.motion.as_ref().map_or((0.0, 0.0), |motion| motion.sample(Instant::now()));
         div()
             .absolute()
-            .top(px(self.sel as f32 * ROW_H - offset + shift + inset))
+            .top(px(layout.top(self.sel) - offset + shift + inset))
             .left(px(PAD + inset))
             .w(px(W - 2.0 * (PAD + inset)))
-            .h(px(ROW_H - 2.0 * inset))
+            .h(px(layout.height(self.sel) - 2.0 * inset))
             .rounded(px(11.0))
             .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(colors.selection.opacity(0.58), 1.0)))
     }
 
     fn widget(&mut self, widget: &Widget, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let (symbol, tint) = widget.icon();
-        let tile = self.art(symbol, || art::tile(symbol, tint, ICON as f64));
-        let mut item = div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X)).h(px(ROW_H))
-            .flex().items_center().gap(px(10.0))
-            .child(div().size(px(ICON)).flex_none().children(tile.map(|icon| img(icon).size(px(ICON)))));
-        let title = div().truncate().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone());
-        let detail = div().truncate().text_size(px(12.0)).line_height(px(16.0)).text_color(colors.secondary).child(widget.detail.clone());
+        use widgets::Kind::*;
+        let (bundle, symbol) = match widget.kind {
+            Music => (Some("com.apple.Music"), "music.note"),
+            Spotify => (Some("com.spotify.client"), "waveform"),
+            Clock => (Some("com.apple.clock"), "clock"),
+            Weather => (Some("com.apple.weather"), "cloud.sun"),
+            Units => (None, "ruler"),
+            Currency => (None, "banknote"),
+        };
+        let dark = self.dark;
+        let height = self.layout().height(self.notices());
+        let side = height - 24.0;
+        let icon = self.art(bundle.unwrap_or(symbol), || {
+            bundle.and_then(|id| art::app_icon(id, side as f64))
+                .or_else(|| art::glyph(symbol, side as f64 * 0.54, side as f64, dark, 0.85))
+        });
+        let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
+            .child(div().truncate().text_size(px(19.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone()));
+        if !widget.detail.is_empty() {
+            text = text.child(div().truncate().text_size(px(13.0)).line_height(px(17.0)).text_color(colors.secondary).child(widget.detail.clone()));
+        }
+        let mut item = div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X + 6.0)).h(px(height))
+            .flex().items_center().gap(px(12.0))
+            .child(div().size(px(side)).flex_none().children(icon.map(|icon| img(icon).size(px(side)))))
+            .child(text);
         if let widgets::Action::Control(default) = widget.action {
-            item = item.child(div().flex_1().min_w_0().flex().flex_col().child(title).child(detail));
             use widgets::Control::*;
             for (name, command) in [("backward.fill", Previous), ("playpause.fill", Toggle), ("forward.fill", Next)] {
-                let dark = self.dark;
-                let glyph = self.art(name, || art::glyph(name, 13.0, 20.0, dark, 0.94));
-                let (hover, bg) = (colors.line, if command == default { colors.selection } else { colors.faint });
-                item = item.child(div().id(name).cursor_pointer().rounded(px(9.0)).w(px(40.0)).h(px(30.0))
-                    .bg(bg).hover(move |style| style.bg(hover)).flex().items_center().justify_center()
-                    .children(glyph.map(|icon| img(icon).size(px(20.0))))
+                let size = if command == Toggle { 20.0 } else { 15.0 };
+                let glyph = self.art(name, || art::glyph(name, size, 32.0, dark, 0.94));
+                let hover = colors.line;
+                item = item.child(div().id(name).cursor_pointer().rounded_full().size(px(42.0)).flex_none()
+                    .when(command == default, |button| button.bg(colors.faint))
+                    .hover(move |style| style.bg(hover)).flex().items_center().justify_center()
+                    .children(glyph.map(|icon| img(icon).size(px(32.0))))
                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         if let Some(Row::Widget(widget)) = &this.answer && matches!(widget.action, widgets::Action::Control(_)) {
@@ -1105,8 +1189,6 @@ impl Launcher {
                         }
                     })));
             }
-        } else {
-            item = item.child(title.flex_1().min_w_0()).child(detail.max_w(px(360.0)).flex_none());
         }
         item
     }
@@ -1344,8 +1426,9 @@ impl Render for Launcher {
         if self.sel < self.rows() {
             list = list.child(self.highlight(offset, &colors));
         }
-        for row in (offset / ROW_H) as usize..self.rows() {
-            let y = row as f32 * ROW_H - offset;
+        let layout = self.layout();
+        for row in layout.at(offset)..self.rows() {
+            let y = layout.top(row) - offset;
             if y >= LIST_H {
                 break;
             }
@@ -1358,8 +1441,8 @@ impl Render for Launcher {
                 .child(div().absolute().top(px(center - 38.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
                 .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("launcher.no_results")));
         }
-        if self.bar > 0.0 && self.rows() > ROWS {
-            let length = (LIST_H * ROWS as f32 / self.rows() as f32).max(24.0);
+        if self.bar > 0.0 && self.limit() > 0.0 {
+            let length = (LIST_H * LIST_H / layout.top(self.rows())).max(24.0);
             let start = (LIST_H - length) * offset / self.limit();
             list = list.child(div().absolute().top(px(start)).left(px(W - 6.0)).w(px(3.0)).h(px(length)).rounded(px(1.5)).bg(colors.primary.opacity(0.3 * self.bar)));
         }
@@ -1771,6 +1854,30 @@ mod tests {
             assert!(web_link(query).is_none(), "{query}");
         }
         assert!(matches!(answer("1.5*2"), Some(Row::Calc(_))));
+    }
+
+    #[test]
+    fn widget_geometry_preserves_logical_rows() {
+        use widgets::Kind::*;
+        for (kind, height) in [(None, 44.0), (Some(Clock), 66.0), (Some(Units), 66.0), (Some(Currency), 66.0),
+                               (Some(Weather), 88.0), (Some(Music), 88.0), (Some(Spotify), 88.0)] {
+            for notices in 0..=2 {
+                let layout = ResultLayout::new(notices, kind);
+                assert_eq!(layout.height(notices), height);
+                assert_eq!(layout.top(notices + 1), notices as f32 * ROW_H + height);
+                for i in 0..12 {
+                    assert_eq!(layout.at(layout.top(i)), i);
+                    assert_eq!(layout.at(layout.top(i + 1) - 0.5), i);
+                    assert_eq!(layout.top(i + 1) - layout.top(i), layout.height(i));
+                }
+                for offset in [0.0, 0.5, 44.0, 65.5, 88.0, 172.5, 286.0] {
+                    let (first, last) = layout.fully_visible(offset);
+                    assert!(first <= last && layout.top(first) >= offset && layout.top(last + 1) <= offset + LIST_H);
+                    assert!(first == 0 || layout.top(first - 1) < offset);
+                    assert!(layout.top(last + 2) > offset + LIST_H);
+                }
+            }
+        }
     }
 
     #[test]

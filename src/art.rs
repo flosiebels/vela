@@ -70,6 +70,16 @@ fn centered(image: &NSImage, side: f64) -> Option<Sprite> {
     sprite(side, side, || image.drawInRect(NSRect::new(NSPoint::new((side - size.width) / 2.0, (side - size.height) / 2.0), size)))
 }
 
+// Resolve installed apps by bundle ID so custom install locations and icon
+// replacements are respected. Callers cache the resulting sprite.
+pub fn app_icon(bundle: &str, side: f64) -> Option<Sprite> {
+    let url = objc2_app_kit::NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle))?;
+    let image = file_image(&url.path()?.to_string())?;
+    // NSWorkspace icons default to 32 pt. Draw the representation for this
+    // widget's actual size instead of centering the smaller list icon.
+    sprite(side, side, || image.drawInRect(NSRect::new(NSPoint::ZERO, NSSize::new(side, side))))
+}
+
 pub fn file_icon(path: &str, side: f64) -> Option<Sprite> {
     let image = file_image(path)?;
     centered(&image, side)

@@ -62,17 +62,6 @@ impl Widget {
         }
     }
 
-    pub fn icon(&self) -> (&'static str, u32) {
-        match self.kind {
-            Kind::Clock => ("clock.fill", 0x6458db),
-            Kind::Weather => ("cloud.sun.fill", 0x147dde),
-            Kind::Currency => ("banknote.fill", 0x16976c),
-            Kind::Units => ("ruler.fill", 0xe08320),
-            Kind::Music => ("music.note", 0xe83e60),
-            Kind::Spotify => ("music.note.list", 0x149650),
-        }
-    }
-
     // Only dispatched by an explicit click or Return. This can block, so run off the UI thread.
     pub fn run(mut self) -> Self {
         let result = match &self.action {
@@ -135,7 +124,7 @@ pub fn search(query: &str) -> Option<Widget> {
         _ => return None,
     };
     let app = if kind == Kind::Spotify { "Spotify" } else { "Apple Music" };
-    Some(Widget::new(kind, app, t("widget.music"), Action::Control(control)))
+    Some(Widget::new(kind, app, "", Action::Control(control)))
 }
 
 fn clock(place: &str) -> Option<Widget> {
