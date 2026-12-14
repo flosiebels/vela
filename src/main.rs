@@ -14,6 +14,7 @@ mod native;
 mod settings;
 mod ui;
 mod update;
+mod widgets;
 mod windows;
 
 use lang::t;

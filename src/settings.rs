@@ -644,17 +644,19 @@ impl Settings {
             allowed.push(access(t("permission.accessibility.title"), "ask keys", wanted, [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ")));
         }
         let nothing = t("settings.privacy.sent.no_analytics");
-        let sent = match update::enabled() {
+        let mut sent = match update::enabled() {
             true => {
                 let when = match config.updates >= update::CHECK {
                     true => t("settings.privacy.sent.automatic_updates"),
                     false => t("settings.privacy.sent.manual_updates"),
                 };
                 let seen = t("settings.privacy.sent.github");
-                vec![detailed(t("updates.title"), format!("{when} {seen}"), div(), colors), detailed(t("settings.privacy.sent.nothing_else"), nothing, div(), colors)]
+                vec![detailed(t("updates.title"), format!("{when} {seen}"), div(), colors)]
             }
-            false => vec![detailed(t("settings.privacy.sent.nothing"), format!("{} {nothing}", t("settings.privacy.sent.offline")), div(), colors)],
+            false => Vec::new(),
         };
+        sent.push(detailed(t("widget.title"), t("widget.privacy"), div(), colors));
+        sent.push(detailed(t("settings.privacy.sent.nothing_else"), nothing, div(), colors));
         let folder = self.button("folder", t("action.show_in_finder"), colors).on_click(|_, _, _| {
             let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
             objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);

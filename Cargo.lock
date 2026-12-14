@@ -5924,6 +5924,8 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "raw-window-handle",
+ "roxmltree 0.21.2",
+ "serde_json",
  "unicode-segmentation",
  "url",
 ]

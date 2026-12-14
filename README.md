@@ -19,6 +19,7 @@
 | Hotkeys | Global shortcuts for the launcher, the clipboard and each window action, all configurable. |
 | System | Opens System Settings panes directly; sleep, restart, shut down, empty trash, toggle dark mode. |
 | Calculator | Math expressions and unit conversions, copied with Return. |
+| Search widgets | Type `time`, `time New York`, `5 km to mi`, `20 USD to EUR`, `weather Berlin`, `music` or `spotify controls`. Widgets appear only for matching searches. |
 | Updates | Keeps itself up to date, as much on its own as you let it. |
 | Languages | English, German, French, Spanish, Italian, Portuguese (Brazil and Portugal), Dutch, Swedish, Danish, Norwegian, Finnish, Polish. |
 
@@ -26,9 +27,15 @@
 
 Download `Vela.dmg` from the [latest release](https://github.com/flosiebels/vela/releases/latest), open it and drag Vela to Applications. From there on it keeps itself up to date. It runs on macOS 12 or later, on Apple Silicon and Intel.
 
+## Search widgets
+
+Time and unit conversions work offline. For time zones, use a city from the macOS time zone list or its full name, such as `time Europe/Berlin`. The music buttons control Apple Music or Spotify through macOS Automation. Return toggles playback. You can also search for `music next` or `spotify previous`.
+
+Weather and exchange rates require choosing **Look up** with Return or a click. Weather sends the requested place to [Open-Meteo](https://open-meteo.com/) and uses its coordinates for the current temperature and humidity. Currency conversion downloads the [European Central Bank reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) and calculates the amount locally. Press Return again to copy a result. These services see your IP address. Vela never sends text as you type.
+
 ## Network
 
-One connection: Vela asks GitHub whether there is a newer version of it, when it starts and every 15 minutes, and downloads the one it finds. If GitHub does not answer or the download fails, it tries again, sooner at first and then less often. Nothing about you or your Mac is sent. No telemetry, no crash reports.
+For updates, Vela asks GitHub whether there is a newer version of it, when it starts and every 15 minutes, and downloads the one it finds. If GitHub does not answer or the download fails, it tries again, sooner at first and then less often. No telemetry, no crash reports.
 
 How much of that happens on its own is yours to say, in Settings under Updates:
 
@@ -37,9 +44,9 @@ How much of that happens on its own is yours to say, in Settings under Updates:
 | Install automatically | Looks, downloads and installs, restarting while no window of Vela's is open. |
 | Download automatically | Looks and downloads. The update waits as the first row of the launcher until you press Return on it. |
 | Check automatically | Only looks. Return on the row downloads and installs. |
-| Check manually | Connects to nothing until you run "Check for Updates". |
+| Check manually | Checks for updates only when you run "Check for Updates". |
 
-An update is installed only if it is newer and signed by the same developer as the Vela you have. A copy you build yourself has no updater and connects to nothing.
+An update is installed only if it is newer and signed by the same developer as the Vela you have. A copy you build yourself has no updater. Weather and currency lookups remain available on request.
 
 macOS's own `curl` does the asking and the downloading, so the binary still links no networking code:
 

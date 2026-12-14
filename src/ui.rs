@@ -6,6 +6,7 @@ use crate::index::{Action, Hit, Index, Kind};
 use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
+use crate::widgets::{self, Widget};
 use crate::{access, calc, clipboard, config, hotkey, settings, windows};
 use gpui::prelude::*;
 use gpui::{
@@ -169,6 +170,7 @@ enum Row {
     Updated,
     Access,
     Calc(SharedString),
+    Widget(std::sync::Arc<Widget>),
     Link(SharedString),
     Entry(usize),
     File(usize),
@@ -246,7 +248,15 @@ fn web_link(query: &str) -> Option<url::Url> {
 fn answer(query: &str) -> Option<Row> {
     let english = lang::code() == "en";
     if let Some(result) = calc::eval(query, english) {
-        return Some(Row::Calc(if english { result } else { result.replace('.', ",") }.into()));
+        let result = if english { result } else { result.replace('.', ",") };
+        // Unit answers carry their destination unit after a space.
+        if result.contains(' ') {
+            return Some(Row::Widget(Widget::units(result).into()));
+        }
+        return Some(Row::Calc(result.into()));
+    }
+    if !query.trim().is_empty() && let Some(widget) = widgets::search(query) {
+        return Some(Row::Widget(widget.into()));
     }
     web_link(query).map(|url| Row::Link(String::from(url).into()))
 }
@@ -363,6 +373,16 @@ impl Launcher {
 
     fn expanded(&self) -> bool {
         self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact || self.first().is_some()
+    }
+
+    fn height(&self) -> f32 {
+        if !self.expanded() {
+            INPUT_H
+        } else if matches!(self.answer, Some(Row::Widget(_))) && config::get().compact {
+            H - ROWS.saturating_sub(self.rows()) as f32 * ROW_H
+        } else {
+            H
+        }
     }
 
     fn rows(&self) -> usize {
@@ -484,6 +504,21 @@ impl Launcher {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
                 self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
                 self.answer = answer(&self.query);
+                if matches!(&self.answer, Some(Row::Widget(w)) if w.kind == widgets::Kind::Clock) {
+                    let asked = self.asked;
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            let tick = this.update(cx, |this, cx| {
+                                if this.asked != asked { return false; }
+                                this.answer = answer(&this.query);
+                                cx.notify();
+                                true
+                            });
+                            if !tick.unwrap_or(false) { break; }
+                        }
+                    }).detach();
+                }
                 self.clips.clear();
                 // Keep matching files visible while Spotlight catches up.
                 self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));
@@ -579,7 +614,11 @@ impl Launcher {
             self.follow();
         }
         cx.notify();
-        later(cx, settle);
+        if matches!(self.answer, Some(Row::Widget(_))) && self.rows() != rows {
+            later(cx, flush);
+        } else {
+            later(cx, settle);
+        }
         true
     }
 
@@ -678,6 +717,28 @@ impl Launcher {
         self.enter(Mode::Search, cx);
     }
 
+    fn run_widget(&mut self, widget: Widget, cx: &mut Context<Self>) {
+        if native::UNSEEN.load(Ordering::Relaxed) || matches!(widget.action, widgets::Action::None) {
+            return;
+        }
+        let asked = self.asked;
+        let mut pending = widget.clone();
+        pending.detail = "…".into();
+        pending.action = widgets::Action::None;
+        self.answer = Some(Row::Widget(pending.into()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { widget.run() }).await;
+            let _ = this.update(cx, |this, cx| {
+                // Editing, clearing, hiding and switching modes all invalidate the request.
+                if this.asked == asked {
+                    this.answer = Some(Row::Widget(result.into()));
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn activate(&mut self, cx: &mut Context<Self>) {
         let real = !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
@@ -688,6 +749,10 @@ impl Launcher {
             Some(Row::Link(url)) if real => cx.open_url(&url),
             Some(Row::Update | Row::Updated | Row::Access | Row::Link(_)) => {}
             Some(Row::Calc(result)) => clipboard::copy(&result),
+            Some(Row::Widget(widget)) => match widget.action {
+                widgets::Action::Copy => clipboard::copy(&widget.title),
+                _ => return self.run_widget((*widget).clone(), cx),
+            },
             Some(Row::Clip(at)) => {
                 clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
                 if access::allowed(access::KEYS) {
@@ -1013,7 +1078,41 @@ impl Launcher {
             .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(colors.selection.opacity(0.58), 1.0)))
     }
 
-    fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
+    fn widget(&mut self, widget: &Widget, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        let (symbol, tint) = widget.icon();
+        let tile = self.art(symbol, || art::tile(symbol, tint, ICON as f64));
+        let mut item = div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X)).h(px(ROW_H))
+            .flex().items_center().gap(px(10.0))
+            .child(div().size(px(ICON)).flex_none().children(tile.map(|icon| img(icon).size(px(ICON)))))
+            .child(div().flex_1().min_w_0().flex().flex_col()
+                .child(div().truncate().text_size(px(16.0)).line_height(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone()))
+                .child(div().truncate().text_size(px(12.0)).line_height(px(16.0)).text_color(colors.secondary).child(widget.detail.clone())));
+        if let widgets::Action::Control(default) = widget.action {
+            use widgets::Control::*;
+            for (name, command) in [("backward.fill", Previous), ("playpause.fill", Toggle), ("forward.fill", Next)] {
+                let dark = self.dark;
+                let glyph = self.art(name, || art::glyph(name, 13.0, 20.0, dark, 0.94));
+                let (hover, bg) = (colors.line, if command == default { colors.selection } else { colors.faint });
+                item = item.child(div().id(name).cursor_pointer().rounded(px(9.0)).w(px(40.0)).h(px(30.0))
+                    .bg(bg).hover(move |style| style.bg(hover)).flex().items_center().justify_center()
+                    .children(glyph.map(|icon| img(icon).size(px(20.0))))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(Row::Widget(widget)) = &this.answer && matches!(widget.action, widgets::Action::Control(_)) {
+                            let mut request = (**widget).clone();
+                            request.action = widgets::Action::Control(command);
+                            this.run_widget(request, cx);
+                        }
+                    })));
+            }
+        } else if !widget.label().is_empty() {
+            item = item.child(div().text_size(px(12.0)).font_weight(FontWeight::MEDIUM).text_color(colors.highlight)
+                .rounded(px(7.0)).bg(colors.faint).px(px(10.0)).py(px(4.0)).child(widget.label()));
+        }
+        item
+    }
+
+    fn result(&mut self, row: usize, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let result = self.row(row);
         let warning = matches!(result, Some(Row::Access));
@@ -1061,6 +1160,7 @@ impl Launcher {
                 (t("updates.status.available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
             }
             Some(Row::Updated) => (t("updates.status.updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
+            Some(Row::Widget(widget)) => return self.widget(&widget, y, colors, cx),
             Some(Row::Calc(result)) => (format!("= {result}").into(), t("launcher.result.calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
             Some(Row::Link(url)) => (url, t("action.open_in_browser").into(), self.art("globe", || art::tile("globe", 0x0a84ff, ICON as f64))),
             None => return div(),
@@ -1091,6 +1191,7 @@ impl Launcher {
     fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
             Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("action.paste"), false),
+            Some(Row::Widget(widget)) => (widget.label(), false),
             Some(Row::Calc(_) | Row::Clip(_)) => (t("action.copy"), false),
             Some(Row::Link(_)) => (t("action.open"), false),
             Some(Row::File(_)) => (t("action.open"), true),
@@ -1249,7 +1350,7 @@ impl Render for Launcher {
             if y >= LIST_H {
                 break;
             }
-            list = list.child(self.result(row, y, &colors));
+            list = list.child(self.result(row, y, &colors, cx));
         }
         if self.rows() == self.notices() && !self.pending {
             let nothing = self.art("nothing", || art::glyph("magnifyingglass", 26.0, 48.0, dark, 0.46));
@@ -1564,9 +1665,9 @@ pub fn hide() {
 }
 
 pub fn flush() {
-    let expanded = update(|this, _, _| this.expanded()).unwrap_or(true);
+    let height = update(|this, _, _| this.height()).unwrap_or(H);
     with_stage(|stage| {
-        native::resize(&stage.native, if expanded { H } else { INPUT_H } as f64);
+        native::resize(&stage.native, height as f64);
         native::flush(&stage.native);
     });
 }
@@ -1644,6 +1745,17 @@ mod tests {
             assert_eq!(reduced.glass, normal.window);
             assert_eq!(reduced.selection, normal.selection);
         }
+    }
+
+    #[test]
+    fn inline_answers_require_a_matching_search() {
+        for query in ["", "   ", "weathering", "music notes", "clockwork", "spotify"] {
+            assert!(answer(query).is_none());
+        }
+        for query in ["5 km to mi", "weather Berlin", "10 USD in EUR", "music", "spotify controls"] {
+            assert!(matches!(answer(query), Some(Row::Widget(_))), "{query}");
+        }
+        assert!(matches!(answer("2+2"), Some(Row::Calc(_))));
     }
 
     #[test]
