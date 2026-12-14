@@ -135,10 +135,31 @@ pub struct Query {
 
 impl Query {
     pub fn new(text: &str) -> Self {
-        let mut words: Vec<_> = text.split_whitespace().map(str::to_lowercase).collect();
+        let mut quote = None;
+        let mut words: Vec<_> = text.split_whitespace().map(|word| {
+            let quoted = quote.is_some();
+            let mut chars = word.chars().peekable();
+            let mut at_start = true;
+            while let Some(c) = chars.next() {
+                match (quote, c) {
+                    (_, '\\') => { chars.next(); }
+                    (None, '"') => quote = Some(c),
+                    (Some('"'), '"') => quote = None,
+                    // Don't open a quote on the apostrophe in a name like O'Brien.
+                    (None, '\'') if at_start => quote = Some(c),
+                    (Some('\''), '\'') if chars.peek().is_none_or(|next| !next.is_alphanumeric()) => quote = None,
+                    _ => {}
+                }
+                at_start = false;
+            }
+            (word.to_lowercase(), quoted)
+        }).collect();
         // A folder name can itself be a type ("Photos folder"). Leave other
         // ambiguous combinations, quoted words and standalone keywords literal.
-        let mut hints = words.iter().enumerate().filter_map(|(i, word)| Some((i, Hint::parse(word)?)));
+        let mut hints = words.iter().enumerate().filter_map(|(i, (word, quoted))| {
+            if *quoted { return None; }
+            Some((i, Hint::parse(word)?))
+        });
         let mut containers = hints.clone().filter(|(_, hint)| matches!(hint, Hint::Folder | Hint::File));
         let chosen = match (containers.next(), containers.next()) {
             (None, _) => hints.next().filter(|_| hints.next().is_none()),
@@ -149,6 +170,7 @@ impl Query {
             words.remove(i);
             hint
         });
+        let mut words: Vec<_> = words.into_iter().map(|(word, _)| word).collect();
         for word in &mut words {
             word.retain(|c| !matches!(c, '\\' | '"' | '\'' | '*'));
         }
@@ -400,6 +422,32 @@ mod tests {
             assert!(query.predicate(Pass::First).contains("LastUsedDate"));
         }
         assert_eq!(Query::new("palcase \"folder\"").name, "palcase folder");
+    }
+
+    #[test]
+    fn keywords_inside_quoted_phrases_stay_literal() {
+        for (text, name, missing_keyword) in [
+            (r#""my folder name""#, "my folder name", "my name"),
+            (r#""my pdf archive""#, "my pdf archive", "my archive.txt"),
+            ("'mein Ordner Archiv'", "mein ordner archiv", "mein archiv"),
+            (r#""my folder name"#, "my folder name", "my name"),
+        ] {
+            let query = Query::new(text);
+            assert!(!query.hinted(), "{text}");
+            assert_eq!(query.name, name);
+            assert!(query.matches(name));
+            assert!(!query.matches(missing_keyword));
+            assert!(query.predicate(Pass::First).contains("LastUsedDate"));
+        }
+
+        for text in [r#""my folder name" pdf"#, r#"pdf "my folder name""#] {
+            let query = Query::new(text);
+            assert_eq!(query.hint, Some(Hint::Extensions(&["pdf"])));
+            assert_eq!(query.name, "my folder name");
+            assert!(query.predicate(Pass::First).contains(r#"kMDItemFSName == "*.pdf"cd"#));
+        }
+        assert_eq!(Query::new("O'Brien pdf").hint, Some(Hint::Extensions(&["pdf"])));
+        assert!(!Query::new("'O'Brien pdf archive'").hinted());
     }
 
     #[test]
