@@ -1001,6 +1001,17 @@ impl Launcher {
         tools.child(settings)
     }
 
+    fn search_badge(&mut self, colors: &Palette) -> Div {
+        let (key, symbol) = if self.mode == Mode::Clipboard { ("clipboard", "doc.on.clipboard") } else { ("magnifier", "magnifyingglass") };
+        let icon = self.art(key, || art::glyph(symbol, 16.0, 24.0, true, 1.0));
+        let start = self.accent.blend(Hsla::from(rgb(0x2257c7)).opacity(0.42));
+        div().absolute().top(px((INPUT_H - ICON) / 2.0)).left(px(ICON_X)).size(px(ICON))
+            .flex().items_center().justify_center().rounded(px(10.0))
+            .bg(linear_gradient(135.0, linear_color_stop(start, 0.0), linear_color_stop(rgb(0x7955d9), 1.0)))
+            .border_1().border_color(colors.primary.opacity(0.12))
+            .children(icon.map(|icon| img(icon).size(px(24.0))))
+    }
+
     fn highlight(&self, offset: f32, colors: &Palette) -> Div {
         let (shift, inset) = self.motion.as_ref().map_or((0.0, 0.0), |motion| motion.sample(Instant::now()));
         div()
@@ -1010,7 +1021,9 @@ impl Launcher {
             .w(px(W - 2.0 * (PAD + inset)))
             .h(px(ROW_H - 2.0 * inset))
             .rounded(px(11.0))
-            .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(colors.selection.opacity(0.58), 1.0)))
+            .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(Hsla::from(rgb(0x8866e8)).opacity(if self.dark { 0.16 } else { 0.09 }), 1.0)))
+            .border_1().border_color(colors.highlight.opacity(0.20))
+            .child(div().absolute().left(px(3.0)).top(px(10.0)).bottom(px(10.0)).w(px(3.0)).rounded_full().bg(colors.highlight))
     }
 
     fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
@@ -1084,7 +1097,10 @@ impl Launcher {
                 .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(detail));
         }
-        item.child(label.truncate().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).child(title))
+        let style = gpui::HighlightStyle { color: Some(colors.highlight), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+        let matched = title_match(&title, &self.query).map(|range| (range, style));
+        let title = gpui::StyledText::new(title).with_highlights(matched);
+        item.child(label.truncate().text_size(px(15.0)).font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).child(title))
             .child(detail.ml(px(12.0)).flex_none().max_w(px(330.0)))
     }
 
@@ -1124,18 +1140,43 @@ impl Launcher {
             .text_color(colors.secondary)
             .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
             .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
+            .when(!self.query.is_empty() && self.sel < self.rows(), |bar| {
+                bar.child(div().ml(px(10.0)).text_color(colors.quiet).child(format!("{} / {}", self.sel + 1, self.rows())))
+            })
             .child(div().flex_1());
         if finder {
             bar = bar.child(button("finder").child(t("action.show_in_finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
                 .child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
         }
         if !action.is_empty() {
-            bar = bar.child(button("activate").text_color(colors.primary).font_weight(FontWeight::SEMIBOLD).child(action)
-                .child(keycap("↵", colors).bg(colors.selection).text_color(colors.primary))
+            bar = bar.child(button("activate").bg(colors.selection).text_color(colors.primary).font_weight(FontWeight::SEMIBOLD).child(action)
+                .child(keycap("↵", colors).bg(colors.raised).text_color(colors.primary))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(cx))));
         }
         bar
     }
+}
+
+// Highlight literal matches only. Lowercasing the entire title can change byte
+// offsets (e.g. İ), so compare graphemes and return offsets in the original.
+fn title_match(title: &str, query: &str) -> Option<Range<usize>> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 128 {
+        return None;
+    }
+    if title.is_ascii() && query.is_ascii() {
+        let start = title.as_bytes().windows(query.len()).position(|s| s.eq_ignore_ascii_case(query.as_bytes()))?;
+        return Some(start..start + query.len());
+    }
+    let lower = query.to_lowercase();
+    let count = query.graphemes(true).count();
+    let mut ends = title.grapheme_indices(true).map(|(i, _)| i).chain([title.len()]).skip(count);
+    for ((start, _), end) in title.grapheme_indices(true).zip(&mut ends) {
+        if title[start..end].to_lowercase() == lower {
+            return Some(start..end);
+        }
+    }
+    None
 }
 
 fn keycap(keys: &'static str, colors: &Palette) -> Div {
@@ -1214,11 +1255,9 @@ impl Render for Launcher {
             let _ = window.drop_image(image);
         }
         let (colors, dark) = (palette(self.dark, self.accent, self.solid), self.dark);
-        let lens = if self.mode == Mode::Clipboard {
-            self.art("clipboard", || art::glyph("doc.on.clipboard", 18.0, 28.0, dark, 0.72))
-        } else {
-            self.art("magnifier", || art::glyph("magnifyingglass", 19.0, 28.0, dark, 0.72))
-        };
+        let header = div().absolute().top_0().left_0().right_0().h(px(INPUT_H))
+            .bg(linear_gradient(105.0, linear_color_stop(self.accent.opacity(if dark { 0.15 } else { 0.09 }), 0.0),
+                linear_color_stop(Hsla::from(rgb(0x8966e5)).opacity(0.055), 1.0)));
         let root = div()
             .track_focus(&self.focus)
             .size_full()
@@ -1233,7 +1272,8 @@ impl Render for Launcher {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
             .on_scroll_wheel(cx.listener(Self::wheel))
-            .child(div().absolute().top(px((INPUT_H - 28.0) / 2.0)).left(px(ICON_X + (ICON - 28.0) / 2.0)).size(px(28.0)).children(lens.map(|lens| img(lens).size(px(28.0)))))
+            .child(header)
+            .child(self.search_badge(&colors))
             .child(self.input(&colors, cx))
             .child(self.tools(&colors, cx));
         if !self.expanded() {
@@ -1644,6 +1684,14 @@ mod tests {
             assert_eq!(reduced.glass, normal.window);
             assert_eq!(reduced.selection, normal.selection);
         }
+    }
+
+    #[test]
+    fn matching_titles() {
+        assert_eq!(title_match("System Settings", " SET "), Some(7..10));
+        assert_eq!(title_match("İ • Bücher", "BÜ"), Some(7..10));
+        assert_eq!(title_match("✈️ Travel", "✈"), None);
+        assert_eq!(title_match("Music", ""), None);
     }
 
     #[test]
