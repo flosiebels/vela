@@ -1,6 +1,12 @@
 use super::*;
 use crate::widgets::{Action as WidgetAction, Control, player as playback};
 
+const BUTTON: f32 = 36.0;
+const GAP: f32 = 7.0;
+const COLUMN: f32 = (W - 2.0 * ICON_X - 3.0 * BUTTON - 2.0 * GAP) / 2.0;
+const ART: f32 = 40.0;
+const LABEL: f32 = COLUMN - ART - 9.0 - 12.0;
+
 fn timestamp(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -72,14 +78,14 @@ impl Launcher {
     fn transport(&mut self, playing: bool, colors: &Palette, cx: &mut Context<Self>) -> Div {
         use Control::*;
         let dark = self.dark;
-        let mut group = div().flex().flex_none().items_center().gap(px(7.0));
+        let mut group = div().flex().flex_none().items_center().gap(px(GAP));
         for (command, name) in [(Previous, "backward.end.fill"), (Toggle, if playing { "pause.fill" } else { "play.fill" }), (Next, "forward.end.fill")] {
             let primary = command == Toggle;
             let icon = self.art(name, || art::glyph(name, if primary { 15.0 } else { 14.0 }, 24.0, dark != primary, 1.0));
             let hover = if primary { colors.secondary } else { colors.faint };
             let button = div()
                 .id(name)
-                .size(px(36.0))
+                .size(px(BUTTON))
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -104,19 +110,17 @@ impl Launcher {
         let playing = track.is_some_and(|track| track.playing);
         let title = track.map(|track| track.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(&widget.title);
         let artist = track.map(|track| track.artist.as_str()).filter(|s| !s.is_empty()).unwrap_or(&widget.detail);
-        let icon = self.art(bundle, || art::app_icon(bundle, 40.0).or_else(|| art::glyph("waveform", 19.0, 40.0, dark, 0.9)));
-        let info =
-            div().flex_1().min_w_0().flex().items_center().gap(px(9.0)).pr(px(16.0)).children(icon.map(|icon| img(icon).size(px(40.0)).flex_none())).child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().truncate().text_size(px(15.0)).line_height(px(21.0)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
-                    .when(!artist.is_empty(), |d| {
-                        d.child(div().truncate().text_size(px(13.0)).line_height(px(18.0)).text_color(colors.quiet).child(artist.to_owned()))
-                    }),
-            );
+        let icon = self.art(bundle, || art::app_icon(bundle, ART.into()).or_else(|| art::glyph("waveform", 19.0, ART.into(), dark, 0.9)));
+        let info = div().w(px(COLUMN)).flex_none().flex().items_center().gap(px(9.0)).children(icon.map(|icon| img(icon).size(px(ART)).flex_none())).child(
+            div()
+                .w(px(LABEL))
+                .flex()
+                .flex_col()
+                .child(div().w(px(LABEL)).truncate().text_size(px(15.0)).line_height(px(21.0)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
+                .when(!artist.is_empty(), |d| {
+                    d.child(div().w(px(LABEL)).truncate().text_size(px(13.0)).line_height(px(18.0)).text_color(colors.quiet).child(artist.to_owned()))
+                }),
+        );
         let arrow = self.art("open-player", || art::glyph("arrow.up.right", 11.0, 16.0, dark, 0.7));
         let hover = colors.faint;
         let link = div().flex_1().min_w_0().flex().justify_end().child(
@@ -164,20 +168,26 @@ impl Launcher {
             let (elapsed, duration) = (track.elapsed(), track.duration);
             let edge = ICON_X + 48.0;
             let width = W - 2.0 * edge;
+            let played = width * elapsed as f32 / duration as f32;
             let progress = div()
+                .group("seek")
                 .id("track-position")
                 .w(px(width))
                 .h(px(18.0))
                 .flex()
                 .items_center()
                 .cursor_pointer()
+                .child(div().w_full().h(px(3.0)).rounded_full().bg(colors.line).child(div().h_full().rounded_full().w(px(played)).bg(colors.secondary)))
                 .child(
                     div()
-                        .w_full()
-                        .h(px(3.0))
+                        .absolute()
+                        .left(px(played - 4.0))
+                        .top(px(5.0))
+                        .size(px(8.0))
                         .rounded_full()
-                        .bg(colors.line)
-                        .child(div().h_full().rounded_full().w(px(width * elapsed as f32 / duration as f32)).bg(colors.secondary)),
+                        .bg(colors.primary)
+                        .opacity(0.0)
+                        .group_hover("seek", |d| d.opacity(1.0)),
                 )
                 .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                     let ratio = ((f32::from(event.position().x) - edge) / width).clamp(0.0, 1.0);
