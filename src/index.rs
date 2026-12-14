@@ -424,8 +424,10 @@ impl Index {
         &self.learned.queries
     }
 
-    pub fn stale(&self) -> bool {
-        self.dirs.iter().any(|(dir, seen)| mtime(dir) != *seen)
+    // Only the directory snapshot crosses threads. Search can keep using this index.
+    pub fn check_for_changes(&self) -> impl FnOnce() -> Option<Index> + Send + use<> {
+        let dirs = self.dirs.clone();
+        move || dirs.iter().any(|(dir, seen)| mtime(dir) != *seen).then(Index::load)
     }
 
     // Return the normalized key length for the launcher's file insertion threshold.
