@@ -41,6 +41,7 @@ const TEXT_X: f32 = ICON_X + ICON + 10.0;
 const TOOLS_W: f32 = 88.0;
 const TEXT_SIZE: f32 = 17.0; // System font layout slows down at 18 pt.
 const CARET_H: f32 = 22.0;
+const BLINK: Duration = Duration::from_millis(530);
 const ROOM: f32 = 4.0;
 const RADIUS: f32 = 15.0;
 const LIFT: f32 = 4.0;
@@ -131,6 +132,7 @@ impl SelectionMotion {
 pub struct Launcher {
     focus: FocusHandle,
     index: Index,
+    reindex: Option<gpui::Task<()>>,
     mode: Mode,
     query: String,
     cursor: usize,
@@ -139,6 +141,8 @@ pub struct Launcher {
     line: Option<ShapedLine>,
     field: Bounds<Pixels>,
     caret: Bounds<Pixels>,
+    caret_visible: bool,
+    blink: Option<gpui::Task<()>>,
     shift: f32,
     dragging: bool,
     moving: Option<(NSPoint, NSPoint)>,
@@ -281,7 +285,12 @@ impl Launcher {
         .detach();
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
-                later(cx, hide);
+                // A second hotkey press may have reopened the panel before this runs.
+                later(cx, || {
+                    if with_stage(|stage| stage.native.window.isVisible() && !stage.native.window.isKeyWindow()) == Some(true) {
+                        hide();
+                    }
+                });
             }
         })
         .detach();
@@ -295,6 +304,7 @@ impl Launcher {
             art: HashMap::new(),
             rendered: channel().1,
             index: Index::default(),
+            reindex: None,
             mode: Mode::Search,
             query: String::new(),
             cursor: 0,
@@ -303,6 +313,8 @@ impl Launcher {
             line: None,
             field: Bounds::default(),
             caret: Bounds::default(),
+            caret_visible: true,
+            blink: None,
             shift: 0.0,
             dragging: false,
             moving: None,
@@ -336,6 +348,7 @@ impl Launcher {
     }
 
     fn load(&mut self, index: Index, cx: &mut Context<Self>) {
+        self.reindex = None;
         let old = std::mem::replace(&mut self.icons, vec![None; index.entries.len()]);
         self.stale.extend(old.into_iter().flatten());
         self.rendered = render_icons(&index);
@@ -534,6 +547,7 @@ impl Launcher {
         if let Some(text) = searched.len().checked_sub(back).map(|at| searched[at].clone()) {
             self.put(0..self.query.len(), &text, cx);
             (self.recalled, self.anchor) = (back, 0);
+            self.restart_caret(cx);
         }
         back > 1 || !self.query.is_empty()
     }
@@ -598,6 +612,7 @@ impl Launcher {
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
         self.query.clear();
+        self.restart_caret(cx);
         self.stamps.clear();
         self.refresh(cx);
     }
@@ -610,11 +625,33 @@ impl Launcher {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
+    // Replacing the task cancels the previous timer. Give each edit a full
+    // visible interval and leave no timer running while hidden or selecting.
+    fn restart_caret(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.blink = None;
+        if self.reduce_motion || !self.selection().is_empty() || self.marked.is_some() || !visible() {
+            return;
+        }
+        self.blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK).await;
+                if this.update(cx, |this, cx| {
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                }).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn point(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
         self.cursor = to;
         if !select {
             self.anchor = to;
         }
+        self.restart_caret(cx);
         cx.notify();
     }
 
@@ -623,6 +660,7 @@ impl Launcher {
         text.truncate(text.floor_char_boundary(room));
         self.query.replace_range(range.clone(), &text);
         (self.cursor, self.anchor, self.marked) = (range.start + text.len(), range.start + text.len(), None);
+        self.restart_caret(cx);
         self.refresh(cx);
     }
 
@@ -674,8 +712,20 @@ impl Launcher {
             self.solid = solid;
             cx.notify();
         }
-        if self.index.stale() {
-            self.load(Index::load(), cx);
+        // Never wait on filesystem metadata or an index rebuild to present the panel.
+        if self.reindex.is_none() {
+            let check = self.index.check_for_changes();
+            self.reindex = Some(cx.spawn(async move |this, cx| {
+                let fresh = cx.background_executor().spawn(async move { check() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reindex = None;
+                    // Don't move the user's selection while they are navigating results.
+                    if let Some(index) = fresh && this.sel == this.home() && this.held.is_none() {
+                        this.load(index, cx);
+                        later(cx, flush);
+                    }
+                });
+            }));
         }
         if self.notice != self.wanting() || self.update != self.known() || self.arrived != self.renewed() {
             self.refresh(cx);
@@ -691,6 +741,8 @@ impl Launcher {
     }
 
     fn activate(&mut self, cx: &mut Context<Self>) {
+        // A pending snapshot predates any usage learned by this activation.
+        self.reindex = None;
         let real = !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
         match self.row(self.sel) {
@@ -874,6 +926,7 @@ impl Launcher {
         }
         if self.dragging && event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
+            cx.notify();
         }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
@@ -902,6 +955,9 @@ impl Launcher {
                 2 => (self.anchor, self.cursor) = (self.word_before(self.after(at).min(self.query.len())), self.word_after(at)),
                 _ => (self.anchor, self.cursor) = (0, self.query.len()),
             }
+            if event.click_count > 1 {
+                self.restart_caret(cx);
+            }
             let x = event.position.x - self.field.left() - px(ROOM - self.shift);
             let beside = self.line.as_ref().is_none_or(|line| x < px(-8.0) || x > line.width + px(12.0));
             self.moving = if event.click_count == 1 && beside && config::get().drag { hold() } else { None };
@@ -911,7 +967,9 @@ impl Launcher {
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.dragging = false;
+        if std::mem::take(&mut self.dragging) {
+            cx.notify();
+        }
         self.let_go(cx);
         if let Some((path, _)) = self.held.take()
             && let Some(row) = self.row_at(event.position).filter(|row| self.path(*row) == Some(&path))
@@ -923,6 +981,7 @@ impl Launcher {
 
     fn let_go(&mut self, cx: &mut Context<Self>) {
         if self.moving.take().is_some() {
+            cx.notify();
             later(cx, keep);
         }
     }
@@ -949,6 +1008,7 @@ impl Launcher {
         let (primary, quiet, accent) = (colors.primary, colors.quiet, self.accent);
         let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
             let this = entity.read(cx);
+            let caret_visible = this.caret_visible;
             let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
             let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
             let line = if empty {
@@ -967,6 +1027,12 @@ impl Launcher {
             let left = bounds.left() + px(ROOM - shift);
             let top = bounds.top() + (bounds.size.height - px(CARET_H)) / 2.0;
             let caret = Bounds::new(point(left + px(caret - 1.0), top), size(px(2.0), px(CARET_H)));
+            // Keep the drag cursor even when the pointer leaves the text bounds.
+            if this.moving.is_some() {
+                window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);
+            } else if this.dragging {
+                window.set_window_cursor_style(gpui::CursorStyle::IBeam);
+            }
             window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if !selected.is_empty() {
@@ -975,13 +1041,15 @@ impl Launcher {
                 }
                 let origin = if empty { left + px(3.0) } else { left };
                 let _ = line.paint(point(origin, bounds.top()), bounds.size.height, window, cx);
-                if selected.is_empty() {
+                if selected.is_empty() && caret_visible {
                     window.paint_quad(fill(caret, accent));
                 }
             });
             entity.update(cx, |this, _| (this.caret, this.field, this.shift, this.line) = (caret, bounds, shift, (!empty).then_some(line)));
         };
-        canvas(|_, _, _| (), paint).absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+        div().absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(canvas(|_, _, _| (), paint).size_full())
     }
 
     fn open_settings(cx: &mut Context<Self>) {
@@ -992,7 +1060,7 @@ impl Launcher {
     fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (dark, hover) = (self.dark, colors.faint);
         let sliders = self.art("sliders", || art::glyph("slider.horizontal.3", 15.0, 20.0, dark, 0.72));
-        let settings = div().id("settings").h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
+        let settings = div().id("settings").cursor_pointer().h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
             .children(sliders.map(|icon| img(icon).size(px(20.0))))
             .on_click(cx.listener(|_, _, _, cx| Self::open_settings(cx)));
@@ -1000,7 +1068,7 @@ impl Launcher {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !self.query.is_empty() {
             let clear = self.art("clear", || art::glyph("xmark.circle.fill", 15.0, 20.0, dark, 0.56));
-            let button = div().id("clear").size(px(30.0)).flex().items_center().justify_center().rounded_full()
+            let button = div().id("clear").cursor_pointer().size(px(30.0)).flex().items_center().justify_center().rounded_full()
                 .hover(move |style| style.bg(hover))
                 .children(clear.map(|icon| img(icon).size(px(20.0))))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1219,8 +1287,10 @@ impl EntityInputHandler for Launcher {
         self.marked.as_ref().map(|marked| utf16(&self.query, marked))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.restart_caret(cx);
+        cx.notify();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
@@ -1236,6 +1306,7 @@ impl EntityInputHandler for Launcher {
         self.marked = (!text.is_empty()).then(|| start..start + text.len());
         let selected = selected.map_or(text.len()..text.len(), |selected| byte_range(&text, selected));
         (self.anchor, self.cursor) = (start + selected.start, start + selected.end);
+        self.restart_caret(cx);
         self.refresh(cx);
         later(cx, flush);
     }
@@ -1435,7 +1506,12 @@ pub fn install(cx: &mut App) {
 }
 
 pub fn toggle() {
-    if visible() { hide() } else { show() }
+    // orderOut can lag behind resignation. A shortcut in that gap means reopen.
+    if with_stage(|stage| stage.native.window.isVisible() && stage.native.window.isKeyWindow()) == Some(true) {
+        hide();
+    } else {
+        show();
+    }
 }
 
 pub fn toggle_clipboard() {
@@ -1464,6 +1540,7 @@ pub fn clipboard_changed() {
 pub fn show() {
     present();
     focus();
+    update(|this, _, cx| this.restart_caret(cx));
 }
 
 // Present before focus, which takes several window server round trips.
