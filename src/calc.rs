@@ -351,6 +351,12 @@ fn shown(v: f64, digits: usize) -> String {
     if text == "-0" { "0".into() } else { text }
 }
 
+pub fn amount(text: &str, english: bool) -> Option<f64> {
+    let mut p = Parser::new(text, english);
+    let value = p.expr()?;
+    (p.peek().is_none() && value.is_finite()).then_some(value)
+}
+
 pub fn eval(s: &str, english: bool) -> Option<String> {
     let text = s.trim().to_lowercase();
     for word in [" in ", " to ", " as ", " -> ", " → ", " nach ", " zu ", " en ", " a "] {

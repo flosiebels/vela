@@ -47,7 +47,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>LSMinimumSystemVersion</key><string>12.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
-	<key>NSAppleEventsUsageDescription</key><string>Vela's commands for the system, such as Empty Trash and Toggle Dark Mode, are carried out by Finder and System Events.</string>
+	<key>NSAppleEventsUsageDescription</key><string>Vela uses Finder and System Events for system commands and controls Music or Spotify when you use playback controls.</string>
 </dict>
 </plist>
 PLIST

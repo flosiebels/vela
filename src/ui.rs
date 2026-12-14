@@ -1,11 +1,14 @@
 //! Reuse one panel and prepare it while hidden to keep the hotkey fast.
 
+mod player;
+
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
 use crate::index::{Action, Hit, Index, Kind};
 use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
+use crate::widgets::{self, Widget};
 use crate::{access, calc, clipboard, config, hotkey, settings, windows};
 use gpui::prelude::*;
 use gpui::{
@@ -86,6 +89,61 @@ pub fn is_dark(window: &Window) -> bool {
 enum Mode {
     Search,
     Clipboard,
+}
+
+// A widget is a single selectable result, immediately after any notices.
+// Its extra space affects pixel positions, never the indexes used by search.
+#[derive(Clone, Copy)]
+struct ResultLayout {
+    answer: usize,
+    extra: f32,
+}
+
+impl ResultLayout {
+    fn new(answer: usize, widget: Option<widgets::Kind>) -> Self {
+        use widgets::Kind::*;
+        let extra = match widget {
+            Some(Music | Spotify | Weather) => ROW_H,
+            Some(Clock | Currency | Units) => ROW_H / 2.0,
+            None => 0.0,
+        };
+        Self { answer, extra }
+    }
+
+    fn top(self, row: usize) -> f32 {
+        row as f32 * ROW_H + if row > self.answer { self.extra } else { 0.0 }
+    }
+
+    fn height(self, row: usize) -> f32 {
+        if row == self.answer { ROW_H + self.extra } else { ROW_H }
+    }
+
+    fn at(self, y: f32) -> usize {
+        let start = self.top(self.answer);
+        let y = if y < start { y } else { (y - self.extra).max(start) };
+        (y / ROW_H) as usize
+    }
+
+    fn follow(self, selected: usize, offset: f32, limit: f32) -> f32 {
+        let target = offset.clamp(self.top(selected + 1) - LIST_H, self.top(selected));
+        // Avoid leaving a sliver of the widget behind on keyboard navigation.
+        // At the end of the list, prefer filling the viewport over blank space.
+        let start = self.top(self.answer);
+        let end = self.top(self.answer + 1);
+        if self.extra > 0.0 && selected > self.answer && target > start && target < end && end <= limit {
+            end
+        } else {
+            target.clamp(0.0, limit)
+        }
+    }
+
+    // Only fully visible results can be selected by paging or wheel scrolling.
+    fn fully_visible(self, offset: f32) -> (usize, usize) {
+        let row = self.at(offset);
+        let first = row + usize::from(self.top(row) < offset);
+        let last = self.at(offset + LIST_H).saturating_sub(1);
+        (first, last)
+    }
 }
 
 // Only the background travels. Actions follow sel immediately.
@@ -169,6 +227,7 @@ enum Row {
     Updated,
     Access,
     Calc(SharedString),
+    Widget(std::sync::Arc<Widget>),
     Link(SharedString),
     Entry(usize),
     File(usize),
@@ -246,7 +305,15 @@ fn web_link(query: &str) -> Option<url::Url> {
 fn answer(query: &str) -> Option<Row> {
     let english = lang::code() == "en";
     if let Some(result) = calc::eval(query, english) {
-        return Some(Row::Calc(if english { result } else { result.replace('.', ",") }.into()));
+        let result = if english { result } else { result.replace('.', ",") };
+        // Unit answers carry their destination unit after a space.
+        if result.contains(' ') {
+            return Some(Row::Widget(Widget::units(result).into()));
+        }
+        return Some(Row::Calc(result.into()));
+    }
+    if !query.trim().is_empty() && let Some(widget) = widgets::search(query) {
+        return Some(Row::Widget(widget.into()));
     }
     web_link(query).map(|url| Row::Link(String::from(url).into()))
 }
@@ -365,6 +432,24 @@ impl Launcher {
         self.mode == Mode::Clipboard || !self.query.is_empty() || !config::get().compact || self.first().is_some()
     }
 
+    fn layout(&self) -> ResultLayout {
+        let widget = match &self.answer {
+            Some(Row::Widget(widget)) => Some(widget.kind),
+            _ => None,
+        };
+        ResultLayout::new(self.notices(), widget)
+    }
+
+    fn height(&self) -> f32 {
+        if !self.expanded() {
+            INPUT_H
+        } else if matches!(self.answer, Some(Row::Widget(_))) && config::get().compact {
+            H - LIST_H + self.layout().top(self.rows()).min(LIST_H) - if self.player_only() { FOOTER_H } else { 0.0 }
+        } else {
+            H
+        }
+    }
+
     fn rows(&self) -> usize {
         match self.mode {
             Mode::Search => self.above() + self.hits.len() + self.files.len(),
@@ -446,7 +531,7 @@ impl Launcher {
     }
 
     fn limit(&self) -> f32 {
-        self.rows().saturating_sub(ROWS) as f32 * ROW_H
+        (self.layout().top(self.rows()) - LIST_H).max(0.0)
     }
 
     fn step(&mut self, dt: f32) -> bool {
@@ -484,6 +569,22 @@ impl Launcher {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
                 self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
                 self.answer = answer(&self.query);
+                if self.player_row(self.notices()) { self.watch_player(cx); }
+                if matches!(&self.answer, Some(Row::Widget(w)) if w.kind == widgets::Kind::Clock) {
+                    let asked = self.asked;
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_secs(1)).await;
+                            let tick = this.update(cx, |this, cx| {
+                                if this.asked != asked { return false; }
+                                this.answer = answer(&this.query);
+                                cx.notify();
+                                true
+                            });
+                            if !tick.unwrap_or(false) { break; }
+                        }
+                    }).detach();
+                }
                 self.clips.clear();
                 // Keep matching files visible while Spotlight catches up.
                 self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));
@@ -574,12 +675,23 @@ impl Launcher {
         if alone && self.sel == 0 {
             self.sel = self.home();
         }
+        // Later Spotlight passes can shrink the list under a scrolled widget.
+        self.offset = self.offset.min(self.limit());
+        self.target = self.target.min(self.limit());
         if self.sel != selected {
             self.motion = None;
             self.follow();
+            // Spotlight may insert a whole page above the selected item.
+            if (self.target - self.offset).abs() >= LIST_H {
+                self.offset = self.target;
+            }
         }
         cx.notify();
-        later(cx, settle);
+        if matches!(self.answer, Some(Row::Widget(_))) && self.rows() != rows {
+            later(cx, flush);
+        } else {
+            later(cx, settle);
+        }
         true
     }
 
@@ -635,7 +747,10 @@ impl Launcher {
 
     fn select(&mut self, row: usize) {
         if row != self.sel {
-            self.motion = (!self.reduce_motion).then(|| SelectionMotion::start(self.motion.as_ref(), self.sel, row, Instant::now()));
+            let layout = self.layout();
+            // Don't slide a tall highlight over a shorter neighbor.
+            self.motion = (!self.reduce_motion && layout.height(self.sel) == layout.height(row))
+                .then(|| SelectionMotion::start(self.motion.as_ref(), self.sel, row, Instant::now()));
             self.sel = row;
         }
     }
@@ -647,8 +762,8 @@ impl Launcher {
     }
 
     fn follow(&mut self) {
-        let (top, before) = (self.sel as f32 * ROW_H, self.target);
-        self.target = self.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, self.limit());
+        let before = self.target;
+        self.target = self.layout().follow(self.sel, before, self.limit());
         if self.target != before {
             self.scrolled = Some(Instant::now());
             self.ticked.get_or_insert_with(Instant::now);
@@ -678,6 +793,28 @@ impl Launcher {
         self.enter(Mode::Search, cx);
     }
 
+    fn run_widget(&mut self, widget: Widget, cx: &mut Context<Self>) {
+        if native::UNSEEN.load(Ordering::Relaxed) || matches!(widget.action, widgets::Action::None) {
+            return;
+        }
+        let asked = self.asked;
+        let mut pending = widget.clone();
+        if !matches!(widget.action, widgets::Action::Control(_)) { pending.detail = "…".into(); }
+        pending.action = widgets::Action::None;
+        self.answer = Some(Row::Widget(pending.into()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { widget.run() }).await;
+            let _ = this.update(cx, |this, cx| {
+                // Editing, clearing, hiding and switching modes all invalidate the request.
+                if this.asked == asked {
+                    this.answer = Some(Row::Widget(result.into()));
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     fn activate(&mut self, cx: &mut Context<Self>) {
         let real = !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
@@ -688,6 +825,10 @@ impl Launcher {
             Some(Row::Link(url)) if real => cx.open_url(&url),
             Some(Row::Update | Row::Updated | Row::Access | Row::Link(_)) => {}
             Some(Row::Calc(result)) => clipboard::copy(&result),
+            Some(Row::Widget(widget)) => match widget.action {
+                widgets::Action::Copy => clipboard::copy(&widget.title),
+                _ => return self.run_widget((*widget).clone(), cx),
+            },
             Some(Row::Clip(at)) => {
                 clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
                 if access::allowed(access::KEYS) {
@@ -777,7 +918,7 @@ impl Launcher {
     // Leave unhandled keys to EntityInputHandler for composition and dead keys.
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
-        let (page, end, selected, select) = (ROWS as isize - 1, self.query.len(), self.selection(), held.shift);
+        let (end, selected, select) = (self.query.len(), self.selection(), held.shift);
         if !self.expanded() && (matches!(key, "enter" | "down" | "tab" | "pagedown" | "pageup") || held.control && matches!(key, "n" | "p")) {
             return cx.stop_propagation();
         }
@@ -809,8 +950,15 @@ impl Launcher {
             (false, "up") => self.move_selection(-1, cx),
             (false, "tab") => self.move_selection(if held.shift { -1 } else { 1 }, cx),
             (false, "n" | "p") if held.control => self.move_selection(if key == "n" { 1 } else { -1 }, cx),
-            (false, "pagedown") => self.move_selection(page, cx),
-            (false, "pageup") => self.move_selection(-page, cx),
+            (false, "pagedown" | "pageup") => {
+                let layout = self.layout();
+                let page = if key == "pagedown" {
+                    layout.fully_visible(layout.top(self.sel)).1
+                } else {
+                    layout.fully_visible((layout.top(self.sel + 1) - LIST_H).max(0.0)).0
+                };
+                self.move_selection(page as isize - self.sel as isize, cx);
+            }
             (false, "left") if held.alt => self.point(self.word_before(self.cursor), select, cx),
             (false, "right") if held.alt => self.point(self.word_after(self.cursor), select, cx),
             (false, "left") => self.point(if select || selected.is_empty() { self.before(self.cursor) } else { selected.start }, select, cx),
@@ -830,7 +978,7 @@ impl Launcher {
 
     fn row_at(&self, position: Point<Pixels>) -> Option<usize> {
         let y = f32::from(position.y) - LIST_Y;
-        (self.expanded() && (0.0..LIST_H).contains(&y)).then(|| ((y + self.offset) / ROW_H) as usize).filter(|row| *row < self.rows())
+        (self.expanded() && (0.0..LIST_H).contains(&y)).then(|| self.layout().at(y + self.offset)).filter(|row| *row < self.rows())
     }
 
     fn place_at(&self, position: Point<Pixels>) -> usize {
@@ -853,7 +1001,9 @@ impl Launcher {
             } else {
                 let moved = f32::from(event.position.x - from.x).hypot(f32::from(event.position.y - from.y));
                 if moved >= LIFT && let Some(moving) = native::dragged() && let Some((path, _)) = self.held.take() {
-                    let top = LIST_Y + ((f32::from(from.y) - LIST_Y + self.offset) / ROW_H).floor() * ROW_H - self.offset + (ROW_H - ICON) / 2.0;
+                    let layout = self.layout();
+                    let row = layout.at(f32::from(from.y) - LIST_Y + self.offset);
+                    let top = LIST_Y + layout.top(row) - self.offset + (ROW_H - ICON) / 2.0;
                     let icon = NSRect::new(NSPoint::new(ICON_X as f64, top as f64), NSSize::new(ICON as f64, ICON as f64));
                     later(cx, move || carry(&path, icon, &moving));
                 }
@@ -878,6 +1028,7 @@ impl Launcher {
     fn click(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.row_at(event.position) {
             self.select(row);
+            if self.player_row(row) { return cx.notify(); }
             match self.path(row).map(String::from) {
                 Some(path) => self.held = Some((path, event.position)),
                 None => return self.activate(cx),
@@ -925,8 +1076,8 @@ impl Launcher {
             }
             ScrollDelta::Lines(delta) => self.target = (self.target - delta.y * ROW_H).clamp(0.0, self.limit()),
         }
-        let (first, end) = ((self.target / ROW_H).ceil() as usize, ((self.target + LIST_H) / ROW_H) as usize);
-        self.sel = self.sel.clamp(first, end.saturating_sub(1).max(first)).min(self.rows().saturating_sub(1));
+        let (first, last) = self.layout().fully_visible(self.target);
+        self.sel = self.sel.clamp(first, last).min(self.rows().saturating_sub(1));
         self.scrolled = Some(Instant::now());
         self.ticked.get_or_insert_with(Instant::now);
         cx.notify();
@@ -1002,18 +1153,46 @@ impl Launcher {
     }
 
     fn highlight(&self, offset: f32, colors: &Palette) -> Div {
+        let layout = self.layout();
         let (shift, inset) = self.motion.as_ref().map_or((0.0, 0.0), |motion| motion.sample(Instant::now()));
         div()
             .absolute()
-            .top(px(self.sel as f32 * ROW_H - offset + shift + inset))
+            .top(px(layout.top(self.sel) - offset + shift + inset))
             .left(px(PAD + inset))
             .w(px(W - 2.0 * (PAD + inset)))
-            .h(px(ROW_H - 2.0 * inset))
+            .h(px(layout.height(self.sel) - 2.0 * inset))
             .rounded(px(11.0))
             .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(colors.selection.opacity(0.58), 1.0)))
     }
 
-    fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
+    fn widget(&mut self, widget: &Widget, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        use widgets::Kind::*;
+        let (bundle, symbol) = match widget.kind {
+            Music | Spotify => return self.player(widget, widgets::player::bundle(widget.kind).unwrap(), y, colors, cx),
+            Clock => (Some("com.apple.clock"), "clock"),
+            Weather => (Some("com.apple.weather"), "cloud.sun"),
+            Units => (None, "ruler"),
+            Currency => (None, "banknote"),
+        };
+        let dark = self.dark;
+        let height = self.layout().height(self.notices());
+        let side = height - 24.0;
+        let icon = self.art(bundle.unwrap_or(symbol), || {
+            bundle.and_then(|id| art::app_icon(id, side as f64))
+                .or_else(|| art::glyph(symbol, side as f64 * 0.54, side as f64, dark, 0.85))
+        });
+        let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
+            .child(div().truncate().text_size(px(19.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone()));
+        if !widget.detail.is_empty() {
+            text = text.child(div().truncate().text_size(px(13.0)).line_height(px(17.0)).text_color(colors.secondary).child(widget.detail.clone()));
+        }
+        div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X + 6.0)).h(px(height))
+            .flex().items_center().gap(px(12.0))
+            .child(div().size(px(side)).flex_none().children(icon.map(|icon| img(icon).size(px(side)))))
+            .child(text)
+    }
+
+    fn result(&mut self, row: usize, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let result = self.row(row);
         let warning = matches!(result, Some(Row::Access));
@@ -1061,6 +1240,7 @@ impl Launcher {
                 (t("updates.status.available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
             }
             Some(Row::Updated) => (t("updates.status.updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
+            Some(Row::Widget(widget)) => return self.widget(&widget, y, colors, cx),
             Some(Row::Calc(result)) => (format!("= {result}").into(), t("launcher.result.calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
             Some(Row::Link(url)) => (url, t("action.open_in_browser").into(), self.art("globe", || art::tile("globe", 0x0a84ff, ICON as f64))),
             None => return div(),
@@ -1091,6 +1271,7 @@ impl Launcher {
     fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
             Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("action.paste"), false),
+            Some(Row::Widget(widget)) => (widget.label(), false),
             Some(Row::Calc(_) | Row::Clip(_)) => (t("action.copy"), false),
             Some(Row::Link(_)) => (t("action.open"), false),
             Some(Row::File(_)) => (t("action.open"), true),
@@ -1241,15 +1422,16 @@ impl Render for Launcher {
         }
         let offset = (self.offset * 2.0).round() / 2.0;
         let mut list = div().absolute().top(px(LIST_Y)).left_0().w_full().h(px(LIST_H)).overflow_hidden();
-        if self.sel < self.rows() {
+        if self.sel < self.rows() && !self.player_row(self.sel) {
             list = list.child(self.highlight(offset, &colors));
         }
-        for row in (offset / ROW_H) as usize..self.rows() {
-            let y = row as f32 * ROW_H - offset;
+        let layout = self.layout();
+        for row in layout.at(offset)..self.rows() {
+            let y = layout.top(row) - offset;
             if y >= LIST_H {
                 break;
             }
-            list = list.child(self.result(row, y, &colors));
+            list = list.child(self.result(row, y, &colors, cx));
         }
         if self.rows() == self.notices() && !self.pending {
             let nothing = self.art("nothing", || art::glyph("magnifyingglass", 26.0, 48.0, dark, 0.46));
@@ -1258,15 +1440,15 @@ impl Render for Launcher {
                 .child(div().absolute().top(px(center - 38.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
                 .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("launcher.no_results")));
         }
-        if self.bar > 0.0 && self.rows() > ROWS {
-            let length = (LIST_H * ROWS as f32 / self.rows() as f32).max(24.0);
+        if self.bar > 0.0 && self.limit() > 0.0 {
+            let length = (LIST_H * LIST_H / layout.top(self.rows())).max(24.0);
             let start = (LIST_H - length) * offset / self.limit();
             list = list.child(div().absolute().top(px(start)).left(px(W - 6.0)).w(px(3.0)).h(px(length)).rounded(px(1.5)).bg(colors.primary.opacity(0.3 * self.bar)));
         }
         // Keep the entire results area and its footer opaque even when blur is unavailable.
         let body = div().absolute().top(px(INPUT_H)).bottom_0().left_0().right_0().rounded_b(px(RADIUS - 1.0)).bg(colors.window);
         let divider = div().absolute().top(px(INPUT_H)).left(px(20.0)).right(px(20.0)).h(px(1.0)).bg(colors.line);
-        root.child(body).child(divider).child(list).child(self.footer(&colors, cx))
+        root.child(body).child(divider).child(list).when(!self.player_only(), |root| root.child(self.footer(&colors, cx)))
     }
 }
 
@@ -1564,9 +1746,9 @@ pub fn hide() {
 }
 
 pub fn flush() {
-    let expanded = update(|this, _, _| this.expanded()).unwrap_or(true);
+    let height = update(|this, _, _| this.height()).unwrap_or(H);
     with_stage(|stage| {
-        native::resize(&stage.native, if expanded { H } else { INPUT_H } as f64);
+        native::resize(&stage.native, height as f64);
         native::flush(&stage.native);
     });
 }
@@ -1671,6 +1853,51 @@ mod tests {
             assert!(web_link(query).is_none(), "{query}");
         }
         assert!(matches!(answer("1.5*2"), Some(Row::Calc(_))));
+    }
+
+    #[test]
+    fn keyboard_scroll_keeps_the_widget_intact_when_there_is_room() {
+        let layout = ResultLayout::new(0, Some(widgets::Kind::Music));
+        assert_eq!(layout.follow(6, 0.0, 220.0), 0.0);
+        assert_eq!(layout.follow(7, 0.0, 220.0), 88.0);
+        assert_eq!(layout.follow(0, 88.0, 220.0), 0.0);
+        assert_eq!(layout.follow(7, 0.0, 44.0), 44.0);
+        assert_eq!(ResultLayout::new(0, None).follow(8, 0.0, 220.0), 44.0);
+    }
+
+    #[test]
+    fn widget_geometry_preserves_logical_rows() {
+        use widgets::Kind::*;
+        for (kind, height) in [(None, 44.0), (Some(Clock), 66.0), (Some(Units), 66.0), (Some(Currency), 66.0),
+                               (Some(Weather), 88.0), (Some(Music), 88.0), (Some(Spotify), 88.0)] {
+            for notices in 0..=2 {
+                let layout = ResultLayout::new(notices, kind);
+                assert_eq!(layout.height(notices), height);
+                assert_eq!(layout.top(notices + 1), notices as f32 * ROW_H + height);
+                for i in 0..12 {
+                    assert_eq!(layout.at(layout.top(i)), i);
+                    assert_eq!(layout.at(layout.top(i + 1) - 0.5), i);
+                    assert_eq!(layout.top(i + 1) - layout.top(i), layout.height(i));
+                }
+                for offset in [0.0, 0.5, 44.0, 65.5, 88.0, 172.5, 286.0] {
+                    let (first, last) = layout.fully_visible(offset);
+                    assert!(first <= last && layout.top(first) >= offset && layout.top(last + 1) <= offset + LIST_H);
+                    assert!(first == 0 || layout.top(first - 1) < offset);
+                    assert!(layout.top(last + 2) > offset + LIST_H);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_answers_require_a_matching_search() {
+        for query in ["", "   ", "weathering", "music notes", "clockwork", "spotify"] {
+            assert!(answer(query).is_none());
+        }
+        for query in ["5 km to mi", "weather Berlin", "10 USD in EUR", "music", "spotify controls"] {
+            assert!(matches!(answer(query), Some(Row::Widget(_))), "{query}");
+        }
+        assert!(matches!(answer("2+2"), Some(Row::Calc(_))));
     }
 
     #[test]
