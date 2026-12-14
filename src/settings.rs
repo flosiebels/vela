@@ -906,12 +906,13 @@ pub fn status_item() {
         let item: Retained<AnyObject> = msg_send![&bar, statusItemWithLength: -2.0f64];
         let button: Option<Retained<AnyObject>> = msg_send![&item, button];
         if let Some(button) = button {
-            if config::test_instance() {
-                let _: () = msg_send![&button, setTitle: &*text(config::name())];
-            } else if let Some(sail) = art::mark_image(18.0) {
+            let name = text(config::name());
+            let _: () = msg_send![&button, setToolTip: &*name];
+            let _: () = msg_send![&button, setAccessibilityLabel: &*name];
+            if let Some(sail) = art::mark_image(18.0, config::test_instance()) {
                 let _: () = msg_send![&button, setImage: &*sail];
             } else {
-                let _: () = msg_send![&button, setTitle: &*text("V")];
+                let _: () = msg_send![&button, setTitle: &*text(if config::test_instance() { "Ⓥ" } else { "V" })];
             }
         }
         let allocated: Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
