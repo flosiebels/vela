@@ -29,10 +29,10 @@ const SHOWN: usize = 30;
 const QUICK: isize = 40;
 const WEIGHED: usize = 600;
 
-// Run Used and Quick together, then Recent or Full after a pause.
+// Run First and Quick together, then Recent or Full after a pause.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pass {
-    Used,
+    First,
     Quick,
     Full,
     Recent,
@@ -43,9 +43,22 @@ pub struct Found {
     pub path: String,
     pub folder: String,
     pub kind: String,
+    priority: u8,
     points: f32,
     used: f64,
     buried: bool,
+}
+
+impl Found {
+    #[cfg(test)]
+    pub fn sample(name: &str, folder: bool, points: f32) -> Found {
+        let kind = if folder { "public.folder" } else { "public.data" };
+        Found { name: name.into(), path: format!("/test/{name}"), folder: "/test".into(), kind: kind.into(), priority: 0, points, used: 0.0, buried: false }
+    }
+
+    pub fn preferred(&self) -> bool {
+        self.priority > 0
+    }
 }
 
 fn string(search: *mut c_void, name: *const c_void, index: isize) -> Option<String> {
@@ -76,6 +89,122 @@ const MEDIA: &[&str] = &["png", "jpg", "jpeg", "heic", "gif", "webp", "svg", "ti
 
 pub fn common_extension(extension: &str) -> bool {
     DOCUMENTS.contains(&extension) || MEDIA.contains(&extension) || matches!(extension, "rs" | "toml" | "js" | "ts" | "py" | "json" | "css" | "log" | "plist")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hint {
+    Folder,
+    File,
+    Extensions(&'static [&'static str]),
+}
+
+impl Hint {
+    fn parse(word: &str) -> Option<Self> {
+        match word {
+            "folder" | "folders" | "directory" | "directories" | "dir" | "ordner" | "verzeichnis" | "verzeichnisse" => Some(Self::Folder),
+            "file" | "files" | "datei" | "dateien" => Some(Self::File),
+            "document" | "documents" | "dokument" | "dokumente" => Some(Self::Extensions(DOCUMENTS)),
+            "pdf" | "pdfs" => Some(Self::Extensions(&["pdf"])),
+            "image" | "images" | "photo" | "photos" | "picture" | "pictures" | "bild" | "bilder" | "foto" | "fotos" =>
+                Some(Self::Extensions(&["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "svg", "tiff", "tif", "avif", "bmp", "psd"])),
+            "video" | "videos" | "movie" | "movies" | "film" | "filme" => Some(Self::Extensions(&["mov", "mp4", "m4v", "mkv", "avi", "webm"])),
+            "audio" | "music" | "musik" => Some(Self::Extensions(&["mp3", "m4a", "aac", "wav", "flac", "aiff", "ogg"])),
+            "spreadsheet" | "spreadsheets" | "tabelle" | "tabellen" => Some(Self::Extensions(&["xls", "xlsx", "numbers", "csv", "ods"])),
+            "presentation" | "presentations" | "präsentation" | "präsentationen" => Some(Self::Extensions(&["ppt", "pptx", "key", "odp"])),
+            _ => None,
+        }
+    }
+
+    fn predicate(self) -> String {
+        match self {
+            Self::Folder => "kMDItemContentType == \"public.folder\"".into(),
+            Self::File => "kMDItemContentType != \"public.folder\"".into(),
+            Self::Extensions(extensions) => {
+                let names = extensions.iter().map(|ext| format!("kMDItemFSName == \"*.{ext}\"cd")).collect::<Vec<_>>();
+                format!("({})", names.join(" || "))
+            }
+        }
+    }
+}
+
+pub struct Query {
+    words: Vec<String>,
+    name: String,
+    hint: Option<Hint>,
+}
+
+impl Query {
+    pub fn new(text: &str) -> Self {
+        let mut words: Vec<_> = text.split_whitespace().map(str::to_lowercase).collect();
+        // A folder name can itself be a type ("Photos folder"). Leave other
+        // ambiguous combinations, quoted words and standalone keywords literal.
+        let mut hints = words.iter().enumerate().filter_map(|(i, word)| Some((i, Hint::parse(word)?)));
+        let mut containers = hints.clone().filter(|(_, hint)| matches!(hint, Hint::Folder | Hint::File));
+        let chosen = match (containers.next(), containers.next()) {
+            (None, _) => hints.next().filter(|_| hints.next().is_none()),
+            (one, None) => one,
+            _ => None,
+        };
+        let hint = chosen.filter(|_| words.len() > 1).map(|(i, hint)| {
+            words.remove(i);
+            hint
+        });
+        for word in &mut words {
+            word.retain(|c| !matches!(c, '\\' | '"' | '\'' | '*'));
+        }
+        words.retain(|word| !word.is_empty());
+        Self { name: words.join(" "), words, hint }
+    }
+
+    pub fn hinted(&self) -> bool {
+        self.hint.is_some()
+    }
+
+    pub fn refresh(&self, files: &mut Vec<Found>) {
+        files.retain_mut(|file| {
+            let lower = file.name.to_lowercase();
+            file.priority = self.priority(&lower, file.kind == "public.folder");
+            self.matches(&lower)
+        });
+        sort(files);
+    }
+
+    fn matches(&self, lower: &str) -> bool {
+        !self.words.is_empty() && self.words.iter().all(|word| lower.contains(word))
+    }
+
+    // Give the requested type its own pass so Spotlight's limit can't hide it
+    // behind more popular files. The other passes still collect alternatives.
+    fn predicate(&self, pass: Pass) -> String {
+        let preferred = pass == Pass::First && self.hinted();
+        let mut query: String = if preferred || pass == Pass::Full {
+            self.words.iter().map(|word| format!("kMDItemDisplayName == \"*{word}*\"cd && ")).collect()
+        } else {
+            self.words.iter().map(|word| format!("kMDItemDisplayName == \"{word}*\"cdw && ")).collect()
+        };
+        match (pass, self.hint) {
+            (Pass::First, Some(hint)) => query.push_str(&format!("{} && ", hint.predicate())),
+            (Pass::First, None) => query.push_str("kMDItemLastUsedDate >= $time.today(-365) && "),
+            (Pass::Recent, _) => query.push_str("(kMDItemFSContentChangeDate >= $time.today(-30) || kMDItemLastUsedDate >= $time.today(-365)) && "),
+            _ => {}
+        }
+        query.push_str("kMDItemSupportFileType != \"MDSystemFile\" && kMDItemContentType != \"com.apple.application-bundle\"");
+        query
+    }
+
+    fn priority(&self, lower: &str, folder: bool) -> u8 {
+        let preferred = match self.hint {
+            Some(Hint::Folder) => folder,
+            Some(Hint::File) => !folder,
+            Some(Hint::Extensions(extensions)) => !folder && lower.rsplit_once('.').is_some_and(|(_, ext)| extensions.contains(&ext)),
+            None => false,
+        };
+        if !preferred {
+            return 0;
+        }
+        let stem = if folder { lower } else { lower.rsplit_once('.').map_or(lower, |(stem, _)| stem) };
+        if stem == self.name || lower == self.name { 3 } else if lower.starts_with(&self.name) { 2 } else { 1 }
+    }
 }
 
 struct Facts<'a> {
@@ -115,24 +244,13 @@ pub fn folder(path: &str) -> String {
 }
 
 // Blocks until Spotlight answers. The flag indicates a truncated result set.
-pub fn search(text: &str, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Found>, bool) {
-    let words: Vec<String> = text.split_whitespace().map(|word| word.replace(['\\', '"', '\'', '*'], "")).filter(|word| !word.is_empty()).collect();
-    if words.iter().map(String::len).sum::<usize>() < 2 {
+pub fn search(request: &Query, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Found>, bool) {
+    if request.words.iter().map(String::len).sum::<usize>() < 2 {
         return (Vec::new(), false);
     }
-    let mut query: String = match pass {
-        Pass::Full => words.iter().map(|word| format!("kMDItemDisplayName == \"*{word}*\"cd && ")).collect(),
-        _ => words.iter().map(|word| format!("kMDItemDisplayName == \"{word}*\"cdw && ")).collect(),
-    };
-    query.push_str(match pass {
-        Pass::Used => "kMDItemLastUsedDate >= $time.today(-365) && ",
-        Pass::Recent => "(kMDItemFSContentChangeDate >= $time.today(-30) || kMDItemLastUsedDate >= $time.today(-365)) && ",
-        _ => "",
-    });
-    query.push_str("kMDItemSupportFileType != \"MDSystemFile\" && kMDItemContentType != \"com.apple.application-bundle\"");
+    let query = request.predicate(pass);
     let most = if pass == Pass::Quick { QUICK } else { 1500 };
     let home = home();
-    let lower = text.trim().to_lowercase();
     let (mut found, mut more) = (Vec::new(), false);
     // SAFETY: Spotlight's C interface, used as documented: strings and arrays are passed as their
     // Core Foundation twins, and the query is released once, after the last look at what it found.
@@ -152,20 +270,20 @@ pub fn search(text: &str, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Foun
             let mut candidates = Vec::with_capacity(gathered as usize);
             for index in 0..gathered {
                 let name = string(search, kMDItemFSName, index).unwrap_or_default().to_lowercase();
-                let fit = if name.starts_with(&lower) { 0 } else if words.iter().all(|word| name.contains(&word.to_lowercase())) { 1 } else { 2 };
+                let fit = if name.starts_with(&request.name) { 0 } else if request.matches(&name) { 1 } else { 2 };
                 let (opened, changed) = (date(search, kMDItemLastUsedDate, index), date(search, kMDItemFSContentChangeDate, index).unwrap_or(0.0));
                 let folder = string(search, kMDItemContentType, index).is_some_and(|kind| kind == "public.folder");
                 let facts = Facts { name: &name, folder, fit, opened: opened.map(|at| (now - at) / day), changed: (now - changed) / day, times: number(search, count, index).unwrap_or(0.0) };
-                candidates.push((points(&facts, taste), opened.unwrap_or(changed), index));
+                candidates.push((request.priority(&name, folder), points(&facts, taste), opened.unwrap_or(changed), index));
             }
-            candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.total_cmp(&a.1)));
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.total_cmp(&a.2)));
             // Path lookups require a separate call per file. Rank candidates first.
-            for (points, used, index) in candidates.into_iter().take(WEIGHED) {
+            for (priority, points, used, index) in candidates.into_iter().take(WEIGHED) {
                 let Some(path) = Retained::from_raw(MDItemCopyAttribute(MDQueryGetResultAtIndex(search, index), kMDItemPath).cast::<NSString>()) else { continue };
                 let path = path.to_string();
                 let name = path.rsplit_once('/').map_or(path.as_str(), |split| split.1).to_string();
                 let buried = buried(&path, &home);
-                found.push(Found { name, folder: folder(&path), kind: string(search, kMDItemContentType, index).unwrap_or_default(), points, used, buried, path });
+                found.push(Found { name, folder: folder(&path), kind: string(search, kMDItemContentType, index).unwrap_or_default(), priority, points, used, buried, path });
                 if found.iter().filter(|file| !file.buried).count() == SHOWN {
                     break;
                 }
@@ -177,7 +295,7 @@ pub fn search(text: &str, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Foun
 }
 
 pub fn warm() {
-    search("warm up", Pass::Used, &HashMap::new());
+    search(&Query::new("warm up"), Pass::First, &HashMap::new());
 }
 
 pub static ASKED: AtomicU64 = AtomicU64::new(0);
@@ -187,7 +305,7 @@ const ASKING: usize = 12;
 type Slot = (Option<(Vec<Found>, bool)>, Option<Waker>);
 
 struct Question {
-    text: String,
+    query: Arc<Query>,
     pass: Pass,
     taste: Arc<HashMap<String, f32>>,
     asked: u64,
@@ -195,7 +313,7 @@ struct Question {
 }
 
 // Blocking Spotlight queries can starve GPUI’s executor. Dedicated workers skip superseded requests.
-pub fn ask(text: String, pass: Pass, taste: Arc<HashMap<String, f32>>, asked: u64) -> impl Future<Output = (Vec<Found>, bool)> {
+pub fn ask(query: Arc<Query>, pass: Pass, taste: Arc<HashMap<String, f32>>, asked: u64) -> impl Future<Output = (Vec<Found>, bool)> {
     static WAITING: (Mutex<VecDeque<Question>>, Condvar) = (Mutex::new(VecDeque::new()), Condvar::new());
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
@@ -207,7 +325,7 @@ pub fn ask(text: String, pass: Pass, taste: Arc<HashMap<String, f32>>, asked: u6
                         WAITING.1.wait_while(queue, |q| q.is_empty()).unwrap().pop_front().unwrap()
                     };
                     let wanted = question.asked == ASKED.load(Ordering::Relaxed);
-                    let found = if wanted { objc2::rc::autoreleasepool(|_| search(&question.text, question.pass, &question.taste)) } else { (Vec::new(), false) };
+                    let found = if wanted { objc2::rc::autoreleasepool(|_| search(&question.query, question.pass, &question.taste)) } else { (Vec::new(), false) };
                     let waker = {
                         let mut slot = question.answer.lock().unwrap();
                         slot.0 = Some(found);
@@ -221,7 +339,7 @@ pub fn ask(text: String, pass: Pass, taste: Arc<HashMap<String, f32>>, asked: u6
         }
     });
     let answer = Arc::new(Mutex::new((None, None)));
-    WAITING.0.lock().unwrap().push_back(Question { text, pass, taste, asked, answer: answer.clone() });
+    WAITING.0.lock().unwrap().push_back(Question { query, pass, taste, asked, answer: answer.clone() });
     WAITING.1.notify_one();
     std::future::poll_fn(move |cx| {
         let mut slot = answer.lock().unwrap();
@@ -239,9 +357,13 @@ pub fn merge(mut files: Vec<Found>, more: Vec<Found>) -> Vec<Found> {
             files.push(file);
         }
     }
-    files.sort_by(|a, b| a.buried.cmp(&b.buried).then(b.points.total_cmp(&a.points)).then(b.used.total_cmp(&a.used)));
+    sort(&mut files);
     files.truncate(SHOWN);
     files
+}
+
+fn sort(files: &mut [Found]) {
+    files.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.buried.cmp(&b.buried)).then(b.points.total_cmp(&a.points)).then(b.used.total_cmp(&a.used)));
 }
 
 #[cfg(test)]
@@ -250,9 +372,79 @@ mod tests {
     use std::{pin::Pin, task::Context};
 
     #[test]
+    fn folder_search_uses_type_and_name_separately() {
+        for text in ["palcase folder", "Folders  PALCASE", "  PalCase Ordner ", "directory PalCase"] {
+            let query = Query::new(text);
+            let first = query.predicate(Pass::First);
+            assert!(first.contains(r#"kMDItemDisplayName == "*palcase*"cd"#));
+            assert!(first.contains(r#"kMDItemContentType == "public.folder""#));
+            assert!(!first.contains("LastUsedDate"));
+            for pass in [Pass::Quick, Pass::Full, Pass::Recent] {
+                let fallback = query.predicate(pass);
+                assert!(fallback.contains("palcase"));
+                assert!(!fallback.contains("folder"));
+            }
+        }
+        let query = Query::new("palcase winter folder");
+        assert!(query.matches("winter - palcase"));
+        assert!(!query.matches("palcase"));
+        assert_eq!(Query::new("Photos folder").name, "photos");
+        assert_eq!(Query::new("Ordner Musik").hint, Some(Hint::Folder));
+    }
+
+    #[test]
+    fn literal_searches_stay_literal() {
+        for text in ["folder", "folderish", "myfolder palcase", "palcase.folder", "palcase.pdf", "palcase \"folder\"", "image video", "folder file"] {
+            let query = Query::new(text);
+            assert!(!query.hinted(), "{text}");
+            assert!(query.predicate(Pass::First).contains("LastUsedDate"));
+        }
+        assert_eq!(Query::new("palcase \"folder\"").name, "palcase folder");
+    }
+
+    #[test]
+    fn folder_priority_survives_popularity_limits_and_later_passes() {
+        let query = Query::new("palcase folder");
+        let mut files: Vec<_> = (0..SHOWN).map(|i| Found::sample(&format!("PalCase {i}.pdf"), false, 200.0)).collect();
+        let mut folders = vec![
+            Found::sample("My PalCase", true, 150.0),
+            Found::sample("PalCase", true, 0.0),
+            Found::sample("PalCase Designs", true, 80.0),
+            Found::sample("Unrelated", true, 180.0),
+        ];
+        folders[1].buried = true; // Cloud storage can live under ~/Library.
+        query.refresh(&mut files);
+        query.refresh(&mut folders);
+        let mut merged = merge(files, folders);
+        assert_eq!(merged.len(), SHOWN);
+        let names = |files: &[Found]| files.iter().take(3).map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&merged), ["PalCase", "PalCase Designs", "My PalCase"]);
+        assert!(merged[3].name.ends_with(".pdf"));
+        Query::new("palcase").refresh(&mut merged);
+        assert!(merged[0].name.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn file_keywords_prefer_real_extensions() {
+        for (text, name) in [
+            ("palcase PDF", "palcase.pdf"), ("PalCase bilder", "palcase.png"), ("videos palcase", "palcase.mov"),
+            ("palcase document", "palcase.docx"), ("music palcase", "palcase.m4a"), ("palcase spreadsheet", "palcase.xlsx"),
+            ("palcase präsentation", "palcase.key"), ("datei palcase", "palcase.rs"),
+        ] {
+            let query = Query::new(text);
+            assert_eq!(query.priority(name, false), 3, "{text}");
+            assert_eq!(query.priority(name, true), 0);
+        }
+        let pdf = Query::new("palcase pdf");
+        assert_eq!(pdf.priority("palcase pdf.txt", false), 0);
+        assert_eq!(pdf.priority("palcase.pdf.zip", false), 0);
+        assert!(pdf.predicate(Pass::First).contains(r#"kMDItemFSName == "*.pdf"cd"#));
+    }
+
+    #[test]
     fn overtaken() {
         ASKED.store(7, Ordering::Relaxed);
-        let mut answers: Vec<_> = (0..600).map(|_| ask("overtaken".into(), Pass::Used, Arc::default(), 6)).collect();
+        let mut answers: Vec<_> = (0..600).map(|_| ask(Arc::new(Query::new("overtaken")), Pass::First, Arc::default(), 6)).collect();
         let (began, mut cx) = (std::time::Instant::now(), Context::from_waker(Waker::noop()));
         while !answers.is_empty() && began.elapsed().as_secs() < 10 {
             answers.retain_mut(|answer| match Pin::new(answer).poll(&mut cx) {

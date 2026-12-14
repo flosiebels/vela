@@ -97,19 +97,20 @@ fn main() {
     if mode == "--files" {
         use files::Pass;
         files::warm();
+        let query = files::Query::new(text);
         let taste = std::collections::HashMap::new();
         let began = Instant::now();
         let (quick, more, took) = std::thread::scope(|scope| {
-            let quick = scope.spawn(|| (files::search(text, Pass::Quick, &taste), began.elapsed()));
-            let used = files::search(text, Pass::Used, &taste).0;
-            println!("opened lately   {:>2} files after {:>8.1?}", used.len(), began.elapsed());
+            let quick = scope.spawn(|| (files::search(&query, Pass::Quick, &taste), began.elapsed()));
+            let first = files::search(&query, Pass::First, &taste).0;
+            println!("first pass      {:>2} files after {:>8.1?}", first.len(), began.elapsed());
             let ((quick, more), took) = quick.join().unwrap();
-            (files::merge(used, quick), more, took)
+            (files::merge(first, quick), more, took)
         });
         println!("starting so     {:>2} files after {took:>8.1?}{}", quick.len(), if more { ", of more than Spotlight looked at" } else { "" });
-        let (began, again) = (Instant::now(), files::search(text, Pass::Quick, &taste).0.len());
+        let (began, again) = (Instant::now(), files::search(&query, Pass::Quick, &taste).0.len());
         println!("  asked again   {again:>2} files in    {:>8.1?}", began.elapsed());
-        let (began, rest) = (Instant::now(), files::search(text, if more { Pass::Recent } else { Pass::Full }, &taste).0);
+        let (began, rest) = (Instant::now(), files::search(&query, if more { Pass::Recent } else { Pass::Full }, &taste).0);
         println!("{} {:>2} files in    {:>8.1?}", if more { "changed lately " } else { "anywhere in it " }, rest.len(), began.elapsed());
         if arguments.len() > 1 {
             files::merge(quick, rest).iter().for_each(|file| println!("    {:<40} {:<50} {}", file.name, file.folder, file.kind));

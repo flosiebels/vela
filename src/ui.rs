@@ -175,6 +175,18 @@ enum Row {
     Clip(usize),
 }
 
+// A learned file normally keeps its index rank. When it matches the requested
+// type, keep the Spotlight copy so it ranks with the other preferred results.
+fn deduplicate(index: &Index, hits: &mut Vec<Hit>, files: &mut Vec<Found>) {
+    if files.first().is_some_and(Found::preferred) {
+        hits.retain(|hit| match &index.entries[hit.entry as usize].kind {
+            Kind::File(path) => !files.iter().any(|file| file.preferred() && *path == file.path),
+            _ => true,
+        });
+    }
+    files.retain(|file| !hits.iter().any(|hit| matches!(&index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path)));
+}
+
 // Rasterize icons off the main thread, most used first.
 fn render_icons(index: &Index) -> Receiver<(usize, Sprite)> {
     let apps = index.entries.iter().enumerate().filter_map(|(i, e)| match &e.kind {
@@ -478,23 +490,37 @@ impl Launcher {
         self.asked += 1;
         files::ASKED.store(self.asked, Ordering::Relaxed);
         (self.notice, self.update, self.arrived) = (self.wanting(), self.known(), self.renewed());
-        let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
         match self.mode {
             Mode::Search => {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
-                self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
+                let query = files::Query::new(&self.query);
+                let enabled = config::get().files;
+                self.good = if enabled && query.hinted() {
+                    // Preserve literal app names such as "Image Capture".
+                    self.hits.iter().take_while(|hit| {
+                        let entry = &self.index.entries[hit.entry as usize];
+                        !matches!(entry.kind, Kind::File(_)) && entry.name.eq_ignore_ascii_case(self.query.trim())
+                    }).count()
+                } else {
+                    self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count()
+                };
                 self.answer = answer(&self.query);
                 self.clips.clear();
-                // Keep matching files visible while Spotlight catches up.
-                self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));
-                let files = std::mem::take(&mut self.files);
-                self.files = self.fresh(files);
-                self.look(cx);
+                self.pending = enabled && self.query.trim().len() >= 2;
+                if self.pending {
+                    // Keep matching files visible while Spotlight catches up.
+                    query.refresh(&mut self.files);
+                    deduplicate(&self.index, &mut self.hits, &mut self.files);
+                    self.look(query, cx);
+                } else {
+                    self.files.clear();
+                }
             }
             Mode::Clipboard => {
                 self.hits.clear();
                 self.files.clear();
                 (self.answer, self.pending, self.good) = (None, false, 0);
+                let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
                 let matches = |clip: &clipboard::Clip| {
                     let start: String = clip.text.chars().take(2000).flat_map(char::to_lowercase).collect();
                     words.iter().all(|word| start.contains(word))
@@ -505,11 +531,6 @@ impl Launcher {
         self.motion = None;
         (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (self.home(), 0.0, 0.0, 0.0, None, None);
         cx.notify();
-    }
-
-    fn fresh(&self, mut files: Vec<Found>) -> Vec<Found> {
-        files.retain(|file| !self.hits.iter().any(|hit| matches!(&self.index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path)));
-        files
     }
 
     fn recall(&mut self, cx: &mut Context<Self>) -> bool {
@@ -526,17 +547,13 @@ impl Launcher {
         back > 1 || !self.query.is_empty()
     }
 
-    fn look(&mut self, cx: &mut Context<Self>) {
-        let (asked, text, taste) = (self.asked, self.query.clone(), self.index.taste.clone());
-        self.pending = config::get().files && text.trim().len() >= 2;
-        if !self.pending {
-            return self.files.clear();
-        }
+    fn look(&mut self, query: files::Query, cx: &mut Context<Self>) {
+        let (asked, query, taste) = (self.asked, std::sync::Arc::new(query), self.index.taste.clone());
         cx.spawn(async move |this, cx| {
             let threads = cx.background_executor().clone();
-            let ask = |pass| files::ask(text.clone(), pass, taste.clone(), asked);
-            let (used, quick) = (ask(Pass::Used), ask(Pass::Quick));
-            let (found, _) = used.await;
+            let ask = |pass| files::ask(query.clone(), pass, taste.clone(), asked);
+            let (first, quick) = (ask(Pass::First), ask(Pass::Quick));
+            let (found, _) = first.await;
             if !this.update(cx, |this, cx| this.found(asked, found, 0, cx)).unwrap_or(false) {
                 return;
             }
@@ -558,20 +575,26 @@ impl Launcher {
         if self.asked != asked {
             return false;
         }
-        let (above, before, alone) = (self.above() + self.good, self.files.len(), self.home() == 0);
-        // Preserve explicit selections but let a new top result take the default selection.
-        let (rows, first, selected) = (self.rows(), self.sel == self.home(), self.sel);
-        let chosen = self.sel.checked_sub(above).and_then(|at| self.files.get(at)).map(|file| file.path.clone());
-        let found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
-        let found = self.fresh(found);
-        if self.sel >= above + before && self.sel < rows && !first {
-            self.sel = self.sel - before + found.len();
-        } else if let Some(at) = chosen.and_then(|path| found.iter().position(|file| file.path == path)) {
-            self.sel = above + at;
-        }
+        let (selected, home) = (self.sel, self.home());
+        // A learned file can move from the index into the preferred Spotlight
+        // results. Follow explicit selections by identity across both groups.
+        let chosen = match self.row(selected).filter(|_| selected != home) {
+            Some(Row::File(at)) => Some(self.files[at].path.clone()),
+            Some(Row::Entry(i)) => Some(self.index.entries[i].id().to_string()),
+            _ => None,
+        };
+        let mut found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
+        deduplicate(&self.index, &mut self.hits, &mut found);
         (self.pending, self.files) = (round < 2 && found.is_empty(), found);
+        if let Some(id) = chosen {
+            if let Some(at) = self.files.iter().position(|file| file.path == id) {
+                self.sel = self.above() + self.good + at;
+            } else if let Some(at) = self.hits.iter().position(|hit| self.index.entries[hit.entry as usize].id() == id) {
+                self.sel = self.above() + at + if at >= self.good { self.files.len() } else { 0 };
+            }
+        }
         self.sel = self.sel.min(self.rows().saturating_sub(1));
-        if alone && self.sel == 0 {
+        if home == 0 && self.sel == 0 {
             self.sel = self.home();
         }
         if self.sel != selected {
@@ -1608,6 +1631,24 @@ pub fn theme() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learned_matches_appear_once_in_the_right_group() {
+        let mut index = Index::default();
+        for path in ["/test/PalCase", "/test/PalCase.pdf"] {
+            index.opened(path, "palcase folder");
+        }
+        let mut hits = vec![];
+        index.search("palcase folder", &mut hits);
+        assert_eq!(hits.len(), 2);
+        let mut files = vec![Found::sample("PalCase.pdf", false, 200.0), Found::sample("PalCase", true, 0.0)];
+        files::Query::new("palcase folder").refresh(&mut files);
+        deduplicate(&index, &mut hits, &mut files);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(index.entries[hits[0].entry as usize].name, "PalCase.pdf");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "PalCase");
+    }
 
     #[test]
     fn highlight_reverses_from_its_current_position() {
