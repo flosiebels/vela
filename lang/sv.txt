@@ -155,3 +155,7 @@ widget.humidity = Luftfuktighet
 widget.failed = Ej tillgängligt · Försök igen
 widget.title = Sökwidgetar
 widget.privacy = Först när du väljer Hämta skickar Vela staden till Open-Meteo eller hämtar ECB-kurser utan att skicka beloppet.
+widget.play = Spela
+widget.pause = Pausa
+widget.previous = Föregående spår
+widget.next = Nästa spår

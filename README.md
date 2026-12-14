@@ -29,7 +29,9 @@ Download `Vela.dmg` from the [latest release](https://github.com/flosiebels/vela
 
 ## Search widgets
 
-Time and unit conversions work offline. For time zones, use a city from the macOS time zone list or its full name, such as `time Europe/Berlin`. The music buttons control Apple Music or Spotify through macOS Automation. Return toggles playback. You can also search for `music next` or `spotify previous`.
+Time and unit conversions work offline. For time zones, use a city from the macOS time zone list or its full name, such as `time Europe/Berlin`.
+
+Search for `music` or `spotify controls` to see the player. Press Return to play or pause, or use `music next` and `spotify previous` to skip tracks. The first command may request macOS Automation access. Once allowed, Vela reads the track and artist from the running app while the result is open. Click the progress bar to seek when the track has a known duration.
 
 Weather and exchange rates require choosing **Look up** with Return or a click. Weather sends the requested place to [Open-Meteo](https://open-meteo.com/) and uses its coordinates for the current temperature and humidity. Currency conversion downloads the [European Central Bank reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) and calculates the amount locally. Press Return again to copy a result. These services see your IP address. Vela never sends text as you type.
 

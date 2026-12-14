@@ -155,3 +155,7 @@ widget.humidity = Umidità
 widget.failed = Non disponibile · Riprova
 widget.title = Widget di ricerca
 widget.privacy = Solo con “Cerca online”, Vela invia la città a Open-Meteo o scarica i tassi BCE senza inviare l’importo.
+widget.play = Riproduci
+widget.pause = Pausa
+widget.previous = Brano precedente
+widget.next = Brano successivo

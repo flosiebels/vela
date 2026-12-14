@@ -155,3 +155,7 @@ widget.humidity = Ilmankosteus
 widget.failed = Ei saatavilla · Yritä uudelleen
 widget.title = Hakuwidgetit
 widget.privacy = Vasta kun valitset Hae, Vela lähettää kaupungin Open-Meteolle tai lataa EKP:n kurssit lähettämättä summaa.
+widget.play = Toista
+widget.pause = Tauko
+widget.previous = Edellinen kappale
+widget.next = Seuraava kappale

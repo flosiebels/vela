@@ -155,3 +155,7 @@ widget.humidity = Vochtigheid
 widget.failed = Niet beschikbaar · Opnieuw proberen
 widget.title = Zoekwidgets
 widget.privacy = Pas bij ‘Opzoeken’ stuurt Vela de stad naar Open-Meteo of downloadt het ECB-koersen zonder het bedrag te versturen.
+widget.play = Afspelen
+widget.pause = Pauzeren
+widget.previous = Vorig nummer
+widget.next = Volgend nummer

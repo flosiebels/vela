@@ -5,9 +5,12 @@ use crate::{
 };
 use objc2_foundation::{NSDate, NSDateFormatter, NSLocale, NSString, NSTimeZone};
 use serde_json::Value;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 use url::Url;
+
+pub mod player;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -24,6 +27,7 @@ pub enum Control {
     Previous,
     Toggle,
     Next,
+    Seek(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -41,11 +45,12 @@ pub struct Widget {
     pub title: String,
     pub detail: String,
     pub action: Action,
+    pub playback: Option<player::Playback>,
 }
 
 impl Widget {
     fn new(kind: Kind, title: impl Into<String>, detail: impl Into<String>, action: Action) -> Self {
-        Self { kind, title: title.into(), detail: detail.into(), action }
+        Self { kind, title: title.into(), detail: detail.into(), action, playback: None }
     }
 
     pub fn units(value: String) -> Self {
@@ -56,8 +61,13 @@ impl Widget {
         match self.action {
             Action::Copy => t("action.copy"),
             Action::Weather(_) | Action::Rates { .. } => t("widget.lookup"),
-            Action::Control(Control::Toggle) => t("widget.toggle"),
-            Action::Control(_) => t("action.run"),
+            Action::Control(Control::Previous) => t("widget.previous"),
+            Action::Control(Control::Next) => t("widget.next"),
+            Action::Control(_) => match &self.playback {
+                Some(track) if track.playing => t("widget.pause"),
+                Some(_) => t("widget.play"),
+                None => t("widget.toggle"),
+            },
             Action::None => "",
         }
     }
@@ -70,11 +80,8 @@ impl Widget {
                 fetch("https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml").and_then(|xml| convert(&xml, *amount, from, to))
             }
             Action::Control(command) => {
-                if let Some(track) = control(self.kind, *command) {
-                    self.detail = track;
-                } else {
-                    self.detail = t("widget.failed").into();
-                }
+                self.playback = player::read(self.kind, Some(*command));
+                self.detail = if self.playback.is_some() { String::new() } else { t("widget.failed").into() };
                 self.action = Action::Control(Control::Toggle);
                 return self;
             }
@@ -189,15 +196,22 @@ fn convert(xml: &str, amount: f64, from: &str, to: &str) -> Option<(String, Stri
     Some((format!("{} {to}", decimal(number)), format!("ECB  ·  {}", day.attribute("time")?)))
 }
 
-fn fetch(url: &str) -> Option<String> {
-    let output = Command::new("/usr/bin/curl")
-        .args(["-q", "--fail", "--silent", "--max-time", "5", "--max-filesize", "131072", "--proto", "=https", "--", url])
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.len() > 131072 {
+// The app ignores SIGCHLD. Read bounded stdout before waiting, as in the
+// updater, and let the JSON/XML parsers validate the response.
+fn capture(command: &mut Command) -> Option<String> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut text = String::new();
+    let read = child.stdout.take()?.take(131073).read_to_string(&mut text);
+    let status = child.wait();
+    read.ok()?;
+    if text.len() > 131072 || text.is_empty() || status.is_ok_and(|status| !status.success()) {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    Some(text)
+}
+
+fn fetch(url: &str) -> Option<String> {
+    capture(Command::new("/usr/bin/curl").args(["-q", "--fail", "--silent", "--max-time", "5", "--max-filesize", "131072", "--proto", "=https", "--", url]))
 }
 
 fn weather(city: &str) -> Option<(String, String)> {
@@ -216,36 +230,6 @@ fn conditions(place: &Value, forecast: &Value) -> Option<(String, String)> {
     let temperature = decimal(format!("{:.1}", current["temperature_2m"].as_f64()?));
     let humidity = current["relative_humidity_2m"].as_u64()?;
     Some((format!("{temperature} °C  ·  {name}, {country}"), format!("{} {humidity}%  ·  Open-Meteo", t("widget.humidity"))))
-}
-
-fn control(kind: Kind, command: Control) -> Option<String> {
-    // All script fragments are fixed. No search text is passed to AppleScript.
-    let app = match kind {
-        Kind::Music => "Music",
-        Kind::Spotify => "Spotify",
-        _ => return None,
-    };
-    let verb = match command {
-        Control::Previous => "previous track",
-        Control::Toggle => "playpause",
-        Control::Next => "next track",
-    };
-    let script = format!(
-        r#"with timeout of 5 seconds
-tell application "{app}"
-    {verb}
-    try
-        return (name of current track) & "  ·  " & (artist of current track)
-    end try
-end tell
-end timeout"#
-    );
-    let output = Command::new("/usr/bin/osascript").args(["-e", &script]).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let track = String::from_utf8(output.stdout).ok()?;
-    Some(if track.trim().is_empty() { app.to_string() } else { track.trim().to_string() })
 }
 
 #[cfg(test)]

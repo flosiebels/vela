@@ -1,5 +1,7 @@
 //! Reuse one panel and prepare it while hidden to keep the hotkey fast.
 
+mod player;
+
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
 use crate::index::{Action, Hit, Index, Kind};
@@ -442,7 +444,7 @@ impl Launcher {
         if !self.expanded() {
             INPUT_H
         } else if matches!(self.answer, Some(Row::Widget(_))) && config::get().compact {
-            H - LIST_H + self.layout().top(self.rows()).min(LIST_H)
+            H - LIST_H + self.layout().top(self.rows()).min(LIST_H) - if self.player_only() { FOOTER_H } else { 0.0 }
         } else {
             H
         }
@@ -567,6 +569,7 @@ impl Launcher {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
                 self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
                 self.answer = answer(&self.query);
+                if self.player_row(self.notices()) { self.watch_player(cx); }
                 if matches!(&self.answer, Some(Row::Widget(w)) if w.kind == widgets::Kind::Clock) {
                     let asked = self.asked;
                     cx.spawn(async move |this, cx| {
@@ -796,7 +799,7 @@ impl Launcher {
         }
         let asked = self.asked;
         let mut pending = widget.clone();
-        pending.detail = "…".into();
+        if !matches!(widget.action, widgets::Action::Control(_)) { pending.detail = "…".into(); }
         pending.action = widgets::Action::None;
         self.answer = Some(Row::Widget(pending.into()));
         cx.notify();
@@ -1025,6 +1028,7 @@ impl Launcher {
     fn click(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.row_at(event.position) {
             self.select(row);
+            if self.player_row(row) { return cx.notify(); }
             match self.path(row).map(String::from) {
                 Some(path) => self.held = Some((path, event.position)),
                 None => return self.activate(cx),
@@ -1164,8 +1168,7 @@ impl Launcher {
     fn widget(&mut self, widget: &Widget, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
         use widgets::Kind::*;
         let (bundle, symbol) = match widget.kind {
-            Music => (Some("com.apple.Music"), "music.note"),
-            Spotify => (Some("com.spotify.client"), "waveform"),
+            Music | Spotify => return self.player(widget, widgets::player::bundle(widget.kind).unwrap(), y, colors, cx),
             Clock => (Some("com.apple.clock"), "clock"),
             Weather => (Some("com.apple.weather"), "cloud.sun"),
             Units => (None, "ruler"),
@@ -1183,31 +1186,10 @@ impl Launcher {
         if !widget.detail.is_empty() {
             text = text.child(div().truncate().text_size(px(13.0)).line_height(px(17.0)).text_color(colors.secondary).child(widget.detail.clone()));
         }
-        let mut item = div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X + 6.0)).h(px(height))
+        div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X + 6.0)).h(px(height))
             .flex().items_center().gap(px(12.0))
             .child(div().size(px(side)).flex_none().children(icon.map(|icon| img(icon).size(px(side)))))
-            .child(text);
-        if let widgets::Action::Control(default) = widget.action {
-            use widgets::Control::*;
-            for (name, command) in [("backward.fill", Previous), ("playpause.fill", Toggle), ("forward.fill", Next)] {
-                let size = if command == Toggle { 20.0 } else { 15.0 };
-                let glyph = self.art(name, || art::glyph(name, size, 32.0, dark, 0.94));
-                let hover = colors.line;
-                item = item.child(div().id(name).cursor_pointer().rounded_full().size(px(42.0)).flex_none()
-                    .when(command == default, |button| button.bg(colors.faint))
-                    .hover(move |style| style.bg(hover)).flex().items_center().justify_center()
-                    .children(glyph.map(|icon| img(icon).size(px(32.0))))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if let Some(Row::Widget(widget)) = &this.answer && matches!(widget.action, widgets::Action::Control(_)) {
-                            let mut request = (**widget).clone();
-                            request.action = widgets::Action::Control(command);
-                            this.run_widget(request, cx);
-                        }
-                    })));
-            }
-        }
-        item
+            .child(text)
     }
 
     fn result(&mut self, row: usize, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1440,7 +1422,7 @@ impl Render for Launcher {
         }
         let offset = (self.offset * 2.0).round() / 2.0;
         let mut list = div().absolute().top(px(LIST_Y)).left_0().w_full().h(px(LIST_H)).overflow_hidden();
-        if self.sel < self.rows() {
+        if self.sel < self.rows() && !self.player_row(self.sel) {
             list = list.child(self.highlight(offset, &colors));
         }
         let layout = self.layout();
@@ -1466,7 +1448,7 @@ impl Render for Launcher {
         // Keep the entire results area and its footer opaque even when blur is unavailable.
         let body = div().absolute().top(px(INPUT_H)).bottom_0().left_0().right_0().rounded_b(px(RADIUS - 1.0)).bg(colors.window);
         let divider = div().absolute().top(px(INPUT_H)).left(px(20.0)).right(px(20.0)).h(px(1.0)).bg(colors.line);
-        root.child(body).child(divider).child(list).child(self.footer(&colors, cx))
+        root.child(body).child(divider).child(list).when(!self.player_only(), |root| root.child(self.footer(&colors, cx)))
     }
 }
 

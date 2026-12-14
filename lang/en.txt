@@ -155,3 +155,7 @@ widget.humidity = Humidity
 widget.failed = Unavailable · Try again
 widget.title = Search widgets
 widget.privacy = Only when you choose Look up, Vela sends the city to Open-Meteo or downloads ECB rates without sending your amount.
+widget.play = Play
+widget.pause = Pause
+widget.previous = Previous track
+widget.next = Next track

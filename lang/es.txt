@@ -155,3 +155,7 @@ widget.humidity = Humedad
 widget.failed = No disponible · Reintentar
 widget.title = Widgets de búsqueda
 widget.privacy = Solo al elegir «Consultar», Vela envía la ciudad a Open-Meteo o descarga los tipos del BCE sin enviar el importe.
+widget.play = Reproducir
+widget.pause = Pausar
+widget.previous = Pista anterior
+widget.next = Pista siguiente

@@ -155,3 +155,7 @@ widget.humidity = Wilgotność
 widget.failed = Brak danych · Spróbuj ponownie
 widget.title = Widżety wyszukiwania
 widget.privacy = Dopiero po wybraniu „Pobierz” Vela wysyła miasto do Open-Meteo lub pobiera kursy EBC bez przesyłania kwoty.
+widget.play = Odtwórz
+widget.pause = Wstrzymaj
+widget.previous = Poprzedni utwór
+widget.next = Następny utwór

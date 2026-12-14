@@ -155,3 +155,7 @@ widget.humidity = Luftfeuchte
 widget.failed = Nicht verfügbar · Erneut versuchen
 widget.title = Suchwidgets
 widget.privacy = Erst bei „Abrufen“ sendet Vela die Stadt an Open-Meteo oder lädt EZB-Kurse, ohne den Betrag zu senden.
+widget.play = Wiedergabe
+widget.pause = Pause
+widget.previous = Vorheriger Titel
+widget.next = Nächster Titel

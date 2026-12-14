@@ -155,3 +155,7 @@ widget.humidity = Luftfuktighet
 widget.failed = Ikke tilgjengelig · Prøv igjen
 widget.title = Søkewidgeter
 widget.privacy = Først når du velger Hent, sender Vela byen til Open-Meteo eller henter ECB-kurser uten å sende beløpet.
+widget.play = Spill av
+widget.pause = Pause
+widget.previous = Forrige spor
+widget.next = Neste spor
