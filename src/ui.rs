@@ -1748,17 +1748,6 @@ mod tests {
     }
 
     #[test]
-    fn inline_answers_require_a_matching_search() {
-        for query in ["", "   ", "weathering", "music notes", "clockwork", "spotify"] {
-            assert!(answer(query).is_none());
-        }
-        for query in ["5 km to mi", "weather Berlin", "10 USD in EUR", "music", "spotify controls"] {
-            assert!(matches!(answer(query), Some(Row::Widget(_))), "{query}");
-        }
-        assert!(matches!(answer("2+2"), Some(Row::Calc(_))));
-    }
-
-    #[test]
     fn direct_links() {
         for (query, expected) in [
             (" youtube.com ", "https://youtube.com/"),
@@ -1783,6 +1772,17 @@ mod tests {
             assert!(web_link(query).is_none(), "{query}");
         }
         assert!(matches!(answer("1.5*2"), Some(Row::Calc(_))));
+    }
+
+    #[test]
+    fn inline_answers_require_a_matching_search() {
+        for query in ["", "   ", "weathering", "music notes", "clockwork", "spotify"] {
+            assert!(answer(query).is_none());
+        }
+        for query in ["5 km to mi", "weather Berlin", "10 USD in EUR", "music", "spotify controls"] {
+            assert!(matches!(answer(query), Some(Row::Widget(_))), "{query}");
+        }
+        assert!(matches!(answer("2+2"), Some(Row::Calc(_))));
     }
 
     #[test]
