@@ -121,6 +121,7 @@ struct Key {
     text: Box<[u8]>,
     mask: u64,
     bounds: u64,
+    complete: bool,
 }
 
 pub struct Entry {
@@ -134,9 +135,17 @@ pub struct Entry {
 impl Entry {
     pub fn new(name: String, aliases: &[String], kind: Kind) -> Entry {
         let mut keys: Vec<Key> = Vec::new();
-        for (text, bounds) in std::iter::once(&name).chain(aliases).map(|name| key(name)) {
-            if !text.is_empty() && keys.iter().all(|known| known.text != text) {
-                keys.push(Key { mask: fuzzy::mask(&text), text, bounds });
+        for alias in std::iter::once(&name).chain(aliases) {
+            let (text, bounds) = key(alias);
+            if text.is_empty() {
+                continue;
+            }
+            // Fuzzy matching caps its keys. A clipped alias must not count as exact.
+            let complete = text.len() < MAX_KEY || normalized(alias).as_slice() == text.as_ref();
+            if let Some(known) = keys.iter_mut().find(|known| known.text == text) {
+                known.complete |= complete;
+            } else {
+                keys.push(Key { mask: fuzzy::mask(&text), text, bounds, complete });
             }
         }
         Entry { mask: keys.iter().fold(0, |all, key| all | key.mask), keys, name, kind, usage: 0.0 }
@@ -200,7 +209,7 @@ fn fold(c: char, out: &mut Vec<u8>) {
     }
 }
 
-fn normalized(query: &str) -> Vec<u8> {
+pub(crate) fn normalized(query: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(query.len());
     query.trim().chars().for_each(|c| fold(c, &mut bytes));
     bytes
@@ -478,6 +487,23 @@ impl Index {
         needle.len().min(MAX_KEY)
     }
 
+    // Put exact app names and aliases ahead of hinted files. Preserve the rank
+    // within each group so learned matches still break ties.
+    pub fn prioritize_exact_nonfiles(&self, query: &str, hits: &mut [Hit]) -> usize {
+        let query = query.trim();
+        let needle = normalized(query);
+        if needle.is_empty() {
+            return 0;
+        }
+        let indirect = |hit: &Hit| {
+            let entry = &self.entries[hit.entry as usize];
+            matches!(entry.kind, Kind::File(_)) || !(entry.name.eq_ignore_ascii_case(query)
+                || entry.keys.iter().any(|key| key.complete && key.text.as_ref() == needle.as_slice()))
+        };
+        hits.sort_by_key(&indirect);
+        hits.iter().take_while(|hit| !indirect(hit)).count()
+    }
+
     pub fn used(&mut self, i: usize, query: &str) {
         let (entry, needle) = (&self.entries[i], normalized(query));
         self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), query, &String::from_utf8_lossy(&needle));
@@ -557,6 +583,22 @@ mod tests {
             assert_eq!(first(&index, query), Some("Settings"), "{query:?}");
         }
         assert_eq!(first(&index, "system"), Some("System Settings"));
+    }
+
+    #[test]
+    fn a_capped_alias_is_not_exact_until_a_full_alias_matches() {
+        let prefix = format!("Image {}", "a".repeat(MAX_KEY - "Image ".len()));
+        let longer = format!("{prefix} Studio");
+        let entry = |aliases: &[String]| Entry::new("Digitale Bilder".into(), aliases, Kind::App("/test/Image Capture.app".into()));
+        let mut hits = vec![];
+        let index = Index::with(vec![entry(std::slice::from_ref(&longer))]);
+        index.search(&prefix, &mut hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(index.prioritize_exact_nonfiles(&prefix, &mut hits), 0);
+
+        let index = Index::with(vec![entry(&[longer, prefix.clone()])]);
+        index.search(&prefix, &mut hits);
+        assert_eq!(index.prioritize_exact_nonfiles(&prefix, &mut hits), 1);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 | --- | --- |
 | Apps | Search by name in any of your system languages, even with typos. Vela closes immediately and brings the selected app to the front, whether it's already running or just starting up. |
 | Recommendations | With “Learn from what I open” enabled, Vela ranks direct matches by how often you select them in the launcher. Apps, commands, settings panes and files follow the same rules. Older choices carry less weight as you make new ones. |
-| Files | Searches everything Spotlight has indexed. |
+| Files | Searches everything Spotlight has indexed. Type `project folder`, `dossier projet` or `carpeta proyecto` to see matching folders first. Keywords in all 13 supported locales work for folders, files, PDFs, documents, images, videos, audio, spreadsheets and presentations. Quote a keyword or use it alone to search for it literally. |
 | Web links | Type `youtube.com` or paste an HTTP or HTTPS link and press Return to open it in your default browser. Vela uses HTTPS when you leave out the scheme. |
 | Clipboard history | Your last 200 copied texts, searchable and pasted straight into the app you are using. |
 | Window management | Move the active window to the previous (⌃⌥⇧←) or next (⌃⌥⇧→) display, snap it to half the screen, maximize or center it, or undo the last move. |
@@ -71,6 +71,8 @@ open /Applications/Vela.app
 Edit English wording in `lang/en.txt`. For example, in `settings.tab.general.title = General`, change only the value after ` = `. All languages use the same stable keys. Missing translations fall back to English.
 
 For new text, add the key to each file in `lang/` and use `t("settings.tab.general.title")` with the appropriate key in Rust. Keep any `{}` placeholders in each translation. Run `cargo test lang::` to check the catalogs.
+
+For file searches, each `files.hint.*` value lists comma-separated keywords. A keyword can contain spaces, as in `hoja de cálculo`. All locales are active together. Case and accents are ignored when matching keywords. Run `cargo test files::` to check them.
 
 ## Credits
 
