@@ -3,7 +3,7 @@ use objc2_foundation::{NSArray, NSString};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::task::{Poll, Waker};
 
 #[link(name = "CoreServices", kind = "framework")]
@@ -98,21 +98,76 @@ enum Hint {
     Extensions(&'static [&'static str]),
 }
 
-impl Hint {
-    fn parse(word: &str) -> Option<Self> {
-        match word {
-            "folder" | "folders" | "directory" | "directories" | "dir" | "ordner" | "verzeichnis" | "verzeichnisse" => Some(Self::Folder),
-            "file" | "files" | "datei" | "dateien" => Some(Self::File),
-            "document" | "documents" | "dokument" | "dokumente" => Some(Self::Extensions(DOCUMENTS)),
-            "pdf" | "pdfs" => Some(Self::Extensions(&["pdf"])),
-            "image" | "images" | "photo" | "photos" | "picture" | "pictures" | "bild" | "bilder" | "foto" | "fotos" =>
-                Some(Self::Extensions(&["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "svg", "tiff", "tif", "avif", "bmp", "psd"])),
-            "video" | "videos" | "movie" | "movies" | "film" | "filme" => Some(Self::Extensions(&["mov", "mp4", "m4v", "mkv", "avi", "webm"])),
-            "audio" | "music" | "musik" => Some(Self::Extensions(&["mp3", "m4a", "aac", "wav", "flac", "aiff", "ogg"])),
-            "spreadsheet" | "spreadsheets" | "tabelle" | "tabellen" => Some(Self::Extensions(&["xls", "xlsx", "numbers", "csv", "ods"])),
-            "presentation" | "presentations" | "präsentation" | "präsentationen" => Some(Self::Extensions(&["ppt", "pptx", "key", "odp"])),
-            _ => None,
+const HINTS: &[(&str, Hint)] = &[
+    ("files.hint.folder", Hint::Folder),
+    ("files.hint.file", Hint::File),
+    ("files.hint.document", Hint::Extensions(DOCUMENTS)),
+    ("files.hint.pdf", Hint::Extensions(&["pdf"])),
+    ("files.hint.image", Hint::Extensions(&["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "svg", "tiff", "tif", "avif", "bmp", "psd"])),
+    ("files.hint.video", Hint::Extensions(&["mov", "mp4", "m4v", "mkv", "avi", "webm"])),
+    ("files.hint.audio", Hint::Extensions(&["mp3", "m4a", "aac", "wav", "flac", "aiff", "ogg"])),
+    ("files.hint.spreadsheet", Hint::Extensions(&["xls", "xlsx", "numbers", "csv", "ods"])),
+    ("files.hint.presentation", Hint::Extensions(&["ppt", "pptx", "key", "odp"])),
+];
+
+#[derive(Default)]
+struct Keywords {
+    phrases: HashMap<Vec<Vec<u8>>, Hint>,
+    longest: usize,
+}
+
+// Keep the vocabulary independent of the UI language. Only keywords are
+// accent-folded here, so the remaining name still goes to Spotlight intact.
+static KEYWORDS: LazyLock<Keywords> = LazyLock::new(|| {
+    let mut keywords = Keywords::default();
+    for at in 0..crate::lang::LANGUAGES.len() {
+        for &(key, hint) in HINTS {
+            for phrase in crate::lang::translate(at, key).split(',') {
+                let tokens: Vec<_> = phrase.split_whitespace().map(crate::index::normalized).collect();
+                keywords.longest = keywords.longest.max(tokens.len());
+                keywords.phrases.insert(tokens, hint);
+            }
         }
+    }
+    keywords
+});
+
+impl Hint {
+    fn extract(words: &mut Vec<(String, bool)>) -> Option<Self> {
+        if words.len() < 2 {
+            return None;
+        }
+        // Empty tokens prevent a phrase from matching across quoted words.
+        let tokens: Vec<_> = words.iter().map(|(word, quoted)| {
+            if *quoted { Vec::new() } else { crate::index::normalized(word) }
+        }).collect();
+        let mut hints = Vec::new();
+        let mut start = 0;
+        while start < tokens.len() {
+            // Prefer a complete phrase over a shorter alias such as "arkusz".
+            let end = (start + KEYWORDS.longest).min(tokens.len());
+            let found = (start + 1..=end).rev().find_map(|end| {
+                KEYWORDS.phrases.get(&tokens[start..end]).map(|&hint| (start..end, hint))
+            });
+            if let Some((range, hint)) = found {
+                start = range.end;
+                hints.push((range, hint));
+            } else {
+                start += 1;
+            }
+        }
+
+        // A folder name can itself be a type ("Photos folder"). Leave other
+        // ambiguous combinations and standalone keywords literal.
+        if hints.len() > 1 {
+            hints.retain(|(_, hint)| matches!(hint, Self::Folder | Self::File));
+        }
+        let [(range, hint)] = hints.as_slice() else { return None; };
+        if range.len() == words.len() {
+            return None;
+        }
+        words.drain(range.clone());
+        Some(*hint)
     }
 
     fn predicate(self) -> String {
@@ -152,27 +207,14 @@ impl Query {
                 }
                 at_start = false;
             }
-            (word.to_lowercase(), quoted)
+            // Keep internal apostrophes in literal names such as Dutch foto's.
+            let literal = word.trim_matches('\'');
+            (literal.to_lowercase(), quoted || literal.len() != word.len())
         }).collect();
-        // A folder name can itself be a type ("Photos folder"). Leave other
-        // ambiguous combinations, quoted words and standalone keywords literal.
-        let mut hints = words.iter().enumerate().filter_map(|(i, (word, quoted))| {
-            if *quoted { return None; }
-            Some((i, Hint::parse(word)?))
-        });
-        let mut containers = hints.clone().filter(|(_, hint)| matches!(hint, Hint::Folder | Hint::File));
-        let chosen = match (containers.next(), containers.next()) {
-            (None, _) => hints.next().filter(|_| hints.next().is_none()),
-            (one, None) => one,
-            _ => None,
-        };
-        let hint = chosen.filter(|_| words.len() > 1).map(|(i, hint)| {
-            words.remove(i);
-            hint
-        });
+        let hint = Hint::extract(&mut words);
         let mut words: Vec<_> = words.into_iter().map(|(word, _)| word).collect();
         for word in &mut words {
-            word.retain(|c| !matches!(c, '\\' | '"' | '\'' | '*'));
+            word.retain(|c| !matches!(c, '\\' | '"' | '*'));
         }
         words.retain(|word| !word.is_empty());
         Self { name: words.join(" "), words, hint }
@@ -412,6 +454,51 @@ mod tests {
         assert!(!query.matches("palcase"));
         assert_eq!(Query::new("Photos folder").name, "photos");
         assert_eq!(Query::new("Ordner Musik").hint, Some(Hint::Folder));
+    }
+
+    #[test]
+    fn every_localized_keyword_selects_its_type_and_respects_quotes() {
+        for (at, (code, ..)) in crate::lang::LANGUAGES.iter().enumerate() {
+            for &(key, hint) in HINTS {
+                let aliases = crate::lang::translate(at, key);
+                assert_ne!(aliases, key, "{code} lacks {key}");
+                for phrase in aliases.split(',').map(str::trim) {
+                    assert!(!phrase.is_empty(), "{code} has an empty alias for {key}");
+                    let query = Query::new(&format!("{phrase} Café"));
+                    assert_eq!(query.hint, Some(hint), "{code} {phrase}");
+                    assert_eq!(query.name, "café", "{code} {phrase}");
+                    let standalone = Query::new(phrase);
+                    assert!(!standalone.hinted(), "{code} {phrase}");
+                    assert_eq!(standalone.name, phrase.to_lowercase(), "{code} {phrase}");
+                    let quoted = Query::new(&format!(r#"Café "{phrase}""#));
+                    assert!(!quoted.hinted(), "{code} {phrase}");
+                    assert_eq!(quoted.name, format!("café {}", phrase.to_lowercase()), "{code} {phrase}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn localized_hints_preserve_name_and_ranking() {
+        for (text, english) in [
+            ("dossier projet", "folder"), ("projet IMAGENES", "image"), ("documenti projet", "document"),
+            ("arquivo projet", "file"), ("projet ficheiro", "file"), ("projet foto's", "image"),
+            ("kalkylblad projet", "spreadsheet"), ("præsentationer projet", "presentation"),
+            ("projet musikk", "audio"), ("elokuvat projet", "video"), ("projet zdje\u{328}cia", "image"),
+            ("hoja  de calculo projet", "spreadsheet"), ("projet arkusz kalkulacyjny", "spreadsheet"),
+        ] {
+            let query = Query::new(text);
+            let expected = Query::new(&format!("projet {english}"));
+            assert_eq!(query.name, "projet", "{text}");
+            assert_eq!(query.predicate(Pass::First), expected.predicate(Pass::First), "{text}");
+        }
+        let query = Query::new("año hoja de cálculo fiscal");
+        assert_eq!(query.priority("año fiscal.xlsx", false), 3);
+        assert_eq!(query.priority("año fiscal.pdf", false), 0);
+        assert_eq!(Query::new("pasta música").name, "música");
+        for text in ["dossier plik", "fotografie vídeos", "hoja de cálculo pdf", r#"projet "hoja de cálculo""#] {
+            assert!(!Query::new(text).hinted(), "{text}");
+        }
     }
 
     #[test]

@@ -209,7 +209,7 @@ fn fold(c: char, out: &mut Vec<u8>) {
     }
 }
 
-fn normalized(query: &str) -> Vec<u8> {
+pub(crate) fn normalized(query: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(query.len());
     query.trim().chars().for_each(|c| fold(c, &mut bytes));
     bytes
