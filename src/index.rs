@@ -38,6 +38,7 @@ pub enum Setting {
     Compact,
     Files,
     Clipboard,
+    ClipboardSave,
     MenuIcon,
     Login,
     Commands,

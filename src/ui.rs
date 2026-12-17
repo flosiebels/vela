@@ -158,6 +158,7 @@ pub struct Launcher {
     asked: u64,
     pending: bool,
     clips: Vec<usize>,
+    paste_target: Option<i32>,
     sel: usize,
     motion: Option<SelectionMotion>,
     reduce_motion: bool,
@@ -342,6 +343,7 @@ impl Launcher {
             asked: 0,
             pending: false,
             clips: Vec::new(),
+            paste_target: None,
             sel: 0,
             motion: None,
             reduce_motion: false,
@@ -624,6 +626,11 @@ impl Launcher {
 
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
+        self.paste_target = if mode == Mode::Clipboard {
+            native::front_pid().filter(|pid| *pid != std::process::id() as i32)
+        } else {
+            None
+        };
         self.query.clear();
         self.restart_caret(cx);
         self.stamps.clear();
@@ -764,18 +771,22 @@ impl Launcher {
             Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
             Some(Row::Link(url)) if real => cx.open_url(&url),
             Some(Row::Update | Row::Updated | Row::Access | Row::Link(_)) => {}
-            Some(Row::Calc(result)) => clipboard::copy(&result),
-            Some(Row::Clip(at)) => {
-                clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
-                if access::allowed(access::KEYS) {
-                    // Allow the previous app to regain focus before pasting.
+            Some(Row::Calc(result)) if real => _ = clipboard::copy(&result),
+            Some(Row::Clip(at)) if real => {
+                let Some(count) = clipboard::copy_entry(at) else { return };
+                if let Some(target) = self.paste_target.filter(|_| access::allowed(access::KEYS)) {
+                    // Allow focus to return. If the destination or pasteboard
+                    // changed in the meantime, leave this as a copy only.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(80)).await;
-                        access::paste();
+                        if !visible() && native::front_pid() == Some(target) && clipboard::unchanged(count) {
+                            access::paste();
+                        }
                     })
                     .detach();
                 }
             }
+            Some(Row::Calc(_) | Row::Clip(_)) => {}
             Some(Row::File(at)) => {
                 let path = self.files[at].path.clone();
                 open(&path);
@@ -851,6 +862,34 @@ impl Launcher {
         later(cx, hide);
     }
 
+    fn copy_clip(&self, cx: &mut Context<Self>) {
+        if let Some(Row::Clip(at)) = self.row(self.sel)
+            && !native::UNSEEN.load(Ordering::Relaxed) && clipboard::copy_entry(at).is_some()
+        {
+            later(cx, hide);
+        }
+    }
+
+    fn remove_clip(&mut self, cx: &mut Context<Self>) {
+        let Some(Row::Clip(at)) = self.row(self.sel) else { return };
+        clipboard::remove(at);
+        self.refresh_clips(None, cx);
+        settings::redraw(cx);
+    }
+
+    fn refresh_clips(&mut self, change: Option<clipboard::Change>, cx: &mut Context<Self>) {
+        // The selection indexes a filtered list. Follow the same copy across
+        // insertions. On removal prefer the following row, then the previous one.
+        let (row, offset) = (self.sel, self.offset);
+        let keep = change.and_then(|change| self.clips.get(row).map(|&at| change.position(at)));
+        self.refresh(cx);
+        self.sel = keep.and_then(|at| self.clips.iter().position(|&i| i == at))
+            .unwrap_or_else(|| row.min(self.clips.len().saturating_sub(1)));
+        self.offset = offset.min(self.limit());
+        self.target = self.offset;
+        self.follow();
+    }
+
     // Leave unhandled keys to EntityInputHandler for composition and dead keys.
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let (key, held) = (event.keystroke.key.as_str(), event.keystroke.modifiers);
@@ -859,10 +898,22 @@ impl Launcher {
             return cx.stop_propagation();
         }
         match (held.platform, key) {
+            (true, "p") if self.mode == Mode::Clipboard && !held.shift && !held.alt && !held.control => {
+                if !event.is_held {
+                    settings::toggle_recording(cx);
+                    cx.notify();
+                }
+            }
+            (true, "backspace") if self.mode == Mode::Clipboard && held.shift && !held.alt && !held.control => {
+                if !event.is_held && self.marked.is_none() {
+                    self.remove_clip(cx);
+                }
+            }
             (true, "a") => {
                 self.anchor = 0;
                 self.point(end, true, cx);
             }
+            (true, "c") if selected.is_empty() && self.mode == Mode::Clipboard => self.copy_clip(cx),
             (true, "c" | "x") if selected.is_empty() => {}
             (true, "c" | "x") => {
                 clipboard::copy(&self.query[selected.clone()]);
@@ -875,7 +926,7 @@ impl Launcher {
                 self.put(selected, &text, cx);
             }
             (true, "enter") => self.reveal(cx),
-            (true, ",") => Self::open_settings(cx),
+            (true, ",") => self.open_settings(cx),
             (true, "w") | (false, "escape") => later(cx, hide),
             (true, "backspace") => self.put(0..selected.end, "", cx),
             (true, "left") | (false, "home") => self.point(0, select, cx),
@@ -1025,7 +1076,13 @@ impl Launcher {
             let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
             let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
             let line = if empty {
-                let hint: SharedString = if this.mode == Mode::Clipboard { t("launcher.clipboard.placeholder") } else { t("launcher.search.placeholder") }.into();
+                let hint: SharedString = match this.mode {
+                    Mode::Clipboard if config::get().clipboard_paused && !this.clips.is_empty() => {
+                        format!("{} · {}", t("launcher.clipboard.placeholder"), t("state.paused")).into()
+                    }
+                    Mode::Clipboard => t("launcher.clipboard.placeholder").into(),
+                    Mode::Search => t("launcher.search.placeholder").into(),
+                };
                 window.text_system().shape_line(hint.clone(), px(TEXT_SIZE), &[run(hint.len(), quiet, None)], None)
             } else {
                 let composing = UnderlineStyle { thickness: px(1.0), color: Some(primary), wavy: false };
@@ -1065,9 +1122,13 @@ impl Launcher {
             .child(canvas(|_, _, _| (), paint).size_full())
     }
 
-    fn open_settings(cx: &mut Context<Self>) {
+    fn open_settings(&self, cx: &mut Context<Self>) {
         later(cx, hide);
-        settings::open(cx);
+        if self.mode == Mode::Clipboard {
+            settings::open_clipboard(cx);
+        } else {
+            settings::open(cx);
+        }
     }
 
     fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1076,7 +1137,7 @@ impl Launcher {
         let settings = div().id("settings").cursor_pointer().h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
             .children(sliders.map(|icon| img(icon).size(px(20.0))))
-            .on_click(cx.listener(|_, _, _, cx| Self::open_settings(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)));
         let mut tools = div().absolute().top(px((INPUT_H - 30.0) / 2.0)).right(px(14.0)).flex().items_center().gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !self.query.is_empty() {
@@ -1188,13 +1249,13 @@ impl Launcher {
         let style = gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
         let matched = title_match(&title, &self.query).map(|range| (range, style));
         let title = gpui::StyledText::new(title).with_highlights(matched);
-        item.child(label.truncate().text_size(px(15.0)).font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child(title))
+        item.child(label.text_ellipsis().line_clamp(1).text_size(px(15.0)).font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child(title))
             .child(detail.ml(px(12.0)).flex_none().max_w(px(330.0)))
     }
 
     fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
-            Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("action.paste"), false),
+            Some(Row::Clip(_)) if self.paste_target.is_some() && access::allowed(access::KEYS) => (t("action.paste"), false),
             Some(Row::Calc(_) | Row::Clip(_)) => (t("action.copy"), false),
             Some(Row::Link(_)) => (t("action.open"), false),
             Some(Row::File(_)) => (t("action.open"), true),
@@ -1223,9 +1284,38 @@ impl Launcher {
             .border_t_1()
             .border_color(colors.line)
             .text_size(px(12.0))
-            .text_color(colors.secondary)
-            .child(div().ml(px(8.0)).text_color(colors.quiet).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
-            .child(div().flex_1());
+            .text_color(colors.secondary);
+        if self.mode == Mode::Clipboard {
+            if clipboard::disk_error() || config::save_failed() {
+                let warning = if clipboard::disk_error() { t("settings.clipboard.disk_error") } else { t("settings.save_failed") };
+                return bar.child(button("clipboard warning").text_color(colors.warning).child(warning)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))));
+            }
+            let paused = config::get().clipboard_paused;
+            let symbol = if paused { "play.circle" } else { "pause.circle" };
+            let dark = self.dark;
+            let icon = self.art(symbol, || art::glyph(symbol, 14.0, 18.0, dark, 0.8));
+            let pause = button("pause clips")
+                .children(icon.map(|icon| img(icon).size(px(18.0))))
+                .child(settings::recording_action(paused))
+                .child(keycap("⌘ P", colors))
+                .on_click(cx.listener(|_, _, _, cx| {
+                    settings::toggle_recording(cx);
+                    cx.notify();
+                }));
+            bar = bar.child(pause).child(div().flex_1());
+            if !self.clips.is_empty() {
+                bar = bar.child(button("remove clip").child(t("action.remove")).child(keycap("⇧ ⌘ ⌫", colors))
+                    .on_click(cx.listener(|this, _, _, cx| this.remove_clip(cx))));
+                if self.paste_target.is_some() && access::allowed(access::KEYS) && self.selection().is_empty() {
+                    bar = bar.child(button("copy clip").child(t("action.copy")).child(keycap("⌘ C", colors))
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_clip(cx))));
+                }
+                bar = bar.child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
+            }
+        } else {
+            bar = bar.child(div().ml(px(8.0)).text_color(colors.quiet).child(config::name())).child(div().flex_1());
+        }
         if finder {
             bar = bar.child(button("finder").child(t("action.show_in_finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
                 .child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
@@ -1374,11 +1464,20 @@ impl Render for Launcher {
             list = list.child(self.result(row, y, &colors));
         }
         if self.rows() == self.notices() && !self.pending {
-            let nothing = self.art("nothing", || art::glyph("magnifyingglass", 26.0, 48.0, dark, 0.46));
+            let (symbol, message) = if self.mode == Mode::Clipboard && self.query.is_empty() {
+                if config::get().clipboard_paused {
+                    ("pause.circle", t("launcher.clipboard.paused"))
+                } else {
+                    ("doc.on.clipboard", t("launcher.clipboard.empty"))
+                }
+            } else {
+                ("magnifyingglass", t("launcher.no_results"))
+            };
+            let nothing = self.art(message, || art::glyph(symbol, 26.0, 48.0, dark, 0.46));
             let center = (LIST_H + self.notices() as f32 * ROW_H) / 2.0;
             list = list
                 .child(div().absolute().top(px(center - 38.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
-                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("launcher.no_results")));
+                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(message));
         }
         if self.bar > 0.0 && self.rows() > ROWS {
             let length = (LIST_H * ROWS as f32 / self.rows() as f32).max(24.0);
@@ -1544,8 +1643,15 @@ pub fn show_clipboard() {
     flush();
 }
 
-pub fn clipboard_changed() {
-    if update(|this, _, cx| this.mode == Mode::Clipboard && (this.refresh(cx), true).1).unwrap_or(false) {
+pub fn clipboard_changed(change: Option<clipboard::Change>) {
+    let active = update(|this, _, cx| {
+        if this.mode != Mode::Clipboard {
+            return false;
+        }
+        this.refresh_clips(change, cx);
+        true
+    });
+    if active == Some(true) {
         settle();
     }
 }

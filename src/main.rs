@@ -12,6 +12,7 @@ mod lang;
 mod learn;
 mod native;
 mod settings;
+mod storage;
 mod ui;
 mod update;
 mod windows;
@@ -33,6 +34,35 @@ unsafe extern "C" {
 
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Drop the timer entirely while recording is disabled or paused. Keep saves
+// independent so cancelling the timer doesn't interrupt an accepted copy.
+fn monitor_clipboard(cx: &mut gpui::App) {
+    thread_local! {
+        static TIMER: std::cell::RefCell<Option<gpui::Task<()>>> = const { std::cell::RefCell::new(None) };
+    }
+    let active = config::get().recording() && !native::UNSEEN.load(std::sync::atomic::Ordering::Relaxed);
+    let timer = active.then(|| cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let Some(change) = clipboard::poll() else { continue };
+            ui::clipboard_changed(Some(change));
+            if config::get().clipboard_save {
+                cx.spawn(async move |cx| {
+                    let failed = clipboard::disk_error();
+                    cx.background_executor().spawn(async { clipboard::flush() }).await;
+                    if failed != clipboard::disk_error() {
+                        let _ = cx.update(|cx| {
+                            settings::redraw(cx);
+                            ui::redraw(cx);
+                        });
+                    }
+                }).detach();
+            }
+        }
+    }));
+    TIMER.with_borrow_mut(|current| *current = timer);
 }
 
 fn main() {
@@ -135,6 +165,10 @@ fn main() {
     let app = gpui::Application::new();
     app.on_reopen(|cx| native::later(cx, ui::show));
     app.run(move |cx| {
+        cx.on_app_quit(|_| {
+            clipboard::flush();
+            std::future::ready(())
+        }).detach();
         ui::theme();
         let Some(launcher) = ui::init(cx, index) else { return cx.quit() };
         // Wait for the run loop before making reentrant AppKit calls.
@@ -176,8 +210,8 @@ fn main() {
                     files::warm();
                 }
             });
-            std::thread::spawn(update::watch);
             let _ = cx.update(|cx| {
+                monitor_clipboard(cx);
                 // Index::load already probed for disk access when file search is on.
                 let asked = config::get().asked;
                 let ask = !asked && access::missing();
@@ -194,12 +228,13 @@ fn main() {
                     settings::note(cx, t("hotkey.unavailable"));
                 }
             });
+            if !update::enabled() {
+                return;
+            }
             let mut told = update::changes();
+            std::thread::spawn(update::watch);
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                if config::get().clipboard && clipboard::poll() {
-                    ui::clipboard_changed();
-                }
                 if told != update::changes() {
                     told = update::changes();
                     ui::update_changed(cx);

@@ -4,7 +4,6 @@ use crate::config;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -188,10 +187,7 @@ impl Learned {
 
     fn save(&self) {
         let Some(file) = &self.file else { return };
-        let tmp = file.with_extension("tmp");
-        let _ = file.parent().map(fs::create_dir_all);
-        let written = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut tmp| tmp.write_all(self.text().as_bytes()));
-        if written.is_ok() && fs::rename(tmp, file).is_ok() {
+        if crate::storage::replace(file, |out| out.write_all(self.text().as_bytes())).is_ok() {
             let _ = fs::remove_file(old_file());
         }
     }
@@ -211,7 +207,7 @@ fn old_file() -> PathBuf {
 }
 
 pub fn forget() {
-    let _ = (fs::remove_file(file()), fs::remove_file(old_file()));
+    let _ = (crate::storage::remove(&file()), fs::remove_file(old_file()));
 }
 
 #[cfg(test)]

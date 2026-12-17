@@ -76,9 +76,15 @@ impl Keyboard {
         true
     }
 
-    fn command(&self, character: char) {
-        if let Some((text, code, _)) = self.0.iter().find(|key| !key.2 && key.0 == character.to_string()) {
-            ui::press(text, *code, NSEventModifierFlags::Command);
+    fn command(&self, character: char, shift: bool) {
+        let mut flags = NSEventModifierFlags::Command;
+        if shift {
+            flags |= NSEventModifierFlags::Shift;
+        }
+        if character == '⌫' {
+            ui::press("\u{7f}", 51, flags);
+        } else if let Some((text, code, _)) = self.0.iter().find(|key| !key.2 && key.0 == character.to_string()) {
+            ui::press(text, *code, flags);
         }
     }
 }
@@ -186,7 +192,10 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
         let (keyboard, mut keys) = (Keyboard::new(), clipboard.unwrap_or(subject).chars());
         while let Some(key) = keys.next() {
             match key {
-                '⌘' => keyboard.command(keys.next().unwrap_or_default()),
+                '⌘' => {
+                    let key = keys.next().unwrap_or_default();
+                    keyboard.command(if key == '⇧' { keys.next().unwrap_or_default() } else { key }, key == '⇧');
+                }
                 '…' => {
                     ui::flush();
                     wait.timer(Duration::from_millis(900)).await;

@@ -1,6 +1,8 @@
 use crate::hotkey::{CLIPBOARD, LAUNCHER, SLOTS, WINDOWS};
 use crate::windows::CONTROLS;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
 #[derive(Clone)]
@@ -14,11 +16,19 @@ pub struct Config {
     pub compact: bool,
     pub files: bool,
     pub clipboard: bool,
+    pub clipboard_save: bool,
+    pub clipboard_paused: bool,
     pub asked: bool,
     pub drag: bool,
     pub position: (f64, f64), // top center as fractions from the screen's bottom left
     pub windows: bool,
     pub updates: u8,
+}
+
+impl Config {
+    pub fn recording(&self) -> bool {
+        self.clipboard && !self.clipboard_paused
+    }
 }
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
@@ -33,7 +43,9 @@ const DEFAULT: Config = Config {
     menu_icon: true,
     compact: true,
     files: true,
-    clipboard: true,
+    clipboard: false,
+    clipboard_save: false,
+    clipboard_paused: false,
     asked: false,
     drag: true,
     position: PLACE,
@@ -43,6 +55,7 @@ const DEFAULT: Config = Config {
 
 static CONFIG: RwLock<Config> = RwLock::new(DEFAULT);
 static TEST_INSTANCE: OnceLock<bool> = OnceLock::new();
+static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn test_instance() -> bool {
     TEST_INSTANCE.get().copied().unwrap_or(false)
@@ -73,9 +86,9 @@ pub fn load(test: bool) {
 
 fn parse(settings: &str, test: bool) -> Config {
     let mut config = DEFAULT;
+    let mut save_clips = None;
     config.hotkeys[LAUNCHER] = "alt+space".into();
     if test {
-        config.clipboard = false;
         config.windows = false;
         config.asked = true;
     } else {
@@ -98,6 +111,8 @@ fn parse(settings: &str, test: bool) -> Config {
             "compact" => config.compact = on,
             "files" => config.files = on,
             "clipboard" => config.clipboard = on,
+            "clipboard_save" => save_clips = Some(on),
+            "clipboard_paused" => config.clipboard_paused = on,
             "clipboard_hotkey" => config.hotkeys[CLIPBOARD] = value.into(),
             "asked_disk" => config.asked = on,
             "drag" => config.drag = on,
@@ -114,6 +129,10 @@ fn parse(settings: &str, test: bool) -> Config {
             }
         }
     }
+    // Older versions always wrote the history when it was enabled. Respect
+    // existing installations without opting a new installation into capture.
+    config.clipboard_save = config.clipboard && save_clips.unwrap_or(true);
+    config.clipboard_paused &= config.clipboard;
     config
 }
 
@@ -123,10 +142,19 @@ pub fn adjust(change: impl FnOnce(&mut Config)) {
 
 pub fn update(change: impl FnOnce(&mut Config)) {
     adjust(change);
-    let config = get().clone();
+    let text = serialize(&get());
+    let result = crate::storage::replace(&dir().join("settings"), |out| out.write_all(text.as_bytes()));
+    SAVE_FAILED.store(result.is_err(), Ordering::Relaxed);
+}
+
+pub fn save_failed() -> bool {
+    SAVE_FAILED.load(Ordering::Relaxed)
+}
+
+fn serialize(config: &Config) -> String {
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkeys[LAUNCHER],
         THEMES[config.theme.min(2) as usize],
         config.language,
@@ -136,6 +164,8 @@ pub fn update(change: impl FnOnce(&mut Config)) {
         yes_no(config.compact),
         yes_no(config.files),
         yes_no(config.clipboard),
+        yes_no(config.clipboard_save),
+        yes_no(config.clipboard_paused),
         config.hotkeys[CLIPBOARD],
         yes_no(config.asked),
         yes_no(config.drag),
@@ -147,20 +177,29 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     for (control, hotkey) in CONTROLS.iter().zip(&config.hotkeys[WINDOWS..]) {
         text.push_str(&format!("window_{} = {hotkey}\n", control.id));
     }
-    // A partial settings file could silently re-enable clipboard history.
-    let dir = dir();
-    let (file, tmp) = (dir.join("settings"), dir.join("settings.tmp"));
-    let _ = std::fs::create_dir_all(dir);
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, file);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_is_opt_in_and_preserves_legacy_choices() {
+        for (settings, expected) in [
+            ("", (false, false, false)),
+            ("clipboard = no\nclipboard_save = yes\nclipboard_paused = yes", (false, false, false)),
+            ("clipboard = yes", (true, true, false)),
+            ("clipboard = yes\nclipboard_save = no\nclipboard_paused = yes", (true, false, true)),
+            ("clipboard_save = yes\nclipboard = yes", (true, true, false)),
+            ("clipboard = yes\nclipboard_save = invalid", (true, false, false)),
+        ] {
+            let config = parse(settings, false);
+            for value in [&config, &parse(&serialize(&config), false)] {
+                assert_eq!((value.clipboard, value.clipboard_save, value.clipboard_paused), expected);
+            }
+        }
+    }
 
     #[test]
     fn test_instance_keeps_option_space_and_leaves_other_shortcuts_free() {
