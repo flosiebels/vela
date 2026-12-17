@@ -43,6 +43,7 @@ pub enum Setting {
     Login,
     Commands,
     History,
+    RememberQueries,
     Drag,
     Windows,
 }
@@ -479,6 +480,13 @@ impl Index {
         &self.learned.queries
     }
 
+    pub fn remember_queries(&mut self, on: bool) {
+        self.learned.remember(on);
+        if !on {
+            self.picks.clear();
+        }
+    }
+
     // Only the directory snapshot crosses threads. Search can keep using this index.
     pub fn check_for_changes(&self) -> impl FnOnce() -> Option<Index> + Send + use<> {
         let dirs = self.dirs.clone();
@@ -554,8 +562,10 @@ impl Index {
         if self.learned.off {
             return;
         }
-        let (entry, needle) = (&self.entries[i], normalized(query));
-        self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), query, &String::from_utf8_lossy(&needle));
+        let entry = &self.entries[i];
+        let typed = if self.learned.remember_queries { query } else { "" };
+        let needle = normalized(typed);
+        self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), typed, &String::from_utf8_lossy(&needle));
         self.tune();
     }
 
@@ -581,7 +591,9 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index::with(["Safari", "Slack", "Spotify", "System Settings", "Mail", "Notes"].map(app).into())
+        let mut index = Index::with(["Safari", "Slack", "Spotify", "System Settings", "Mail", "Notes"].map(app).into());
+        index.learned.remember(true);
+        index
     }
 
     fn first<'a>(index: &'a Index, query: &str) -> Option<&'a str> {
@@ -592,6 +604,26 @@ mod tests {
 
     fn named(index: &Index, name: &str) -> usize {
         index.entries.iter().position(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn ranking_and_recall_are_separate() {
+        let mut index = Index::with(vec![app("Mail"), app("Notes")]);
+        let notes = named(&index, "Notes");
+        index.used(notes, "journal");
+        assert_eq!(first(&index, ""), Some("Notes"));
+        assert!(index.searched().is_empty());
+        assert_eq!(first(&index, "journal"), None);
+
+        index.remember_queries(true);
+        index.used(notes, "journal");
+        assert_eq!(first(&index, "journal"), Some("Notes"));
+        assert_eq!(index.searched(), ["journal"]);
+        index.remember_queries(false);
+        index.remember_queries(true);
+        assert_eq!(first(&index, "journal"), None);
+        assert!(index.searched().is_empty());
+        assert_eq!(first(&index, ""), Some("Notes"));
     }
 
     #[test]
@@ -636,6 +668,7 @@ mod tests {
     #[test]
     fn disabled_file_search_excludes_learned_files_and_shortcuts() {
         let mut learned = Learned::default();
+        learned.remember(true);
         learned.note("Cargo.toml", true, "shortcut", "shortcut");
         let mut entries = vec![app("Mail")];
         Index::add_files(&mut entries, &learned, false);

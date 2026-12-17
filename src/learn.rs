@@ -1,10 +1,11 @@
 //! Heat is the log2 of usage at a fixed epoch. Counts fade with time and new selections.
 
-use crate::config;
+use crate::{config, storage};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HALF_LIFE: f64 = 30.0 * 86_400.0;
@@ -13,6 +14,7 @@ const PICKS: usize = 2000;
 const FILES: usize = 300;
 const QUERIES: usize = 30;
 const LONGEST: usize = 40;
+static DISK_ERROR: AtomicBool = AtomicBool::new(false);
 
 // Half-lives since the start of 2026.
 pub fn now() -> f64 {
@@ -76,6 +78,7 @@ fn history_id(id: &str) -> &str {
 pub struct Learned {
     file: Option<PathBuf>,
     pub off: bool,
+    pub remember_queries: bool,
     pub used: HashMap<String, f64>,
     pub files: HashMap<String, f64>,
     pub kinds: HashMap<String, f64>,
@@ -85,31 +88,53 @@ pub struct Learned {
 
 impl Learned {
     pub fn load() -> Learned {
-        if !config::get().history {
-            return Learned { off: true, ..Learned::default() };
-        }
-        let mut learned = match fs::read_to_string(file()) {
-            Ok(text) => Learned::parse(&text),
-            Err(_) => {
-                // Migrate legacy launch counts.
-                let (mut learned, now) = (Learned::default(), now());
-                let old = fs::read_to_string(old_file()).unwrap_or_default();
+        let remember = {
+            let config = config::get();
+            if !config.history {
+                return Learned { off: true, ..Learned::default() };
+            }
+            config.remember_queries
+        };
+        Self::read(file(), remember).unwrap_or_else(|_| {
+            // Avoid overwriting a history file we couldn't read.
+            DISK_ERROR.store(true, Ordering::Relaxed);
+            Learned { off: true, ..Learned::default() }
+        })
+    }
+
+    fn read(path: PathBuf, remember: bool) -> io::Result<Learned> {
+        let mut learned = match fs::read_to_string(&path) {
+            Ok(text) => Learned::parse(&text, remember),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Migrate legacy launch counts only if the newer file is absent.
+                let mut learned = Learned { remember_queries: remember, ..Learned::default() };
+                let now = now();
+                let old = match fs::read_to_string(path.with_file_name("usage.tsv")) {
+                    Ok(text) => text,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+                    Err(error) => return Err(error),
+                };
                 for (count, id) in old.lines().filter_map(|line| line.split_once('\t')) {
-                    if let Ok(count) = count.parse::<f64>() {
+                    if let Ok(count) = count.parse::<f64>() && count.is_finite() {
                         learned.used.insert(history_id(id).to_string(), now + count.clamp(1.0, 30.0).log2());
                     }
                 }
                 learned
             }
+            Err(error) => return Err(error),
         };
-        learned.file = Some(file());
-        learned
+        learned.file = Some(path);
+        Ok(learned)
     }
 
-    fn parse(text: &str) -> Learned {
+    fn parse(text: &str, remember: bool) -> Learned {
         // Bound corrupt heat values before converting them to usage counts.
-        let (mut learned, most) = (Learned::default(), now() + 30.0);
+        let mut learned = Learned { remember_queries: remember, ..Learned::default() };
+        let most = now() + 30.0;
         for line in text.lines() {
+            if !remember && (line.starts_with("pick\t") || line.starts_with("query\t")) {
+                continue;
+            }
             let fields: Vec<&str> = line.split('\t').collect();
             let heat = fields.get(1).and_then(|heat| heat.parse::<f64>().ok()).filter(|heat| heat.is_finite()).map(|heat| heat.min(most));
             match (fields.as_slice(), heat) {
@@ -129,8 +154,10 @@ impl Learned {
         for (kind, heats) in [("use", &self.used), ("file", &self.files), ("kind", &self.kinds)] {
             heats.iter().for_each(|(id, heat)| text += &format!("{kind}\t{heat:.4}\t{id}\n"));
         }
-        self.picks.iter().for_each(|(query, id, heat)| text += &format!("pick\t{heat:.4}\t{query}\t{id}\n"));
-        self.queries.iter().for_each(|query| text += &format!("query\t{query}\n"));
+        if self.remember_queries {
+            self.picks.iter().for_each(|(query, id, heat)| text += &format!("pick\t{heat:.4}\t{query}\t{id}\n"));
+            self.queries.iter().for_each(|query| text += &format!("query\t{query}\n"));
+        }
         text
     }
 
@@ -167,7 +194,7 @@ impl Learned {
             coldest.map(|path| self.files.remove(&path));
         }
         let typed = typed.trim();
-        if !query.is_empty() && query.len() <= LONGEST && !odd(typed) {
+        if self.remember_queries && !query.is_empty() && query.len() <= LONGEST && !odd(typed) {
             match self.picks.iter_mut().find(|pick| pick.0 == query && pick.1 == id) {
                 Some(pick) => pick.2 = add(pick.2, now),
                 None => self.picks.push((query.to_string(), id.to_string(), now)),
@@ -176,7 +203,8 @@ impl Learned {
                 self.picks.sort_by(|a, b| b.2.total_cmp(&a.2));
                 self.picks.truncate(PICKS * 9 / 10);
             }
-            self.queries.retain(|query| query.to_lowercase() != typed.to_lowercase());
+            let lower = typed.to_lowercase();
+            self.queries.retain(|query| query.to_lowercase() != lower);
             self.queries.push(typed.to_string());
             if self.queries.len() > QUERIES {
                 self.queries.remove(0);
@@ -185,11 +213,21 @@ impl Learned {
         self.save();
     }
 
+    pub fn remember(&mut self, on: bool) {
+        self.remember_queries = on;
+        if !on {
+            // Both the literal text and the normalized shortcuts can reveal a search.
+            self.queries.clear();
+            self.picks.clear();
+            self.save();
+        }
+    }
+
     fn save(&self) {
         let Some(file) = &self.file else { return };
-        if crate::storage::replace(file, |out| out.write_all(self.text().as_bytes())).is_ok() {
-            let _ = fs::remove_file(old_file());
-        }
+        let result = storage::replace(file, |out| out.write_all(self.text().as_bytes()))
+            .and_then(|_| storage::unlink(&file.with_file_name("usage.tsv")));
+        DISK_ERROR.store(result.is_err(), Ordering::Relaxed);
     }
 }
 
@@ -202,17 +240,44 @@ fn file() -> PathBuf {
     config::dir().join("learned")
 }
 
-fn old_file() -> PathBuf {
-    config::dir().join("usage.tsv")
+pub fn disk_error() -> bool {
+    DISK_ERROR.load(Ordering::Relaxed)
 }
 
 pub fn forget() {
-    let _ = (crate::storage::remove(&file()), fs::remove_file(old_file()));
+    let result = storage::remove(&file()).and(storage::unlink(&config::dir().join("usage.tsv")));
+    DISK_ERROR.store(result.is_err(), Ordering::Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forgetting_search_text_removes_literal_and_normalized_forms_from_disk() {
+        let dir = std::env::temp_dir().join(format!("vela-recall-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("learned");
+        let mut learned = Learned::read(path.clone(), true).unwrap();
+        learned.note("Notes", false, "Café", "cafe");
+        learned.note("agenda.pdf", true, "Workshop", "workshop");
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(before.contains("query\tCafé") && before.contains("\tcafe\t"));
+        let filtered = Learned::read(path.clone(), false).unwrap();
+        assert!(filtered.picks.is_empty() && filtered.queries.is_empty());
+
+        learned.remember(false);
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.lines().all(|line| matches!(line.split('\t').next(), Some("use" | "file" | "kind"))));
+        assert!(!path.with_extension("tmp").exists());
+        learned.note("Notes", false, "Draft", "draft");
+        let restored = Learned::read(path.clone(), true).unwrap();
+        assert!(restored.picks.is_empty() && restored.queries.is_empty());
+        assert!(restored.used.contains_key("Notes"));
+        assert!(restored.files.contains_key("agenda.pdf") && restored.kinds.contains_key("pdf"));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn fading() {
@@ -229,7 +294,7 @@ mod tests {
     #[test]
     fn new_choices_can_overtake_a_long_history() {
         let now = now();
-        let mut learned = Learned::default();
+        let mut learned = Learned { remember_queries: true, ..Learned::default() };
         learned.used.insert("Editor".into(), now + 90f64.log2());
         let file = "/notes.txt";
         learned.files.insert(file.into(), now + 10f64.log2());
@@ -239,7 +304,7 @@ mod tests {
         learned.note(file, true, "notes", "notes");
         assert!(learned.used["Editor"] > learned.files[file]);
         for _ in 1..20 {
-            learned = Learned::parse(&learned.text());
+            learned = Learned::parse(&learned.text(), true);
             learned.note(file, true, "notes", "notes");
         }
         assert!(learned.files[file] > learned.used["Editor"]);
@@ -251,8 +316,8 @@ mod tests {
 
     #[test]
     fn old_command_history_uses_stable_keys() {
-        let history = Learned::parse("use\t1.0\tSleep\npick\t1.0\tsl\tSleep\nuse\t2.0\t/Applications/Sleep.app\n");
-        let saved = Learned::parse(&history.text());
+        let history = Learned::parse("use\t1.0\tSleep\npick\t1.0\tsl\tSleep\nuse\t2.0\t/Applications/Sleep.app\n", true);
+        let saved = Learned::parse(&history.text(), true);
         assert_eq!(saved.used["command.system.sleep"], 1.0);
         assert_eq!(saved.picks[0].1, "command.system.sleep");
         assert_eq!(saved.used["/Applications/Sleep.app"], 2.0);
@@ -260,7 +325,7 @@ mod tests {
 
     #[test]
     fn remembering() {
-        let mut learned = Learned::default();
+        let mut learned = Learned { remember_queries: true, ..Learned::default() };
         learned.note("/Applications/Safari.app", false, " Saf ", "saf");
         learned.note("/Applications/Safari.app", false, "saf", "saf");
         learned.note("/Users/me/Notes 12.txt", true, "12", "12");
@@ -272,11 +337,11 @@ mod tests {
         assert_eq!(learned.queries, ["saf", "12"]);
         assert!(worth(learned.picks[0].2, now()) > 1.9);
 
-        let read = Learned::parse(&learned.text());
+        let read = Learned::parse(&learned.text(), true);
         assert_eq!((read.used.len(), read.files.len(), read.picks.len(), read.kinds.len()), (2, 1, 2, 1));
         assert_eq!(read.queries, ["saf", "12"]);
         assert_eq!(read.picks[1].1, "/Users/me/Notes 12.txt");
-        assert!(Learned::parse("use\tx\tSleep\npick\t1.0\tonly\nnonsense\n").used.is_empty());
+        assert!(Learned::parse("use\tx\tSleep\npick\t1.0\tonly\nnonsense\n", true).used.is_empty());
 
         let mut off = Learned { off: true, ..Learned::default() };
         off.note("Sleep", false, "sl", "sl");

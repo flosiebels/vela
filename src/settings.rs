@@ -154,6 +154,7 @@ pub fn state(setting: Setting) -> bool {
         Setting::MenuIcon => config.menu_icon,
         Setting::Commands => config.commands,
         Setting::History => config.history,
+        Setting::RememberQueries => config.remember_queries,
         Setting::Drag => config.drag,
         Setting::Windows => config.windows,
         Setting::Login => LOGIN.load(Ordering::Relaxed) == 2,
@@ -188,6 +189,7 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
         Setting::MenuIcon => config::update(|config| config.menu_icon = on),
         Setting::Commands => config::update(|config| config.commands = on),
         Setting::History => config::update(|config| config.history = on),
+        Setting::RememberQueries => config::update(|config| config.remember_queries = on),
         Setting::Drag => config::update(|config| config.drag = on),
         Setting::Clipboard => {
             config::update(|config| {
@@ -644,15 +646,21 @@ impl Settings {
             }))
     }
 
-    fn search(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+    fn search(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let forget = self.button("forget", t("settings.search.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
             learn::forget();
             ui::reconfigure(Setting::History, cx);
+            cx.notify();
         }));
         let commands = format!("{}, {}, {} …", t("command.system.sleep"), t("command.system.restart"), t("command.system.empty_trash"));
         let results = vec![row(t("settings.search.files"), self.switch("files", Setting::Files, cx)), detailed(t("settings.search.system_commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];
-        let learn = t("settings.search.learn.description");
-        page().child(card(results, colors)).child(card(vec![detailed(t("settings.search.learn.title"), learn, self.switch("history", Setting::History, cx), colors)], colors)).child(forget)
+        let detail = if config.history { t("settings.search.learn.description") } else { t("settings.search.learn.paused") };
+        let mut history = vec![detailed(t("settings.search.learn.title"), detail, self.switch("history", Setting::History, cx), colors)];
+        if config.history {
+            history.push(detailed(t("settings.search.queries.title"), t("settings.search.queries.description"), self.switch("remember queries", Setting::RememberQueries, cx), colors));
+        }
+        page().child(card(results, colors)).child(card(history, colors)).child(forget)
+            .when(learn::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.history.disk_error"))))
     }
 
     fn clipboard(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -682,7 +690,7 @@ impl Settings {
         }
         page
             .when(config.clipboard_paused, |page| page.child(div().text_size(px(13.0)).text_color(colors.secondary).child(t("launcher.clipboard.paused"))))
-            .when(clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.clipboard.disk_error"))))
+            .when(clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.history.disk_error"))))
     }
 
     fn windows(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -734,8 +742,10 @@ impl Settings {
         });
         let storage = if config.clipboard_save { t("settings.clipboard.save.description") } else { t("settings.clipboard.memory.description") };
         let recording = if !config.clipboard { t("state.off") } else if config.clipboard_paused { t("state.paused") } else { t("settings.privacy.read.clipboard.description") };
+        let learning = if config.history { t("settings.privacy.search_history.description") } else { t("settings.search.learn.paused") };
         let stored = vec![
-            detailed(t("settings.privacy.search_history.title"), t("settings.privacy.search_history.description"), on(config.history), colors),
+            detailed(t("settings.privacy.search_history.title"), learning, on(config.history), colors),
+            row(t("settings.search.queries.title"), on(config.history && config.remember_queries)),
             if config.clipboard {
                 detailed(t("settings.clipboard.history.title"), storage, on(true), colors)
             } else {
@@ -829,7 +839,7 @@ impl Render for Settings {
         let page = match self.tab {
             Tab::General => self.general(&config, &colors, cx),
             Tab::Appearance => self.appearance(&config, &colors, cx),
-            Tab::Search => self.search(&colors, cx),
+            Tab::Search => self.search(&config, &colors, cx),
             Tab::Clipboard => self.clipboard(&config, &colors, cx),
             Tab::Windows => self.windows(&config, &colors, cx),
             Tab::Privacy => self.privacy(&config, &colors),

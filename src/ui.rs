@@ -351,6 +351,12 @@ impl Launcher {
 
     fn reconfigure(&mut self, setting: Setting, cx: &mut Context<Self>) {
         self.reindex = None;
+        self.recalled = 0;
+        if setting == Setting::RememberQueries {
+            let remember = config::get().remember_queries;
+            self.index.remember_queries(remember);
+            return self.refresh(cx);
+        }
         // A preference can insert or remove entries. Match icons by stable ID
         // instead of reusing their old positions or rasterizing them again.
         let mut cached: HashMap<_, _> = self.index.entries.iter().zip(self.icons.drain(..))
@@ -359,7 +365,6 @@ impl Launcher {
         self.icons.extend(self.index.entries.iter().map(|entry| cached.remove(entry.id())));
         self.stale.extend(cached.into_values());
         self.render_icons(cx);
-        self.recalled = 0;
         if self.mode == Mode::Clipboard && !config::get().clipboard {
             self.reset(cx);
         } else {
@@ -1299,7 +1304,7 @@ impl Launcher {
             .text_color(colors.secondary);
         if self.mode == Mode::Clipboard {
             if clipboard::disk_error() || config::save_failed() {
-                let warning = if clipboard::disk_error() { t("settings.clipboard.disk_error") } else { t("settings.save_failed") };
+                let warning = if clipboard::disk_error() { t("settings.history.disk_error") } else { t("settings.save_failed") };
                 return bar.child(button("clipboard warning").text_color(colors.warning).child(warning)
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))));
             }
@@ -1566,6 +1571,9 @@ pub fn reload(cx: &mut App) {
 pub fn reconfigure(setting: Setting, cx: &mut App) {
     later(cx, move || {
         update(|this, _, cx| this.reconfigure(setting, cx));
+        if matches!(setting, Setting::History | Setting::RememberQueries) {
+            with_app(settings::redraw);
+        }
         settle();
     });
 }
@@ -1892,6 +1900,7 @@ mod tests {
     #[test]
     fn learned_matches_appear_once_in_the_right_group() {
         let mut index = Index::default();
+        index.remember_queries(true);
         for path in ["/test/PalCase", "/test/PalCase.pdf"] {
             index.opened(path, "palcase folder");
         }

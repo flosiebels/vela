@@ -51,7 +51,13 @@ nm -u target/release/vela | grep -E '_socket$|_connect$|_getaddrinfo|CFNetwork|N
 
 Vela keeps its settings, learned selections and any saved clipboard history in `~/Library/Application Support/Vela`. These files are plain text. New writes use owner-only permissions. A downloaded update waits in the same folder. Settings → Privacy shows which features are active and opens the folder in Finder.
 
-Turning off file search also hides learned files and their shortcuts. You can turn it back on without losing your rankings. Use **Clear history** in Settings → Search to remove learned selections and previous searches.
+### Search history
+
+On a new installation, **Learn from what I open** ranks results using your selections. Vela stores identifiers for apps, commands and settings panes, along with file paths and extensions. **Remember search text** starts off. Existing installations keep their previous search behavior.
+
+In Settings → Search, turn on **Remember search text** to learn shortcuts from your searches and recall up to 30 previous searches with ↑ in the empty launcher. Vela records a search only when you open a result that contributes to ranking. Turning this option off removes both the saved searches and the shortcuts learned from them. Your rankings stay intact.
+
+Turning off learning pauses it and hides earlier choices. Turning off file search hides learned files and their shortcuts. Use **Clear history** in Settings → Search to delete all saved selections and search text.
 
 ### Clipboard history
 

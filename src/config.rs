@@ -11,6 +11,7 @@ pub struct Config {
     pub theme: u8,
     pub language: String,
     pub history: bool,
+    pub remember_queries: bool,
     pub commands: bool,
     pub menu_icon: bool,
     pub compact: bool,
@@ -39,6 +40,7 @@ const DEFAULT: Config = Config {
     theme: 0,
     language: String::new(),
     history: true,
+    remember_queries: false,
     commands: true,
     menu_icon: true,
     compact: true,
@@ -86,6 +88,7 @@ pub fn load(test: bool) {
 
 fn parse(settings: &str, test: bool) -> Config {
     let mut config = DEFAULT;
+    let (mut legacy_history, mut remember_queries) = (false, None);
     let mut save_clips = None;
     config.hotkeys[LAUNCHER] = "alt+space".into();
     if test {
@@ -105,7 +108,11 @@ fn parse(settings: &str, test: bool) -> Config {
             "hotkey" if !test => config.hotkeys[LAUNCHER] = value.into(),
             "theme" => config.theme = THEMES.iter().position(|theme| *theme == value).unwrap_or(0) as u8,
             "language" => config.language = value.into(),
-            "history" => config.history = on,
+            "history" => {
+                config.history = on;
+                legacy_history = matches!(value, "yes" | "no");
+            }
+            "remember_queries" => remember_queries = Some(on),
             "commands" => config.commands = on,
             "menu_icon" => config.menu_icon = on,
             "compact" => config.compact = on,
@@ -129,6 +136,9 @@ fn parse(settings: &str, test: bool) -> Config {
             }
         }
     }
+    // Older installations had one preference for both ranking and recall.
+    // Preserve that choice, including when learning is temporarily paused.
+    config.remember_queries = remember_queries.unwrap_or(legacy_history);
     // Older versions always wrote the history when it was enabled. Respect
     // existing installations without opting a new installation into capture.
     config.clipboard_save = config.clipboard && save_clips.unwrap_or(true);
@@ -154,11 +164,12 @@ pub fn save_failed() -> bool {
 fn serialize(config: &Config) -> String {
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkeys[LAUNCHER],
         THEMES[config.theme.min(2) as usize],
         config.language,
         yes_no(config.history),
+        yes_no(config.remember_queries),
         yes_no(config.commands),
         yes_no(config.menu_icon),
         yes_no(config.compact),
@@ -183,6 +194,23 @@ fn serialize(config: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_profiles_rank_without_recording_text_and_existing_profiles_keep_recall() {
+        for (settings, expected) in [
+            ("", (true, false)),
+            ("history = yes", (true, true)),
+            ("history = no", (false, true)),
+            ("history = no\nremember_queries = no", (false, false)),
+            ("remember_queries = no\nhistory = yes", (true, false)),
+            ("history = yes\nremember_queries = unknown", (true, false)),
+        ] {
+            let config = parse(settings, false);
+            for value in [&config, &parse(&serialize(&config), false)] {
+                assert_eq!((value.history, value.remember_queries), expected);
+            }
+        }
+    }
 
     #[test]
     fn clipboard_is_opt_in_and_preserves_legacy_choices() {
