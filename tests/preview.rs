@@ -91,6 +91,17 @@ fn preview_isolated_history_controls() {
     assert!(read("settings").contains("clipboard_save = no"));
     assert!(!preview.join("clipboard").exists());
     shot("privacy", "settings@84,301", "2");
+
+    // A read error must not be treated as a fresh profile or an empty list.
+    let damaged = b"invalid \xff";
+    fs::write(preview.join("settings"), settings).unwrap();
+    fs::write(preview.join("clipboard"), damaged).unwrap();
+    shot("history-error", "settings@84,224", "1");
+    assert_eq!(fs::read(preview.join("clipboard")).unwrap(), damaged);
+    fs::write(preview.join("settings"), damaged).unwrap();
+    shot("settings-error", "settings@84,224@646,132", "2");
+    assert_eq!(fs::read(preview.join("settings")).unwrap(), damaged);
+    assert_eq!(fs::read(preview.join("clipboard")).unwrap(), damaged);
     assert_eq!(fs::read_to_string(regular.join("clipboard")).unwrap(), clips);
     assert_eq!(fs::read_to_string(regular.join("learned")).unwrap(), learned);
     assert_eq!(fs::read_to_string(regular.join("settings")).unwrap(), settings);

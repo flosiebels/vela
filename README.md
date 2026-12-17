@@ -57,6 +57,8 @@ Window controls request Accessibility when you first use them. You can also revi
 
 Vela keeps its settings, learned selections and any saved clipboard history in `~/Library/Application Support/Vela`. These files are plain text. New writes use owner-only permissions. A downloaded update waits in the same folder. Settings → Privacy shows which features are active and opens the folder in Finder. [See an example of the Privacy page in a source build](docs/privacy.png).
 
+If Vela can’t read the settings file, it leaves the file alone and starts with learning, file search, clipboard history, window controls and automatic updates off. Preference changes last until you quit. If saved clipboard history can’t be read, new copies stay in memory. Back up or repair the affected file and restart Vela before clearing history or turning off saving.
+
 ### Search history
 
 On a new installation, **Learn from what I open** ranks results using your selections. Vela stores identifiers for apps, commands and settings panes, along with file paths and extensions. **Remember search text** starts off. Existing installations keep their previous search behavior.

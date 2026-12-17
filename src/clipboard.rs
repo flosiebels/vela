@@ -5,10 +5,10 @@ use objc2::{class, msg_send};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 use std::cell::RefCell;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 200;
@@ -149,6 +149,7 @@ struct State {
 // Track selection across the move without retaining an extra copy of any text.
 pub struct Change {
     previous: Option<usize>,
+    pub saved: bool,
 }
 
 impl Change {
@@ -187,7 +188,7 @@ impl State {
         clip.saved = save;
         self.clips.insert(0, clip);
         self.clips.truncate(KEEP);
-        Change { previous }
+        Change { previous, saved: save }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -210,33 +211,33 @@ fn file() -> std::path::PathBuf {
 }
 
 fn restore(path: &Path) -> io::Result<Vec<Clip>> {
-    // At most two bytes per escaped byte, plus timestamp and separators.
-    let limit = (KEEP * (2 * LONGEST + 22)) as u64;
-    let mut saved = String::new();
-    std::fs::File::open(path)?.take(limit + 1).read_to_string(&mut saved)?;
-    if saved.len() as u64 > limit {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
-    }
-    Ok(saved.lines().filter_map(|line| {
-        let (time, text) = line.split_once('\t')?;
-        let time = time.parse().ok()?;
-        let text = unescape(text);
-        if text.len() > LONGEST || text.trim().is_empty() {
-            return None;
+    // At most two bytes per escaped byte, plus timestamp and separators. A
+    // reusable line buffer avoids holding a second copy of the whole history.
+    const LIMIT: usize = 2 * LONGEST + 23;
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let (mut clips, mut line) = (Vec::new(), String::new());
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    loop {
+        line.clear();
+        let length = reader.by_ref().take((LIMIT + 1) as u64).read_line(&mut line)?;
+        if length == 0 {
+            return Ok(clips);
         }
-        Some(Clip { saved: true, ..Clip::new(text, time) })
-    }).take(KEEP).collect())
+        if length > LIMIT || clips.len() == KEEP {
+            return Err(invalid());
+        }
+        let (time, text) = line.trim_end_matches(['\n', '\r']).split_once('\t').ok_or_else(invalid)?;
+        let time = time.parse().map_err(|_| invalid())?;
+        let text = if text.contains('\\') { unescape(text) } else { text.to_owned() };
+        if text.len() > LONGEST || text.trim().is_empty() {
+            return Err(invalid());
+        }
+        clips.push(Clip { saved: true, ..Clip::new(text, time) });
+    }
 }
 
 pub fn load() {
-    let clips = if config::get().clipboard_save {
-        restore(&file()).unwrap_or_else(|error| {
-            WRITER.error.store(error.kind() != io::ErrorKind::NotFound, Ordering::Relaxed);
-            Vec::new()
-        })
-    } else {
-        Vec::new()
-    };
+    let clips = if config::get().clipboard_save { WRITER.load(&file()) } else { Vec::new() };
     STATE.with_borrow_mut(|state| state.clips = clips);
     skip_current();
 }
@@ -269,7 +270,7 @@ fn unescape(text: &str) -> String {
 // Share only the text of copies made while saving was on. Indexes and
 // in-memory-only entries never reach the writer.
 type Snapshot = Vec<(u64, Arc<str>)>;
-static WRITER: Writer = Writer { pending: Mutex::new(None), error: AtomicBool::new(false) };
+static WRITER: LazyLock<Writer> = LazyLock::new(Writer::default);
 
 fn save(path: &Path, snapshot: &[(u64, Arc<str>)]) -> io::Result<()> {
     if snapshot.is_empty() {
@@ -290,32 +291,58 @@ fn save(path: &Path, snapshot: &[(u64, Arc<str>)]) -> io::Result<()> {
 #[derive(Default)]
 struct Writer {
     pending: Mutex<Option<Snapshot>>,
+    writing: Mutex<()>,
+    unreadable: AtomicBool,
     error: AtomicBool,
 }
 
 impl Writer {
-    fn queue(&self, snapshot: Snapshot) {
-        *lock(&self.pending) = Some(snapshot);
+    fn load(&self, path: &Path) -> Vec<Clip> {
+        match restore(path) {
+            Ok(clips) => clips,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    // Don't overwrite a file we couldn't restore on the next copy.
+                    self.unreadable.store(true, Ordering::Relaxed);
+                }
+                Vec::new()
+            }
+        }
     }
 
-    // Hold the lock through the rename. A delayed save must never restore a
-    // deleted copy, or clear an error from a more recent operation.
+    fn queue(&self, snapshot: Snapshot) {
+        if !self.unreadable.load(Ordering::Relaxed) {
+            *lock(&self.pending) = Some(snapshot);
+        }
+    }
+
+    // Serialize writes and deletions through the rename, but release the
+    // queue before doing IO so accepting the next copy doesn't wait for disk.
     fn flush(&self, path: &Path) {
-        let mut pending = lock(&self.pending);
-        if let Some(snapshot) = pending.take() {
+        let _writing = lock(&self.writing);
+        let snapshot = lock(&self.pending).take();
+        if let Some(snapshot) = snapshot {
             self.error.store(save(path, &snapshot).is_err(), Ordering::Relaxed);
         }
     }
 
     fn discard(&self, path: &Path) {
-        let mut pending = lock(&self.pending);
-        *pending = None;
-        self.error.store(storage::remove(path).is_err(), Ordering::Relaxed);
+        let _writing = lock(&self.writing);
+        *lock(&self.pending) = None;
+        let failed = storage::remove(path).is_err();
+        if !failed {
+            self.unreadable.store(false, Ordering::Relaxed);
+        }
+        self.error.store(failed, Ordering::Relaxed);
     }
 }
 
+pub fn read_failed() -> bool {
+    WRITER.unreadable.load(Ordering::Relaxed)
+}
+
 pub fn disk_error() -> bool {
-    WRITER.error.load(Ordering::Relaxed)
+    read_failed() || WRITER.error.load(Ordering::Relaxed)
 }
 
 pub fn flush() {
@@ -375,8 +402,8 @@ pub fn poll() -> Option<Change> {
         if state.revision != revision {
             return None;
         }
-        let change = state.record(text, time, save);
-        if save {
+        let change = state.record(text, time, save && !read_failed());
+        if change.saved {
             WRITER.queue(state.snapshot());
         }
         Some(change)
@@ -613,6 +640,49 @@ mod tests {
         }
         assert_eq!(state.clips.len(), KEEP);
         assert_eq!(state.snapshot().last().unwrap().1.as_ref(), "0");
+    }
+
+    #[test]
+    fn unreadable_history_survives_new_copies_until_explicitly_cleared() {
+        let dir = std::env::temp_dir().join(format!("vela-read-clips-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("clipboard");
+        for damaged in [
+            vec![0xff],
+            b"1\tgood\nincomplete".to_vec(),
+            format!("1\t{}\n", "a".repeat(LONGEST + 1)).into_bytes(),
+            format!("2\t{}\n", "\\".repeat(2 * LONGEST + 30)).into_bytes(),
+            "1\titem\n".repeat(KEEP + 1).into_bytes(),
+        ] {
+            std::fs::write(&path, &damaged).unwrap();
+            let writer = Writer::default();
+            assert!(writer.load(&path).is_empty());
+            assert!(writer.unreadable.load(Ordering::Relaxed));
+            writer.queue(vec![(3, "new".into())]);
+            writer.flush(&path);
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            writer.discard(&path);
+            assert!(!writer.unreadable.load(Ordering::Relaxed));
+            assert!(!path.exists());
+        }
+        let writer = Writer::default();
+        assert!(writer.load(&path).is_empty());
+        let text = "\\".repeat(LONGEST);
+        writer.queue(vec![(u64::MAX, text.clone().into())]);
+        writer.flush(&path);
+        assert_eq!(writer.load(&path)[0].text.as_ref(), text);
+        writer.discard(&path);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn accepting_a_new_copy_does_not_wait_for_disk() {
+        let writer = Writer::default();
+        let writing = lock(&writer.writing);
+        writer.queue(vec![(1, "old".into())]);
+        writer.queue(vec![(2, "latest".into())]);
+        assert_eq!(lock(&writer.pending).take().unwrap(), [(2, "latest".into())]);
+        drop(writing);
     }
 
     #[test]

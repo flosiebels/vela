@@ -47,8 +47,9 @@ fn monitor_clipboard(cx: &mut gpui::App) {
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
             let Some(change) = clipboard::poll() else { continue };
+            let save = change.saved;
             ui::clipboard_changed(Some(change));
-            if config::get().clipboard_save {
+            if save {
                 cx.spawn(async move |cx| {
                     let failed = clipboard::disk_error();
                     cx.background_executor().spawn(async { clipboard::flush() }).await;

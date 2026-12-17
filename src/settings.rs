@@ -252,6 +252,14 @@ pub fn recording_action(paused: bool) -> &'static str {
     if paused { t("action.resume") } else { t("action.pause") }
 }
 
+pub fn settings_warning() -> &'static str {
+    if config::read_failed() { t("settings.read_failed") } else { t("settings.save_failed") }
+}
+
+pub fn history_warning() -> &'static str {
+    if clipboard::read_failed() { t("settings.clipboard.read_failed") } else { t("settings.history.disk_error") }
+}
+
 pub fn set_theme(theme: u8, cx: &mut App) {
     config::update(|config| config.theme = theme);
     later(cx, ui::theme);
@@ -655,7 +663,13 @@ impl Settings {
         let mut rows = vec![detailed(t("settings.clipboard.history.title"), t("settings.clipboard.history.description"), self.switch("clipboard", Setting::Clipboard, cx), colors)];
         if config.clipboard {
             rows.push(row(t("hotkey.title"), self.recorder(hotkey::CLIPBOARD, colors, cx)));
-            let detail = if config.clipboard_save { t("settings.clipboard.save.description") } else { t("settings.clipboard.memory.description") };
+            let detail = if clipboard::read_failed() {
+                history_warning()
+            } else if config.clipboard_save {
+                t("settings.clipboard.save.description")
+            } else {
+                t("settings.clipboard.memory.description")
+            };
             rows.push(detailed(t("settings.clipboard.save.title"), detail, self.switch("save clips", Setting::ClipboardSave, cx), colors));
             let needs_access = config.clipboard_paste && !access::allowed(access::KEYS);
             let detail = if needs_access { t("settings.clipboard.paste.description") } else { t("settings.clipboard.paste.behavior") };
@@ -685,7 +699,7 @@ impl Settings {
         }
         page
             .when(config.clipboard_paused, |page| page.child(div().text_size(px(13.0)).text_color(colors.secondary).child(t("launcher.clipboard.paused"))))
-            .when(clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.history.disk_error"))))
+            .when(clipboard::disk_error() && !(config.clipboard && clipboard::read_failed()), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(history_warning())))
     }
 
     fn windows(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -747,7 +761,7 @@ impl Settings {
         });
         let storage = if !config.clipboard {
             t("state.off")
-        } else if config.clipboard_save {
+        } else if config.clipboard_save && !clipboard::read_failed() {
             t("settings.privacy.clipboard.disk")
         } else {
             t("settings.privacy.clipboard.memory")
@@ -770,7 +784,7 @@ impl Settings {
             .children((!allowed.is_empty()).then(|| section(t("settings.privacy.permissions.title"), card(allowed, colors), colors)))
             .child(section(t("settings.privacy.sent.title"), card(sent, colors), colors))
             .child(section(t("settings.privacy.stored.title"), card(stored, colors), colors))
-            .when(learn::disk_error() || clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.history.disk_error"))))
+            .when(learn::disk_error() || clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(history_warning())))
             .child(section(t("settings.privacy.read.title"), card(read, colors), colors))
     }
 }
@@ -872,7 +886,7 @@ impl Render for Settings {
 
         let title = div().h(px(TOP)).flex_none().pl(px(MARGIN)).pt(px(12.0)).flex().items_center().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(self.tab.look().0);
         let content = div().pb(px(MARGIN)).px(px(MARGIN))
-            .when(config::save_failed(), |body| body.child(div().mb(px(12.0)).text_size(px(13.0)).text_color(colors.warning).child(t("settings.save_failed"))))
+            .when(config::save_failed(), |body| body.child(div().mb(px(12.0)).text_size(px(13.0)).text_color(colors.warning).child(settings_warning())))
             .child(page);
         let scrolling = div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(content);
         let (scroll, thumb) = (self.scroll.clone(), colors.primary.opacity(0.22));

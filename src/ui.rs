@@ -1326,7 +1326,7 @@ impl Launcher {
             .text_color(colors.secondary);
         if self.mode == Mode::Clipboard {
             if clipboard::disk_error() || config::save_failed() {
-                let warning = if clipboard::disk_error() { t("settings.history.disk_error") } else { t("settings.save_failed") };
+                let warning = if clipboard::disk_error() { settings::history_warning() } else { settings::settings_warning() };
                 return bar.child(button("clipboard warning").min_w_0().text_color(colors.warning).child(div().truncate().child(warning))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))));
             }

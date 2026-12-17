@@ -1,6 +1,6 @@
 use crate::hotkey::{CLIPBOARD, LAUNCHER, SLOTS, WINDOWS};
 use crate::windows::CONTROLS;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
@@ -74,6 +74,7 @@ impl Profile {
 
 static CONFIG: RwLock<Config> = RwLock::new(DEFAULT);
 static PROFILE: OnceLock<Profile> = OnceLock::new();
+static READ_FAILED: AtomicBool = AtomicBool::new(false);
 static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn test_instance() -> bool {
@@ -103,9 +104,19 @@ pub fn get() -> RwLockReadGuard<'static, Config> {
 
 pub fn load(profile: Profile) {
     PROFILE.set(profile).expect("instance already selected");
-    let settings = std::fs::read_to_string(dir().join("settings")).unwrap_or_default();
-    let config = parse(&settings, test_instance());
+    let (config, failed) = from_settings(std::fs::read_to_string(dir().join("settings")), test_instance());
+    READ_FAILED.store(failed, Ordering::Relaxed);
     adjust(|current| *current = config);
+}
+
+fn from_settings(settings: io::Result<String>, test: bool) -> (Config, bool) {
+    match settings {
+        Ok(text) => (parse(&text, test), false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (parse("", test), false),
+        // A read error must not turn learning, Spotlight, global window
+        // shortcuts or automatic network requests back on.
+        Err(_) => (Config { history: false, files: false, windows: false, updates: 0, ..parse("", test) }, true),
+    }
 }
 
 fn parse(settings: &str, test: bool) -> Config {
@@ -179,13 +190,21 @@ pub fn update(change: impl FnOnce(&mut Config)) {
 }
 
 pub fn save() {
+    // Keep an unreadable file intact even if the user moves the panel.
+    if read_failed() {
+        return;
+    }
     let text = serialize(&get());
     let result = crate::storage::replace(&dir().join("settings"), |out| out.write_all(text.as_bytes()));
     SAVE_FAILED.store(result.is_err(), Ordering::Relaxed);
 }
 
+pub fn read_failed() -> bool {
+    READ_FAILED.load(Ordering::Relaxed)
+}
+
 pub fn save_failed() -> bool {
-    SAVE_FAILED.load(Ordering::Relaxed)
+    read_failed() || SAVE_FAILED.load(Ordering::Relaxed)
 }
 
 fn serialize(config: &Config) -> String {
@@ -221,6 +240,20 @@ fn serialize(config: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_preferences_use_a_private_session_without_changing_new_install_defaults() {
+        for error in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData, io::ErrorKind::Other] {
+            let (config, failed) = from_settings(Err(error.into()), false);
+            assert!(failed);
+            assert!(!config.history && !config.remember_queries && !config.files && !config.windows);
+            assert!(!config.recording() && !config.clipboard_save && !config.clipboard_paste);
+            assert!(config.updates < crate::update::CHECK);
+        }
+        let (new, failed) = from_settings(Err(io::ErrorKind::NotFound.into()), false);
+        assert!(!failed);
+        assert_eq!(serialize(&new), serialize(&parse("", false)));
+    }
 
     #[test]
     fn new_profiles_rank_without_recording_text_and_existing_profiles_keep_recall() {
