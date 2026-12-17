@@ -2,7 +2,7 @@
 
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
-use crate::index::{Action, Hit, Index, Kind, Setting};
+use crate::index::{Action, Command, Hit, Index, Kind, Setting};
 use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
@@ -189,6 +189,30 @@ enum Row {
     Entry(usize),
     File(usize),
     Clip(usize),
+}
+
+enum IconSource {
+    App(String),
+    File(String),
+    Command(&'static Command),
+}
+
+impl IconSource {
+    fn render(&self) -> Option<Sprite> {
+        let side = ICON as f64;
+        match self {
+            Self::Command(command) if command.symbol.is_empty() => art::icon_sprite(side),
+            Self::Command(command) => art::tile(command.symbol, command.color, side),
+            Self::App(path) => art::file_icon(path, side),
+            Self::File(path) => {
+                let enabled = {
+                    let config = config::get();
+                    config.files && config.history
+                };
+                enabled.then(|| art::file_icon(path, side)).flatten()
+            }
+        }
+    }
 }
 
 // A learned file normally keeps its index rank. When it matches the requested
@@ -383,33 +407,35 @@ impl Launcher {
             if self.icons[i].is_some() {
                 return None;
             }
-            let path = match &entry.kind {
-                Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => path,
-                Kind::Command(_) => return None,
+            let source = match &entry.kind {
+                Kind::App(path) | Kind::Pane { path, .. } => IconSource::App(path.clone()),
+                Kind::File(path) => IconSource::File(path.clone()),
+                Kind::Command(command) => IconSource::Command(command),
             };
-            Some((entry.usage, i, path.clone(), matches!(entry.kind, Kind::File(_))))
+            Some((entry.usage, i, source))
         }).collect();
-        missing.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        missing.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| {
+            matches!(b.2, IconSource::Command(_)).cmp(&matches!(a.2, IconSource::Command(_)))
+        }));
         self.rendering = (!missing.is_empty()).then(|| cx.spawn(async move |this, cx| {
             let mut work = missing.into_iter();
             while work.len() > 0 {
                 let batch: Vec<_> = work.by_ref().take(16).collect();
                 let ready: Vec<_> = cx.background_executor().spawn(async move {
-                    batch.into_iter().filter_map(|(_, i, path, file)| {
-                        if file {
-                            let config = config::get();
-                            if !config.files || !config.history {
-                                return None;
-                            }
-                        }
-                        objc2::rc::autoreleasepool(|_| Some((i, art::file_icon(&path, ICON as f64)?)))
+                    batch.into_iter().filter_map(|(_, i, source)| {
+                        objc2::rc::autoreleasepool(|_| Some((i, source.render()?)))
                     }).collect()
                 }).await;
                 if this.update(cx, |this, cx| {
+                    // A batch outside the visible range needs no redraw.
+                    let first = (this.offset / ROW_H) as usize;
+                    let redraw = this.mode == Mode::Search && this.expanded() && (first..first + ROWS + 1).any(|row| {
+                        matches!(this.row(row), Some(Row::Entry(i)) if this.icons[i].is_none() && ready.iter().any(|(at, _)| *at == i))
+                    });
                     for (i, icon) in ready {
-                        this.icons[i] = Some(icon);
+                        this.icons[i].get_or_insert(icon);
                     }
-                    if this.mode == Mode::Search && this.expanded() {
+                    if redraw {
                         cx.notify();
                         later(cx, settle);
                     }
@@ -1209,7 +1235,7 @@ impl Launcher {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
                 if let (Kind::Command(command), None) = (&entry.kind, &self.icons[i]) {
-                    self.icons[i] = if command.symbol.is_empty() { art::icon_sprite(ICON as f64) } else { art::tile(command.symbol, command.color, ICON as f64) };
+                    self.icons[i] = IconSource::Command(command).render();
                 }
                 let detail: SharedString = match &entry.kind {
                     Kind::App(_) => t("launcher.result.application").into(),
