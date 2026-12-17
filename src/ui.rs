@@ -643,7 +643,7 @@ impl Launcher {
 
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
-        self.paste_target = if mode == Mode::Clipboard && config::get().clipboard_paste && !config::preview() {
+        self.paste_target = if mode == Mode::Clipboard && access::look_for_keys() {
             native::front_pid().filter(|pid| *pid != std::process::id() as i32)
         } else {
             None
@@ -796,8 +796,7 @@ impl Launcher {
                     // changed in the meantime, leave this as a copy only.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(80)).await;
-                        if config::get().clipboard_paste && access::allowed(access::KEYS)
-                            && !visible() && native::front_pid() == Some(target) && clipboard::unchanged(count)
+                        if !visible() && access::look_for_keys() && native::front_pid() == Some(target) && clipboard::unchanged(count)
                         {
                             access::paste();
                         }
@@ -1858,9 +1857,6 @@ pub fn hide() {
     }
     update(|this, _, cx| this.reset(cx));
     settle();
-    if !native::UNSEEN.load(Ordering::Relaxed) {
-        std::thread::spawn(settings::refresh);
-    }
 }
 
 pub fn flush() {

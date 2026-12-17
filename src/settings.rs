@@ -163,9 +163,8 @@ pub fn state(setting: Setting) -> bool {
 // 0 unavailable, 1 disabled, 2 enabled.
 static LOGIN: AtomicU8 = AtomicU8::new(0);
 
-pub fn refresh() {
+pub fn refresh_login() {
     LOGIN.store(login_item().map_or(0, |item| 1 + opens_at_login(&item) as u8), Ordering::Relaxed);
-    access::look_for_keys();
 }
 
 pub fn set(setting: Setting, on: bool, cx: &mut App) {
@@ -220,10 +219,10 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
             let _: Option<bool> = login_item().map(|item| unsafe {
                 if on { msg_send![&item, registerAndReturnError: std::ptr::null_mut::<*mut AnyObject>()] } else { msg_send![&item, unregisterAndReturnError: std::ptr::null_mut::<*mut AnyObject>()] }
             });
-            refresh();
+            refresh_login();
         }
     }
-    if matches!(setting, Setting::Clipboard | Setting::ClipboardPaste | Setting::Windows) {
+    if setting == Setting::ClipboardPaste && on {
         cx.spawn(async move |cx| {
             cx.background_executor().spawn(async { access::look_for_keys() }).await;
             let _ = cx.update(redraw);
@@ -474,8 +473,21 @@ impl Settings {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tab;
+        if config::preview() || !matches!(tab, Tab::General | Tab::Clipboard | Tab::Privacy) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async { refresh() }).await;
+            cx.background_executor().spawn(async move {
+                if tab == Tab::General {
+                    refresh_login();
+                } else {
+                    access::look_for_keys();
+                    if tab == Tab::Privacy && config::get().windows {
+                        access::look_for_windows();
+                    }
+                }
+            }).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();

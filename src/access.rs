@@ -42,14 +42,10 @@ fn record(permission: u8, granted: bool) -> bool {
     granted
 }
 
-pub fn look_for_keys() {
-    if crate::config::preview() {
-        return;
-    }
-    let wanted = wanted();
-    // SAFETY: both preflight calls take no arguments and show no prompt.
-    record(KEYS, wanted & KEYS != 0 && unsafe { CGPreflightPostEventAccess() });
-    record(WINDOWS, wanted & WINDOWS != 0 && unsafe { AXIsProcessTrusted() });
+pub fn look_for_keys() -> bool {
+    let paste = !crate::config::preview() && crate::config::get().clipboard_paste;
+    // SAFETY: preflight takes no arguments and shows no prompt.
+    record(KEYS, paste && unsafe { CGPreflightPostEventAccess() })
 }
 
 pub fn look_for_windows() -> bool {

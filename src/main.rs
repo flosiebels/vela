@@ -209,7 +209,7 @@ fn main() {
             ui::warm();
             settings::status_item();
             std::thread::spawn(|| {
-                settings::refresh();
+                settings::refresh_login();
                 if config::get().files {
                     files::warm();
                 }
