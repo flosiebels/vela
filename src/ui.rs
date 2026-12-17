@@ -529,7 +529,7 @@ impl Launcher {
         match self.mode {
             Mode::Search => {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
-                let query = (config::get().files && self.query.trim().len() >= 2).then(|| files::Query::new(&self.query));
+                let query = (!config::preview() && config::get().files && self.query.trim().len() >= 2).then(|| files::Query::new(&self.query));
                 self.good = if query.as_ref().is_some_and(files::Query::hinted) {
                     self.index.prioritize_exact_nonfiles(&self.query, &mut self.hits)
                 } else {
@@ -635,7 +635,7 @@ impl Launcher {
 
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
-        self.paste_target = if mode == Mode::Clipboard && config::get().clipboard_paste {
+        self.paste_target = if mode == Mode::Clipboard && config::get().clipboard_paste && !config::preview() {
             native::front_pid().filter(|pid| *pid != std::process::id() as i32)
         } else {
             None
@@ -772,7 +772,7 @@ impl Launcher {
     fn activate(&mut self, cx: &mut Context<Self>) {
         // A pending snapshot predates any usage learned by this activation.
         self.reindex = None;
-        let real = !native::UNSEEN.load(Ordering::Relaxed);
+        let real = !config::preview() && !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
         match self.row(self.sel) {
             Some(Row::Update) if real => return self.upgrade(cx),
@@ -842,12 +842,12 @@ impl Launcher {
                             self.news(cx);
                             return updating(cx, &[update::look, update::follow], false);
                         }
-                        Action::Shell(_) | Action::Update => {}
-                        Action::Window(at) => {
+                        Action::Window(at) if real => {
                             let at = *at;
                             later(cx, hide);
                             return later(cx, move || windows::act(at));
                         }
+                        Action::Shell(_) | Action::Update | Action::Window(_) => {}
                     },
                 }
             }
@@ -868,6 +868,9 @@ impl Launcher {
     }
 
     fn reveal(&mut self, cx: &mut Context<Self>) {
+        if config::preview() {
+            return;
+        }
         let Some(path) = self.path(self.sel) else { return };
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(path))]));
         later(cx, hide);
@@ -936,6 +939,7 @@ impl Launcher {
                     self.put(selected, "", cx);
                 }
             }
+            (true, "v") if config::preview() => {}
             (true, "v") => {
                 let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
                 self.put(selected, &text, cx);
@@ -1608,6 +1612,9 @@ fn update_status(state: &State) -> &'static str {
 }
 
 pub fn updating(cx: &mut App, steps: &'static [fn()], then: bool) {
+    if config::preview() {
+        return;
+    }
     cx.spawn(async move |cx| {
         for step in steps {
             cx.background_executor().spawn(async move { step() }).await;
@@ -1626,6 +1633,9 @@ pub fn update_changed(cx: &mut AsyncApp) {
 }
 
 pub fn install(cx: &mut App) {
+    if config::preview() {
+        return;
+    }
     if matches!(update::state(), State::Ready(_)) && update::install() {
         return cx.quit();
     }

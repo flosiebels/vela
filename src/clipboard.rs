@@ -199,7 +199,7 @@ pub fn load() {
 
 // Never import a copy made before history was enabled, cleared or resumed.
 pub fn skip_current() {
-    let recording = config::get().recording();
+    let recording = config::get().recording() && !config::preview();
     let count = recording.then(|| NSPasteboard::generalPasteboard().changeCount());
     STATE.with_borrow_mut(|state| state.skip(count));
 }
@@ -372,6 +372,9 @@ fn write_text(board: &NSPasteboard, text: &str) -> Option<isize> {
 }
 
 pub fn copy(text: &str) -> Option<isize> {
+    if config::preview() {
+        return None;
+    }
     write_text(&NSPasteboard::generalPasteboard(), text)
 }
 

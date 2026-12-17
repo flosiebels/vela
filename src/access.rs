@@ -43,6 +43,9 @@ fn record(permission: u8, granted: bool) -> bool {
 }
 
 pub fn look_for_keys() {
+    if crate::config::preview() {
+        return;
+    }
     let wanted = wanted();
     // SAFETY: both preflight calls take no arguments and show no prompt.
     record(KEYS, wanted & KEYS != 0 && unsafe { CGPreflightPostEventAccess() });
@@ -67,6 +70,9 @@ fn protected(path: &Path, home: &Path) -> bool {
 
 // Request window access first. It usually covers key posting too.
 pub fn request_accessibility() {
+    if crate::config::preview() {
+        return;
+    }
     let wanted = wanted();
     if wanted & WINDOWS != 0 && !look_for_windows() {
         ask_for_windows();
@@ -87,7 +93,9 @@ pub fn ask_for_windows() {
 }
 
 pub fn disk_settings() {
-    open_settings("Privacy_AllFiles");
+    if !crate::config::preview() {
+        open_settings("Privacy_AllFiles");
+    }
 }
 
 fn open_settings(page: &str) {

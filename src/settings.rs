@@ -120,7 +120,7 @@ pub struct Settings {
 
 // SMAppService requires a bundle and macOS 13 or later.
 fn login_item() -> Option<Retained<AnyObject>> {
-    if config::test_instance() {
+    if config::test_instance() || config::preview() {
         return None;
     }
     // SAFETY: class and instance property getters returning objects.
@@ -173,7 +173,7 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
         Setting::Compact => config::update(|config| config.compact = on),
         Setting::Files => {
             config::update(|config| config.files = on);
-            if on {
+            if on && !config::preview() {
                 cx.background_executor().spawn(async {
                     if config::get().files {
                         crate::files::warm();
@@ -738,6 +738,9 @@ impl Settings {
             false => vec![detailed(t("settings.privacy.sent.nothing"), format!("{} {nothing}", t("settings.privacy.sent.offline")), div(), colors)],
         };
         let folder = self.button("folder", t("action.show_in_finder"), colors).on_click(|_, _, _| {
+            if config::preview() {
+                return;
+            }
             let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
             objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);
         });
@@ -983,6 +986,9 @@ pub fn window() -> isize {
 }
 
 pub fn status_item() {
+    if config::preview() {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let target = STATE.with_borrow_mut(|state| state.target.get_or_insert_with(|| unsafe { msg_send![Target::alloc(mtm), init] }).clone());
     let text = NSString::from_str;

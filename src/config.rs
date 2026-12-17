@@ -55,12 +55,34 @@ const DEFAULT: Config = Config {
     updates: crate::update::DOWNLOAD,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Profile {
+    Standard,
+    Test,
+    Preview,
+}
+
+impl Profile {
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Standard => "Vela",
+            Self::Test => "Vela Test",
+            Self::Preview => "Vela Preview",
+        }
+    }
+}
+
 static CONFIG: RwLock<Config> = RwLock::new(DEFAULT);
-static TEST_INSTANCE: OnceLock<bool> = OnceLock::new();
+static PROFILE: OnceLock<Profile> = OnceLock::new();
 static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn test_instance() -> bool {
-    TEST_INSTANCE.get().copied().unwrap_or(false)
+    PROFILE.get() == Some(&Profile::Test)
+}
+
+// Keep screenshot generation isolated even when the preview window is visible.
+pub fn preview() -> bool {
+    PROFILE.get() == Some(&Profile::Preview)
 }
 
 pub fn name() -> &'static str {
@@ -68,7 +90,7 @@ pub fn name() -> &'static str {
 }
 
 pub fn dir() -> PathBuf {
-    home().join("Library/Application Support").join(name())
+    home().join("Library/Application Support").join(PROFILE.get().copied().unwrap_or(Profile::Standard).folder())
 }
 
 pub fn home() -> PathBuf {
@@ -79,10 +101,10 @@ pub fn get() -> RwLockReadGuard<'static, Config> {
     CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub fn load(test: bool) {
-    TEST_INSTANCE.set(test).expect("instance already selected");
+pub fn load(profile: Profile) {
+    PROFILE.set(profile).expect("instance already selected");
     let settings = std::fs::read_to_string(dir().join("settings")).unwrap_or_default();
-    let config = parse(&settings, test);
+    let config = parse(&settings, test_instance());
     adjust(|current| *current = config);
 }
 

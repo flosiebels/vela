@@ -396,12 +396,17 @@ impl Index {
             let spoken = spoken.clone();
             std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
         };
-        let home = config::home();
         let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
-        for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
+        // Shareable screenshots should only list apps shipped with macOS.
+        if !config::preview() {
+            scan("/Applications".into(), 2, &mut apps, &mut dirs);
+        }
+        for root in ["/System/Applications", "/System/Library/CoreServices/Applications"] {
             scan(root.into(), 2, &mut apps, &mut dirs);
         }
-        scan(home.join("Applications"), 2, &mut apps, &mut dirs);
+        if !config::preview() {
+            scan(config::home().join("Applications"), 2, &mut apps, &mut dirs);
+        }
 
         let files = NSFileManager::defaultManager();
         let mut entries = Self::commands(&config, &spoken);
@@ -451,7 +456,7 @@ impl Index {
     // The local index can surface a learned file even without a Spotlight query.
     // Leave the ranking data intact, but don't even stat those paths when disabled.
     fn add_files(entries: &mut Vec<Entry>, learned: &Learned, enabled: bool) {
-        if !enabled {
+        if !enabled || config::preview() {
             return;
         }
         for path in learned.files.keys().filter(|path| crate::access::guarded(path) || Path::new(path).exists()) {

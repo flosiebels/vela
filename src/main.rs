@@ -42,7 +42,7 @@ fn monitor_clipboard(cx: &mut gpui::App) {
     thread_local! {
         static TIMER: std::cell::RefCell<Option<gpui::Task<()>>> = const { std::cell::RefCell::new(None) };
     }
-    let active = config::get().recording() && !native::UNSEEN.load(std::sync::atomic::Ordering::Relaxed);
+    let active = config::get().recording() && !config::preview();
     let timer = active.then(|| cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
@@ -85,14 +85,22 @@ fn main() {
     if updated {
         update::arrive();
     }
-    let test_instance = mode == "--test-instance" || (cfg!(debug_assertions) && mode.is_empty());
-    config::load(test_instance);
-    let first_run = !test_instance && !config::dir().join("settings").exists();
-
-    let _ = std::fs::create_dir_all(config::dir());
-    let lock = std::fs::File::create(config::dir().join("lock")).ok();
+    config::load(match mode.as_str() {
+        "--shot" => config::Profile::Preview,
+        "--test-instance" => config::Profile::Test,
+        "" if cfg!(debug_assertions) => config::Profile::Test,
+        _ => config::Profile::Standard,
+    });
+    let test_instance = config::test_instance();
+    let first_run = exclusive && !test_instance && !config::dir().join("settings").exists();
+    let lock = if exclusive {
+        let _ = std::fs::create_dir_all(config::dir());
+        std::fs::File::create(config::dir().join("lock")).ok()
+    } else {
+        None
+    };
     // SAFETY: We own the fd. Only a replacement process waits for the previous instance to exit.
-    if exclusive && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
+    if lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
         return eprintln!("{} is already running", config::name());
     }
     if mode == "--shot" {
@@ -100,7 +108,6 @@ fn main() {
             config.language = arguments.get(2).cloned().unwrap_or_default();
             config.theme = arguments.get(3).and_then(|theme| theme.parse().ok()).unwrap_or(0);
         });
-        update::restore();
         update::pose();
     }
     if mode == "--apps" && let Some(language) = arguments.get(1) {

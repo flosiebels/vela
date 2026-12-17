@@ -97,6 +97,18 @@ open /Applications/Vela.app
 
 `./release.sh` publishes the version in `Cargo.toml` as a release: signed with a Developer ID certificate, notarized, and uploaded to GitHub.
 
+### Previewing the interface
+
+The `--shot` command uses `~/Library/Application Support/Vela Preview` for settings and sample history. It only lists system apps and skips Spotlight, live clipboard access and global shortcut registration. Use fictional data in this profile. Anything visible in the window, including your search text, can appear in the image.
+
+To generate sample images and check the history controls in a disposable profile, run this from a logged-in macOS session with a Latin keyboard layout.
+
+```sh
+VELA_KEEP_PREVIEWS=1 cargo test --locked --test preview -- --ignored --nocapture
+```
+
+The test prints the directory containing the PNGs. Omit `VELA_KEEP_PREVIEWS` to discard them after the checks.
+
 ## Translations
 
 Edit English wording in `lang/en.txt`. For example, in `settings.tab.general.title = General`, change only the value after ` = `. All languages use the same stable keys. Missing translations fall back to English.

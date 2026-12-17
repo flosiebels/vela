@@ -204,6 +204,9 @@ pub fn clear(slot: usize) {
 pub fn set(slot: usize, hotkey: &str) -> bool {
     clear(slot);
     let Some((code, modifiers)) = parse(hotkey) else { return false };
+    if crate::config::preview() {
+        return true;
+    }
     let down = EventTypeSpec { class: u32::from_be_bytes(*b"keyb"), kind: 5 };
     let id = EventHotKeyID { signature: u32::from_be_bytes(*b"vela"), id: slot as u32 + 1 };
     let mut registered = std::ptr::null_mut();

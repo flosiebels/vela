@@ -510,6 +510,9 @@ fn exchange(one: &Path, other: &Path) -> bool {
 }
 
 fn open(page: &str) {
+    if config::preview() {
+        return;
+    }
     let page = NSURL::URLWithString(&NSString::from_str(&format!("{REPOSITORY}/releases/{page}")));
     page.map(|page| NSWorkspace::sharedWorkspace().openURL(&page));
 }
