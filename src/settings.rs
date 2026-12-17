@@ -705,7 +705,7 @@ impl Settings {
 
     fn privacy(&mut self, config: &config::Config, colors: &Palette) -> Div {
         let quiet = |text: &'static str| div().flex_none().text_size(px(12.0)).text_color(colors.secondary).child(text);
-        let on = |on: bool| quiet(if on { t("state.on") } else { t("state.off") });
+        let learning_state = |enabled: bool| quiet(if !enabled { t("state.off") } else if config.history { t("state.on") } else { t("state.paused") });
         let (mut allowed, wanted) = (Vec::new(), access::wanted());
         if config.files {
             let disk = self.button("disk settings", t("action.open_system_settings"), colors)
@@ -744,17 +744,19 @@ impl Settings {
             let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
             objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);
         });
-        let storage = if config.clipboard_save { t("settings.clipboard.save.description") } else { t("settings.clipboard.memory.description") };
+        let storage = if !config.clipboard {
+            t("state.off")
+        } else if config.clipboard_save {
+            t("settings.privacy.clipboard.disk")
+        } else {
+            t("settings.privacy.clipboard.memory")
+        };
         let recording = if !config.clipboard { t("state.off") } else if config.clipboard_paused { t("state.paused") } else { t("settings.privacy.read.clipboard.description") };
         let learning = if config.history { t("settings.privacy.search_history.description") } else { t("settings.search.learn.paused") };
         let stored = vec![
-            detailed(t("settings.privacy.search_history.title"), learning, on(config.history), colors),
-            row(t("settings.search.queries.title"), on(config.history && config.remember_queries)),
-            if config.clipboard {
-                detailed(t("settings.clipboard.history.title"), storage, on(true), colors)
-            } else {
-                row(t("settings.clipboard.history.title"), on(false))
-            },
+            detailed(t("settings.privacy.search_history.title"), learning, learning_state(true), colors),
+            row(t("settings.search.queries.title"), learning_state(config.remember_queries)),
+            row(t("settings.clipboard.history.title"), quiet(storage)),
             row(quiet(if config::test_instance() { "~/Library/Application Support/Vela Test" } else { "~/Library/Application Support/Vela" }), folder),
         ];
         let read = vec![
@@ -767,6 +769,7 @@ impl Settings {
             .children((!allowed.is_empty()).then(|| section(t("settings.privacy.permissions.title"), card(allowed, colors), colors)))
             .child(section(t("settings.privacy.sent.title"), card(sent, colors), colors))
             .child(section(t("settings.privacy.stored.title"), card(stored, colors), colors))
+            .when(learn::disk_error() || clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.history.disk_error"))))
             .child(section(t("settings.privacy.read.title"), card(read, colors), colors))
     }
 }
