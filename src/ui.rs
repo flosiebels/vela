@@ -150,7 +150,6 @@ pub struct Launcher {
     hits: Vec<Hit>,
     good: usize,
     answer: Option<Row>,
-    notice: bool,
     update: State,
     arrived: bool,
     files: Vec<Found>,
@@ -183,7 +182,6 @@ pub struct Launcher {
 enum Row {
     Update,
     Updated,
-    Access,
     Calc(SharedString),
     Link(SharedString),
     Entry(usize),
@@ -315,7 +313,6 @@ impl Launcher {
             hits: Vec::new(),
             good: 0,
             answer: None,
-            notice: false,
             update: State::Idle,
             arrived: false,
             files: Vec::new(),
@@ -432,7 +429,7 @@ impl Launcher {
             return self.clips.get(row).map(|clip| Row::Clip(*clip));
         }
         if row < self.notices() {
-            return Some(self.first().filter(|_| row == 0).unwrap_or(Row::Access));
+            return self.first();
         }
         let Some(row) = row.checked_sub(self.above()) else { return self.answer.clone() };
         // Files fall between strong and weak matches.
@@ -449,7 +446,7 @@ impl Launcher {
     }
 
     fn notices(&self) -> usize {
-        self.first().is_some() as usize + self.notice as usize
+        self.first().is_some() as usize
     }
 
     fn above(&self) -> usize {
@@ -496,10 +493,6 @@ impl Launcher {
         }
     }
 
-    fn wanting(&self) -> bool {
-        self.mode == Mode::Search && access::missing()
-    }
-
     fn limit(&self) -> f32 {
         self.rows().saturating_sub(ROWS) as f32 * ROW_H
     }
@@ -532,7 +525,7 @@ impl Launcher {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.asked += 1;
         files::ASKED.store(self.asked, Ordering::Relaxed);
-        (self.notice, self.update, self.arrived) = (self.wanting(), self.known(), self.renewed());
+        (self.update, self.arrived) = (self.known(), self.renewed());
         match self.mode {
             Mode::Search => {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
@@ -763,7 +756,7 @@ impl Launcher {
                 });
             }));
         }
-        if self.notice != self.wanting() || self.update != self.known() || self.arrived != self.renewed() {
+        if self.update != self.known() || self.arrived != self.renewed() {
             self.refresh(cx);
         }
         (self.hover, self.dragging, self.moving, self.held) = (None, false, None, None);
@@ -784,9 +777,8 @@ impl Launcher {
         match self.row(self.sel) {
             Some(Row::Update) if real => return self.upgrade(cx),
             Some(Row::Updated) if real => update::open_notes(update::VERSION),
-            Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
             Some(Row::Link(url)) if real => cx.open_url(&url),
-            Some(Row::Update | Row::Updated | Row::Access | Row::Link(_)) => {}
+            Some(Row::Update | Row::Updated | Row::Link(_)) => {}
             Some(Row::Calc(result)) if real => _ = clipboard::copy(&result),
             Some(Row::Clip(at)) if real => {
                 let Some(count) = clipboard::copy_entry(at) else { return };
@@ -1194,7 +1186,6 @@ impl Launcher {
     fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let result = self.row(row);
-        let warning = matches!(result, Some(Row::Access));
         let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match result {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
@@ -1230,7 +1221,6 @@ impl Launcher {
                 let symbol = if line.starts_with("https://") || line.starts_with("http://") { "link" } else { "text.alignleft" };
                 (line.into(), stamp, self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8)))
             }
-            Some(Row::Access) => (t("permission.disk.request").into(), t("permission.disk.description").into(), self.art("access", || art::tile("lock.shield.fill", 0xe39226, ICON as f64))),
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
                     State::Downloading(_) => update_status(&self.update).into(),
@@ -1257,12 +1247,7 @@ impl Launcher {
             .items_center()
             .child(icon);
         let label = div().ml(px(TEXT_X - ICON_X - ICON)).min_w_0().flex_1();
-        let detail = div().mr(px(14.0)).truncate().text_size(px(12.0)).text_color(if selected || warning { colors.secondary } else { colors.quiet }).child(detail);
-        if warning {
-            return item.child(label.flex().flex_col().line_height(px(17.0))
-                .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(detail));
-        }
+        let detail = div().mr(px(14.0)).truncate().text_size(px(12.0)).text_color(if selected { colors.secondary } else { colors.quiet }).child(detail);
         let style = gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
         let matched = title_match(&title, &self.query).map(|range| (range, style));
         let title = gpui::StyledText::new(title).with_highlights(matched);
@@ -1281,7 +1266,6 @@ impl Launcher {
                 Kind::Pane { .. } => (t("action.open"), false),
                 Kind::Command(_) => (t("action.run"), false),
             },
-            Some(Row::Access) => (t("action.open_system_settings"), false),
             Some(Row::Update) => (if matches!(self.update, State::Ready(_)) { t("updates.action.install") } else if matches!(self.update, State::Found(_)) { t("updates.action.download") } else { "" }, false),
             Some(Row::Updated) => (t("updates.action.whats_new"), false),
             None => ("", false),
@@ -1817,12 +1801,7 @@ pub fn hide() {
     update(|this, _, cx| this.reset(cx));
     settle();
     if !native::UNSEEN.load(Ordering::Relaxed) {
-        std::thread::spawn(|| {
-            settings::refresh();
-            if access::missing() {
-                access::look_for_disk();
-            }
-        });
+        std::thread::spawn(settings::refresh);
     }
 }
 

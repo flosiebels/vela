@@ -47,6 +47,12 @@ macOS's own `curl` does the asking and the downloading, so the binary still link
 nm -u target/release/vela | grep -E '_socket$|_connect$|_getaddrinfo|CFNetwork|NSURLSession'   # prints nothing
 ```
 
+## Permissions
+
+Vela starts without asking for Full Disk Access or Accessibility. File search uses Spotlight. If protected folders are missing from your results, Settings → Privacy links to the Full Disk Access pane in System Settings. Vela uses generic icons for learned files in Desktop, Documents and Downloads to avoid accessing those folders while building the index.
+
+Window controls request Accessibility when you first use them. You can also review access in Settings → Privacy. Clipboard history works without this permission.
+
 ## Local data
 
 Vela keeps its settings, learned selections and any saved clipboard history in `~/Library/Application Support/Vela`. These files are plain text. New writes use owner-only permissions. A downloaded update waits in the same folder. Settings → Privacy shows which features are active and opens the folder in Finder.

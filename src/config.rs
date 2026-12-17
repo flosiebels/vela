@@ -19,7 +19,6 @@ pub struct Config {
     pub clipboard: bool,
     pub clipboard_save: bool,
     pub clipboard_paused: bool,
-    pub asked: bool,
     pub drag: bool,
     pub position: (f64, f64), // top center as fractions from the screen's bottom left
     pub windows: bool,
@@ -48,7 +47,6 @@ const DEFAULT: Config = Config {
     clipboard: false,
     clipboard_save: false,
     clipboard_paused: false,
-    asked: false,
     drag: true,
     position: PLACE,
     windows: true,
@@ -93,7 +91,6 @@ fn parse(settings: &str, test: bool) -> Config {
     config.hotkeys[LAUNCHER] = "alt+space".into();
     if test {
         config.windows = false;
-        config.asked = true;
     } else {
         config.hotkeys[CLIPBOARD] = "ctrl+alt+v".into();
         for (slot, control) in config.hotkeys[WINDOWS..].iter_mut().zip(CONTROLS) {
@@ -121,7 +118,6 @@ fn parse(settings: &str, test: bool) -> Config {
             "clipboard_save" => save_clips = Some(on),
             "clipboard_paused" => config.clipboard_paused = on,
             "clipboard_hotkey" => config.hotkeys[CLIPBOARD] = value.into(),
-            "asked_disk" => config.asked = on,
             "drag" => config.drag = on,
             "position" => {
                 let part = |text: &str| text.trim().parse::<f64>().ok().filter(|part| (0.0..=1.0).contains(part));
@@ -152,6 +148,10 @@ pub fn adjust(change: impl FnOnce(&mut Config)) {
 
 pub fn update(change: impl FnOnce(&mut Config)) {
     adjust(change);
+    save();
+}
+
+pub fn save() {
     let text = serialize(&get());
     let result = crate::storage::replace(&dir().join("settings"), |out| out.write_all(text.as_bytes()));
     SAVE_FAILED.store(result.is_err(), Ordering::Relaxed);
@@ -164,7 +164,7 @@ pub fn save_failed() -> bool {
 fn serialize(config: &Config) -> String {
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkeys[LAUNCHER],
         THEMES[config.theme.min(2) as usize],
         config.language,
@@ -178,7 +178,6 @@ fn serialize(config: &Config) -> String {
         yes_no(config.clipboard_save),
         yes_no(config.clipboard_paused),
         config.hotkeys[CLIPBOARD],
-        yes_no(config.asked),
         yes_no(config.drag),
         config.position.0,
         config.position.1,

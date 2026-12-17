@@ -418,9 +418,6 @@ impl Index {
             entries.push(Entry::new(name, &aliases, Kind::Pane { id, path }));
         }
         let learned = Learned::load();
-        if config.files {
-            crate::access::look_for_disk();
-        }
         Self::add_files(&mut entries, &learned, config.files);
         let mut index = Index { dirs, system, learned, ..Index::with(entries) };
         index.tune();
