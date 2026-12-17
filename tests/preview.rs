@@ -25,7 +25,7 @@ fn preview_isolated_history_controls() {
         "https://example.com/field-notes",
         "Updated the design checklist",
         "A short guide to native plants",
-        "Ocean blue · #285C86",
+        "#278AC5",
         "Add keyboard shortcuts to the design notes",
         "https://example.org/workshop",
         "Bring pencils and tracing paper",
@@ -52,6 +52,7 @@ fn preview_isolated_history_controls() {
     };
     let read = |file: &str| fs::read_to_string(preview.join(file)).unwrap();
     shot("clipboard", "clipboard:", "2");
+    shot("matches", "clipboard:notes design", "1");
     shot("removed", "clipboard:design↓⌘⇧⌫", "2");
     let remaining = read("clipboard");
     assert_eq!(remaining.lines().count(), samples.len() - 1);

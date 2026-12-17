@@ -1,4 +1,7 @@
 use crate::{config, lock, storage};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 use std::cell::RefCell;
@@ -28,19 +31,56 @@ const PRIVATE: [&str; 8] = [
 pub struct Clip {
     text: Arc<str>,
     pub time: u64,
+    pub kind: Kind,
+    leading: usize,
     searchable: Box<str>,
     saved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Text,
+    Link,
+    Color(u32),
+}
+
+// Classify the original once. Never fetch a link or infer its type from a
+// fragment in the middle of a search preview.
+fn kind(text: &str) -> Kind {
+    if text.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        || text.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        return Kind::Link;
+    }
+    if let Some(hex) = text.strip_prefix('#') && matches!(hex.len(), 3 | 6) && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        let value = u32::from_str_radix(hex, 16).unwrap();
+        // #abc expands to #aabbcc.
+        return Kind::Color(if hex.len() == 3 {
+            ((value & 0xf00) << 8 | (value & 0xf0) << 4 | value & 0xf) * 17
+        } else {
+            value
+        });
+    }
+    Kind::Text
+}
+
+fn fold(word: &str) -> String {
+    word.chars().flat_map(char::to_lowercase).collect()
 }
 
 impl Clip {
     pub fn new(text: String, time: u64) -> Self {
         let searchable = text.chars().take(SEARCH_CHARS).flat_map(char::to_lowercase).collect();
-        Self { text: text.into(), time, searchable, saved: false }
+        let leading = text.len() - text.trim_start().len();
+        let kind = kind(text[leading..].trim_end());
+        Self { text: text.into(), time, kind, leading, searchable, saved: false }
     }
 
     // Offsets in the lowercased prefix need not be byte offsets in the original.
-    fn preview_start(&self, word: &str) -> usize {
-        let Some(at) = self.searchable.find(&word.to_lowercase()).filter(|&at| at > 24) else { return 0 };
+    fn preview_start(&self, at: usize) -> usize {
+        if at <= self.leading + 24 || self.text.len() - self.leading <= 48 {
+            return self.leading;
+        }
         let (mut folded, mut start, mut end) = (0, 0, self.text.len());
         for (i, c) in self.text.char_indices() {
             let next = folded + c.to_lowercase().map(char::len_utf8).sum::<usize>();
@@ -56,13 +96,17 @@ impl Clip {
         // Prefer a new line or whole word over a fragment of the previous one.
         let prefix = &self.text[start..end];
         let boundary = prefix.rfind(['\n', '\r']).or_else(|| prefix.find(char::is_whitespace));
-        start + boundary.unwrap_or(0)
+        (start + boundary.unwrap_or(0)).max(self.leading)
     }
 
+    // Looking up offsets is more expensive than checking for a match. Do
+    // this only for rows that scroll into view, and start at the first word
+    // in the copy regardless of the order typed.
     pub fn line(&self, query: &str) -> String {
-        let start = query.split_whitespace().next().map_or(0, |word| self.preview_start(word));
+        let offset = query.split_whitespace().filter_map(|word| self.searchable.find(&fold(word))).min().unwrap_or(0);
+        let start = self.preview_start(offset);
         let mut line = String::new();
-        if start > 0 {
+        if start > self.leading {
             line.push_str("… ");
         }
         let mut space = false;
@@ -88,7 +132,7 @@ pub fn search(clips: &[Clip], query: &str, results: &mut Vec<usize>) {
         results.extend(0..clips.len());
         return;
     }
-    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    let words: Vec<_> = query.split_whitespace().map(fold).collect();
     results.extend(clips.iter().enumerate().filter_map(|(i, clip)| {
         words.iter().all(|word| clip.searchable.contains(word)).then_some(i)
     }));
@@ -339,24 +383,32 @@ pub fn poll() -> Option<Change> {
     })
 }
 
-pub fn stamp(time: u64) -> String {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    // SAFETY: NSDateFormatter, NSLocale and NSDate messages with the argument types of their declarations.
-    unsafe {
-        let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
+pub struct DateFormat(Retained<AnyObject>);
+
+impl DateFormat {
+    pub fn new() -> Self {
         let language = config::get().language.clone();
-        if !language.is_empty() {
-            let locale: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(&language)];
-            let _: () = msg_send![&formatter, setLocale: &*locale];
+        // SAFETY: NSDateFormatter and NSLocale messages with their declared argument types.
+        unsafe {
+            let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
+            if !language.is_empty() {
+                let locale: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(&language)];
+                let _: () = msg_send![&formatter, setLocale: &*locale];
+            }
+            let _: () = msg_send![&formatter, setDateStyle: 2usize];
+            let _: () = msg_send![&formatter, setTimeStyle: 1usize];
+            let _: () = msg_send![&formatter, setDoesRelativeDateFormatting: true];
+            Self(formatter)
         }
-        let _: () = msg_send![&formatter, setDateStyle: 2usize];
-        let _: () = msg_send![&formatter, setTimeStyle: 1usize];
-        let _: () = msg_send![&formatter, setDoesRelativeDateFormatting: true];
-        let date: Retained<AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSince1970: time as f64];
-        let text: Retained<NSString> = msg_send![&formatter, stringFromDate: &*date];
-        text.to_string()
+    }
+
+    pub fn stamp(&self, time: u64) -> String {
+        // SAFETY: self owns the formatter and NSDate takes an interval in seconds.
+        unsafe {
+            let date: Retained<AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSince1970: time as f64];
+            let text: Retained<NSString> = msg_send![&self.0, stringFromDate: &*date];
+            text.to_string()
+        }
     }
 }
 
@@ -436,6 +488,26 @@ mod tests {
     }
 
     #[test]
+    fn classify_whole_copies_without_changing_their_contents() {
+        for (text, expected) in [
+            (" \n#F8c \t", Kind::Color(0xff88cc)),
+            ("#000", Kind::Color(0)),
+            ("#12a4E0", Kind::Color(0x12a4e0)),
+            ("#FFFF", Kind::Text),
+            ("#12345678", Kind::Text),
+            ("#+01", Kind::Text),
+            ("color: #123", Kind::Text),
+            ("#00f\nanother line", Kind::Text),
+            ("HTTPS://example.org/#123", Kind::Link),
+            (" See https://example.com", Kind::Text),
+        ] {
+            let clip = Clip::new(text.into(), 0);
+            assert_eq!(clip.kind, expected);
+            assert_eq!(clip.text.as_ref(), text);
+        }
+    }
+
+    #[test]
     fn never_request_private_or_unidentified_text() {
         let never = || panic!("requested text");
         for marker in PRIVATE {
@@ -478,6 +550,21 @@ mod tests {
         let last = Clip::new(format!("{}İ", "a".repeat(90)), 0);
         assert!(last.line("\u{307}").ends_with('İ'));
         assert_eq!(clips[2].line("").len(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn preview_shows_the_earliest_word_regardless_of_query_order() {
+        let clip = Clip::new(format!("{}\nFirst a few words in between last", "prefix ".repeat(20)), 0);
+        let mut results = Vec::new();
+        for query in ["LAST first", "first last", "FIRST FIRST"] {
+            search(std::slice::from_ref(&clip), query, &mut results);
+            assert_eq!(results, [0]);
+            assert_eq!(clip.line(query), "… First a few words in between last");
+        }
+        let leading = Clip::new(format!("{}Word", " ".repeat(1_500)), 0);
+        assert_eq!(leading.line("Word"), "Word");
+        let short = "Add keyboard shortcuts to the design notes";
+        assert_eq!(Clip::new(short.into(), 0).line("notes design"), short);
     }
 
     #[test]

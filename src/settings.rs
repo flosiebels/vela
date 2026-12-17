@@ -429,7 +429,7 @@ impl Settings {
             State::Downloading(version) => named(t("updates.version.downloading"), version),
             State::Ready(version) => named(t("updates.version.ready"), version),
         };
-        let checked = || update::checked().map(|at| named(t("updates.last_checked"), &clipboard::stamp(at)));
+        let checked = || update::checked().map(|at| named(t("updates.last_checked"), &clipboard::DateFormat::new().stamp(at)));
         let again = |from: u8| (config.updates >= from).then(|| SharedString::from(t("updates.retry")));
         let (note, news) = match &state {
             State::Current => (checked(), update::updated().then_some(update::VERSION.to_string())),
@@ -705,7 +705,8 @@ impl Settings {
 
     fn privacy(&mut self, config: &config::Config, colors: &Palette) -> Div {
         let quiet = |text: &'static str| div().flex_none().text_size(px(12.0)).text_color(colors.secondary).child(text);
-        let learning_state = |enabled: bool| quiet(if !enabled { t("state.off") } else if config.history { t("state.on") } else { t("state.paused") });
+        let status = |title: &'static str, detail: &'static str| row(title, quiet(detail)).h(px(32.0));
+        let learning_state = |enabled: bool| if !enabled { t("state.off") } else if config.history { t("state.on") } else { t("state.paused") };
         let (mut allowed, wanted) = (Vec::new(), access::wanted());
         if config.files {
             let disk = self.button("disk settings", t("action.open_system_settings"), colors)
@@ -754,16 +755,16 @@ impl Settings {
         let recording = if !config.clipboard { t("state.off") } else if config.clipboard_paused { t("state.paused") } else { t("settings.privacy.read.clipboard.description") };
         let learning = if config.history { t("settings.privacy.search_history.description") } else { t("settings.search.learn.paused") };
         let stored = vec![
-            detailed(t("settings.privacy.search_history.title"), learning, learning_state(true), colors),
-            row(t("settings.search.queries.title"), learning_state(config.remember_queries)),
-            row(t("settings.clipboard.history.title"), quiet(storage)),
+            detailed(t("settings.privacy.search_history.title"), learning, quiet(learning_state(true)), colors),
+            status(t("settings.search.queries.title"), learning_state(config.remember_queries)),
+            status(t("settings.clipboard.history.title"), storage),
             row(quiet(if config::test_instance() { "~/Library/Application Support/Vela Test" } else { "~/Library/Application Support/Vela" }), folder),
         ];
         let read = vec![
-            row(t("settings.privacy.read.apps.title"), quiet(t("settings.privacy.read.apps.description"))),
-            row(t("settings.privacy.read.files.title"), quiet(if config.files { t("settings.privacy.read.files.description") } else { t("state.off") })),
-            row(t("settings.privacy.read.clipboard.title"), quiet(recording)),
-            row(t("windows.title"), quiet(if config.windows { t("settings.privacy.read.windows.description") } else { t("state.off") })),
+            status(t("settings.privacy.read.apps.title"), t("settings.privacy.read.apps.description")),
+            status(t("settings.privacy.read.files.title"), if config.files { t("settings.privacy.read.files.description") } else { t("state.off") }),
+            status(t("settings.privacy.read.clipboard.title"), recording),
+            status(t("windows.title"), if config.windows { t("settings.privacy.read.windows.description") } else { t("state.off") }),
         ];
         page()
             .children((!allowed.is_empty()).then(|| section(t("settings.privacy.permissions.title"), card(allowed, colors), colors)))

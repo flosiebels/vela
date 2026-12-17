@@ -169,7 +169,9 @@ pub struct Launcher {
     icons: Vec<Option<Sprite>>,
     stale: Vec<Sprite>,
     kinds: HashMap<String, Option<Sprite>>,
+    dates: Option<clipboard::DateFormat>,
     stamps: HashMap<u64, SharedString>,
+    clip_lines: HashMap<usize, SharedString>,
     shortcuts: HashMap<usize, SharedString>,
     art: HashMap<&'static str, Option<Sprite>>,
     rendering: Option<gpui::Task<()>>,
@@ -289,7 +291,9 @@ impl Launcher {
             icons: Vec::new(),
             stale: Vec::new(),
             kinds: HashMap::new(),
+            dates: None,
             stamps: HashMap::new(),
+            clip_lines: HashMap::new(),
             shortcuts: HashMap::new(),
             art: HashMap::new(),
             rendering: None,
@@ -338,6 +342,9 @@ impl Launcher {
     }
 
     fn load(&mut self, index: Index, cx: &mut Context<Self>) {
+        // A language change invalidates both the formatter and its output.
+        self.dates = None;
+        self.stamps.clear();
         self.reindex = None;
         let old = std::mem::replace(&mut self.icons, vec![None; index.entries.len()]);
         self.stale.extend(old.into_iter().flatten());
@@ -523,6 +530,7 @@ impl Launcher {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.clip_lines.clear();
         self.asked += 1;
         files::ASKED.store(self.asked, Ordering::Relaxed);
         (self.update, self.arrived) = (self.known(), self.renewed());
@@ -642,6 +650,7 @@ impl Launcher {
         };
         self.query.clear();
         self.restart_caret(cx);
+        self.dates = None;
         self.stamps.clear();
         self.refresh(cx);
     }
@@ -1196,6 +1205,7 @@ impl Launcher {
     fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let result = self.row(row);
+        let mut swatch = None;
         let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match result {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
@@ -1226,10 +1236,22 @@ impl Launcher {
                 (file.name.clone().into(), brief(&file.folder).into(), icon)
             }
             Some(Row::Clip(at)) => {
-                let (line, time) = clipboard::with(|clips| clips.get(at).map_or_else(Default::default, |clip| (clip.line(&self.query), clip.time)));
-                let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
-                let symbol = if line.starts_with("https://") || line.starts_with("http://") { "link" } else { "text.alignleft" };
-                (line.into(), stamp, self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8)))
+                let Some((line, time, kind)) = clipboard::with(|clips| {
+                    let clip = clips.get(at)?;
+                    let line = self.clip_lines.entry(at).or_insert_with(|| clip.line(&self.query).into());
+                    Some((line.clone(), clip.time, clip.kind))
+                }) else { return div() };
+                let dates = self.dates.get_or_insert_with(clipboard::DateFormat::new);
+                let stamp = self.stamps.entry(time).or_insert_with(|| dates.stamp(time).into()).clone();
+                let symbol = match kind {
+                    clipboard::Kind::Link => Some("link"),
+                    clipboard::Kind::Text => Some("text.alignleft"),
+                    clipboard::Kind::Color(color) => {
+                        swatch = Some(div().size(px(19.0)).rounded(px(5.0)).bg(rgb(color)).border_1().border_color(colors.primary.opacity(0.2)));
+                        None
+                    }
+                };
+                (line, stamp, symbol.and_then(|symbol| self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8))))
             }
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
@@ -1246,6 +1268,7 @@ impl Launcher {
         };
         let icon = div().ml(px(ICON_X - PAD)).size(px(ICON)).flex_none().flex().items_center().justify_center()
             .when(self.mode == Mode::Clipboard, |icon| icon.rounded(px(9.0)).bg(colors.faint))
+            .children(swatch)
             .children(icon.map(|icon| img(icon).size(px(ICON))));
         let item = div()
             .absolute()
@@ -1259,8 +1282,13 @@ impl Launcher {
         let label = div().ml(px(TEXT_X - ICON_X - ICON)).min_w_0().flex_1();
         let detail = div().mr(px(14.0)).truncate().text_size(px(12.0)).text_color(if selected { colors.secondary } else { colors.quiet }).child(detail);
         let style = gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
-        let matched = title_match(&title, &self.query).map(|range| (range, style));
-        let title = gpui::StyledText::new(title).with_highlights(matched);
+        let title = if self.mode == Mode::Clipboard {
+            let matched = clipboard_matches(&title, &self.query).into_iter().map(|range| (range, style));
+            gpui::StyledText::new(title).with_highlights(matched)
+        } else {
+            let matched = title_match(&title, &self.query).map(|range| (range, style));
+            gpui::StyledText::new(title).with_highlights(matched)
+        };
         item.child(label.text_ellipsis().line_clamp(1).text_size(px(15.0)).font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child(title))
             .child(detail.ml(px(12.0)).flex_none().max_w(px(330.0)))
     }
@@ -1299,7 +1327,7 @@ impl Launcher {
         if self.mode == Mode::Clipboard {
             if clipboard::disk_error() || config::save_failed() {
                 let warning = if clipboard::disk_error() { t("settings.history.disk_error") } else { t("settings.save_failed") };
-                return bar.child(button("clipboard warning").text_color(colors.warning).child(warning)
+                return bar.child(button("clipboard warning").min_w_0().text_color(colors.warning).child(div().truncate().child(warning))
                     .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))));
             }
             let paused = config::get().clipboard_paused;
@@ -1351,15 +1379,30 @@ fn title_match(title: &str, query: &str) -> Option<Range<usize>> {
         let start = title.as_bytes().windows(query.len()).position(|s| s.eq_ignore_ascii_case(query.as_bytes()))?;
         return Some(start..start + query.len());
     }
-    let lower = query.to_lowercase();
+    let lower: String = query.chars().flat_map(char::to_lowercase).collect();
     let count = query.graphemes(true).count();
     let mut ends = title.grapheme_indices(true).map(|(i, _)| i).chain([title.len()]).skip(count);
     for ((start, _), end) in title.grapheme_indices(true).zip(&mut ends) {
-        if title[start..end].to_lowercase() == lower {
+        if title[start..end].chars().flat_map(char::to_lowercase).eq(lower.chars()) {
             return Some(start..end);
         }
     }
     None
+}
+
+// Clipboard words can match in any order. GPUI requires disjoint runs in
+// display order, including for overlapping terms such as "note notebook".
+fn clipboard_matches(title: &str, query: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<_> = query.split_whitespace().take(8).filter_map(|word| title_match(title, word)).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, current| {
+        if next.start > current.end {
+            return false;
+        }
+        current.end = current.end.max(next.end);
+        true
+    });
+    ranges
 }
 
 fn keycap(keys: &'static str, colors: &Palette) -> Div {
@@ -1952,6 +1995,9 @@ mod tests {
         assert_eq!(title_match("İ • Bücher", "BÜ"), Some(7..10));
         assert_eq!(title_match("✈️ Travel", "✈"), None);
         assert_eq!(title_match("Music", ""), None);
+        assert_eq!(clipboard_matches("Design notebook", "book sign note notebook"), [2..6, 7..15]);
+        assert_eq!(clipboard_matches("İ • Bücher", "BÜ İ bü"), [0..2, 7..10]);
+        assert!(clipboard_matches("✈️ Travel", "✈").is_empty());
     }
 
     #[test]

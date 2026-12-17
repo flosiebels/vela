@@ -69,7 +69,9 @@ Turning off learning pauses it and hides earlier choices. Turning off file searc
 
 On a new installation, turn on **Clipboard history** in Settings → Clipboard to start recording. Copies stay in memory until Vela quits. **Save between launches** writes only new copies to disk. Turning that option off removes the saved file and keeps the current list in memory. **Paste on Return** is a separate choice and needs Accessibility access. Upgrading preserves the previous behavior for anyone already using saved history.
 
-Press **⌃⌥V** to open history. Search words can appear in any order in the first 2,000 characters of each entry. Vela skips blank text, copies larger than 100,000 UTF-8 bytes and items marked concealed, transient or auto-generated. Some apps leave sensitive text unmarked. Pause before copying anything you want to keep out of history.
+Press **⌃⌥V** to open history. Search words can appear in any order in the first 2,000 characters of each entry. A preview highlights matching words and shows a color swatch for a hex code like `#278AC5` or `#39C`. Vela never fetches a preview of a copied link.
+
+Vela skips blank text, copies larger than 100,000 UTF-8 bytes and items marked concealed, transient or auto-generated. Some apps leave sensitive text unmarked. Pause before copying anything you want to keep out of history.
 
 | Shortcut in clipboard history | Action |
 | --- | --- |
