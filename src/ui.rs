@@ -1611,7 +1611,6 @@ pub fn updating(cx: &mut App, steps: &'static [fn()], then: bool) {
     cx.spawn(async move |cx| {
         for step in steps {
             cx.background_executor().spawn(async move { step() }).await;
-            update_changed(cx);
         }
         if then {
             let _ = cx.update(install);

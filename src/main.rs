@@ -223,13 +223,20 @@ fn main() {
             let mut told = update::changes();
             std::thread::spawn(update::watch);
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                if told != update::changes() {
-                    told = update::changes();
-                    ui::update_changed(cx);
+                if update::due() {
+                    // Only a pending automatic restart needs to wait for windows to close.
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    if update::due() && !ui::visible() && !cx.update(settings::showing).unwrap_or(true) && update::install() {
+                        let _ = cx.update(|cx| cx.quit());
+                        return;
+                    }
+                } else {
+                    update::wait_for_change(told).await;
                 }
-                if update::due() && !ui::visible() && !cx.update(settings::showing).unwrap_or(true) && update::install() {
-                    let _ = cx.update(|cx| cx.quit());
+                let revision = update::changes();
+                if told != revision {
+                    told = revision;
+                    ui::update_changed(cx);
                 }
             }
         })

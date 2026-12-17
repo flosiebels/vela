@@ -391,6 +391,7 @@ impl Settings {
         let mode = update::INSTALL.saturating_sub(choice as u8);
         if config::get().updates != mode {
             config::update(|config| config.updates = mode);
+            update::mode_changed();
             if mode >= update::CHECK {
                 self.check(cx);
             }
