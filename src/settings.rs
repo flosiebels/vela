@@ -171,7 +171,20 @@ pub fn refresh() {
 pub fn set(setting: Setting, on: bool, cx: &mut App) {
     match setting {
         Setting::Compact => config::update(|config| config.compact = on),
-        Setting::Files => config::update(|config| config.files = on),
+        Setting::Files => {
+            config::update(|config| config.files = on);
+            if on {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().spawn(async {
+                        if config::get().files {
+                            access::look_for_disk();
+                            crate::files::warm();
+                        }
+                    }).await;
+                    let _ = cx.update(redraw);
+                }).detach();
+            }
+        }
         Setting::MenuIcon => config::update(|config| config.menu_icon = on),
         Setting::Commands => config::update(|config| config.commands = on),
         Setting::History => config::update(|config| config.history = on),
@@ -216,9 +229,9 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
         }
     }
     match setting {
-        Setting::Compact | Setting::ClipboardSave => ui::redraw(cx),
+        Setting::Compact | Setting::ClipboardSave | Setting::Drag => ui::redraw(cx),
         Setting::MenuIcon | Setting::Login => {}
-        _ => ui::reload(cx),
+        _ => ui::reconfigure(setting, cx),
     }
     changed(cx);
 }
@@ -634,7 +647,7 @@ impl Settings {
     fn search(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let forget = self.button("forget", t("settings.search.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
             learn::forget();
-            ui::reload(cx);
+            ui::reconfigure(Setting::History, cx);
         }));
         let commands = format!("{}, {}, {} …", t("command.system.sleep"), t("command.system.restart"), t("command.system.empty_trash"));
         let results = vec![row(t("settings.search.files"), self.switch("files", Setting::Files, cx)), detailed(t("settings.search.system_commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];

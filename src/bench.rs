@@ -1,6 +1,6 @@
 //! --bench [gap_ms] simulates typing after idle gaps. VELA_UNSEEN skips focus timing.
 
-use crate::index::{Entry, Index, Kind};
+use crate::index::{Entry, Index, Kind, Setting};
 use crate::{clipboard, ui};
 use gpui::AsyncApp;
 use objc2::{MainThreadMarker, class, msg_send, runtime::AnyObject};
@@ -97,8 +97,17 @@ pub async fn run(cx: &mut AsyncApp, start: Instant, gap: Option<u64>) {
     ui::warm();
     println!("{:<34} {:.1?}", "warm-up after that", t.elapsed());
 
-    let real = Index::load();
+    let t = Instant::now();
+    let mut real = Index::load();
+    println!("{:<34} {:.1?}", "rebuild app and command index", t.elapsed());
     report(&format!("search, {} real entries", real.entries.len()), Duration::from_micros(100), search(&real, 500));
+    // Rebuild command entries with the current preferences, without changing settings.
+    let times = (0..100).map(|_| {
+        let t = Instant::now();
+        real.reconfigure(Setting::Commands);
+        t.elapsed()
+    }).collect();
+    report("refresh command index", Duration::from_millis(2), times);
 
     let words = ["Studio", "Pro", "Note", "Mail", "Code", "Player", "Chat", "Sync", "Draw", "Desk", "Cloud", "Term", "Zen", "Flow"];
     let name = |i: usize| format!("{} {} {}", words[i % 14], words[i / 14 % 14], i / 196);

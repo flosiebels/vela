@@ -2,7 +2,7 @@
 
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
-use crate::index::{Action, Hit, Index, Kind};
+use crate::index::{Action, Hit, Index, Kind, Setting};
 use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
@@ -22,7 +22,6 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -174,7 +173,7 @@ pub struct Launcher {
     stamps: HashMap<u64, SharedString>,
     shortcuts: HashMap<usize, SharedString>,
     art: HashMap<&'static str, Option<Sprite>>,
-    rendered: Receiver<(usize, Sprite)>,
+    rendering: Option<gpui::Task<()>>,
     dark: bool,
     accent: Hsla,
     solid: bool,
@@ -202,26 +201,6 @@ fn deduplicate(index: &Index, hits: &mut Vec<Hit>, files: &mut Vec<Found>) {
         });
     }
     files.retain(|file| !hits.iter().any(|hit| matches!(&index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path)));
-}
-
-// Rasterize icons off the main thread, most used first.
-fn render_icons(index: &Index) -> Receiver<(usize, Sprite)> {
-    let apps = index.entries.iter().enumerate().filter_map(|(i, e)| match &e.kind {
-        Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => Some((e.usage, i, path.clone())),
-        Kind::Command(_) => None,
-    });
-    let mut apps: Vec<(f64, usize, String)> = apps.collect();
-    apps.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        for (_, i, path) in apps {
-            let sent = objc2::rc::autoreleasepool(|_| art::file_icon(&path, ICON as f64).is_none_or(|icon| sender.send((i, icon)).is_ok()));
-            if !sent {
-                break;
-            }
-        }
-    });
-    receiver
 }
 
 fn brief(folder: &str) -> String {
@@ -315,7 +294,7 @@ impl Launcher {
             stamps: HashMap::new(),
             shortcuts: HashMap::new(),
             art: HashMap::new(),
-            rendered: channel().1,
+            rendering: None,
             index: Index::default(),
             reindex: None,
             mode: Mode::Search,
@@ -365,39 +344,71 @@ impl Launcher {
         self.reindex = None;
         let old = std::mem::replace(&mut self.icons, vec![None; index.entries.len()]);
         self.stale.extend(old.into_iter().flatten());
-        self.rendered = render_icons(&index);
         self.index = index;
+        self.render_icons(cx);
         self.refresh(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(30)).await;
-                if !this.update(cx, |this, cx| this.receive(cx)).unwrap_or(false) {
+    }
+
+    fn reconfigure(&mut self, setting: Setting, cx: &mut Context<Self>) {
+        self.reindex = None;
+        // A preference can insert or remove entries. Match icons by stable ID
+        // instead of reusing their old positions or rasterizing them again.
+        let mut cached: HashMap<_, _> = self.index.entries.iter().zip(self.icons.drain(..))
+            .filter_map(|(entry, icon)| Some((entry.id().to_owned(), icon?))).collect();
+        self.index.reconfigure(setting);
+        self.icons.extend(self.index.entries.iter().map(|entry| cached.remove(entry.id())));
+        self.stale.extend(cached.into_values());
+        self.render_icons(cx);
+        self.recalled = 0;
+        if self.mode == Mode::Clipboard && !config::get().clipboard {
+            self.reset(cx);
+        } else {
+            self.refresh(cx);
+        }
+    }
+
+    // Work in small batches, most used first. Replacing the task cancels
+    // pending batches for the previous index without a polling timer.
+    fn render_icons(&mut self, cx: &mut Context<Self>) {
+        let mut missing: Vec<_> = self.index.entries.iter().enumerate().filter_map(|(i, entry)| {
+            if self.icons[i].is_some() {
+                return None;
+            }
+            let path = match &entry.kind {
+                Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => path,
+                Kind::Command(_) => return None,
+            };
+            Some((entry.usage, i, path.clone(), matches!(entry.kind, Kind::File(_))))
+        }).collect();
+        missing.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        self.rendering = (!missing.is_empty()).then(|| cx.spawn(async move |this, cx| {
+            let mut work = missing.into_iter();
+            while work.len() > 0 {
+                let batch: Vec<_> = work.by_ref().take(16).collect();
+                let ready: Vec<_> = cx.background_executor().spawn(async move {
+                    batch.into_iter().filter_map(|(_, i, path, file)| {
+                        if file {
+                            let config = config::get();
+                            if !config.files || !config.history {
+                                return None;
+                            }
+                        }
+                        objc2::rc::autoreleasepool(|_| Some((i, art::file_icon(&path, ICON as f64)?)))
+                    }).collect()
+                }).await;
+                if this.update(cx, |this, cx| {
+                    for (i, icon) in ready {
+                        this.icons[i] = Some(icon);
+                    }
+                    if this.mode == Mode::Search && this.expanded() {
+                        cx.notify();
+                        later(cx, settle);
+                    }
+                }).is_err() {
                     break;
                 }
             }
-        })
-        .detach();
-    }
-
-    fn receive(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut arrived = false;
-        let more = loop {
-            match self.rendered.try_recv() {
-                Ok((i, icon)) => {
-                    arrived = true;
-                    if let Some(slot) = self.icons.get_mut(i) {
-                        self.stale.extend(slot.replace(icon));
-                    }
-                }
-                Err(TryRecvError::Empty) => break true,
-                Err(TryRecvError::Disconnected) => break false,
-            }
-        };
-        if arrived {
-            cx.notify();
-            later(cx, settle);
-        }
-        more
+        }));
     }
 
     fn expanded(&self) -> bool {
@@ -733,7 +744,7 @@ impl Launcher {
             cx.notify();
         }
         // Never wait on filesystem metadata or an index rebuild to present the panel.
-        if self.reindex.is_none() {
+        if self.mode == Mode::Search && self.reindex.is_none() {
             let check = self.index.check_for_changes();
             self.reindex = Some(cx.spawn(async move |this, cx| {
                 let fresh = cx.background_executor().spawn(async move { check() }).await;
@@ -791,7 +802,8 @@ impl Launcher {
                 let path = self.files[at].path.clone();
                 open(&path);
                 if real && self.index.opened(&path, &self.query) {
-                    self.icons.push(art::file_icon(&path, ICON as f64));
+                    self.icons.push(None);
+                    self.render_icons(cx);
                 }
             }
             Some(Row::Entry(i)) => {
@@ -1551,6 +1563,13 @@ pub fn reload(cx: &mut App) {
     });
 }
 
+pub fn reconfigure(setting: Setting, cx: &mut App) {
+    later(cx, move || {
+        update(|this, _, cx| this.reconfigure(setting, cx));
+        settle();
+    });
+}
+
 pub fn redraw(cx: &mut App) {
     later(cx, || {
         update(|_, _, cx| cx.notify());
@@ -1630,7 +1649,10 @@ pub fn toggle_clipboard() {
     let showing = update(|this, _, _| this.mode == Mode::Clipboard).unwrap_or(false);
     match (visible(), showing) {
         (true, true) => hide(),
-        (true, false) => show_clipboard(),
+        (true, false) => {
+            show_clipboard();
+            flush();
+        }
         (false, _) => {
             show_clipboard();
             show();
@@ -1640,7 +1662,6 @@ pub fn toggle_clipboard() {
 
 pub fn show_clipboard() {
     update(|this, _, cx| this.enter(Mode::Clipboard, cx));
-    flush();
 }
 
 pub fn clipboard_changed(change: Option<clipboard::Change>) {

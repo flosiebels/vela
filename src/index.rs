@@ -343,29 +343,19 @@ pub struct Index {
 
 impl Index {
     pub fn with(mut entries: Vec<Entry>) -> Index {
-        entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
+        Self::sort(&mut entries);
         Index { entries, ..Default::default() }
+    }
+
+    fn sort(entries: &mut [Entry]) {
+        entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
     }
 
     pub fn load() -> Index {
         objc2::rc::autoreleasepool(|_| Index::read())
     }
 
-    fn read() -> Index {
-        let config = config::get().clone();
-        let spoken = lang::spoken();
-        let pages = {
-            let spoken = spoken.clone();
-            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
-        };
-        let home = config::home();
-        let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
-        for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
-            scan(root.into(), 2, &mut apps, &mut dirs);
-        }
-        scan(home.join("Applications"), 2, &mut apps, &mut dirs);
-
-        let files = NSFileManager::defaultManager();
+    fn commands(config: &config::Config, spoken: &[String]) -> Vec<Entry> {
         let offered = |command: &&Command| match command.action {
             Action::Shell(_) => config.commands,
             Action::Clipboard => config.clipboard,
@@ -392,6 +382,25 @@ impl Index {
             }
             entries.push(Entry::new(names[0].clone(), &names[1..], Kind::Command(command)));
         }
+        entries
+    }
+
+    fn read() -> Index {
+        let config = config::get().clone();
+        let spoken = lang::spoken();
+        let pages = {
+            let spoken = spoken.clone();
+            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
+        };
+        let home = config::home();
+        let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
+        for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
+            scan(root.into(), 2, &mut apps, &mut dirs);
+        }
+        scan(home.join("Applications"), 2, &mut apps, &mut dirs);
+
+        let files = NSFileManager::defaultManager();
+        let mut entries = Self::commands(&config, &spoken);
         for app in apps {
             let (Some(path), Some(stem)) = (app.to_str(), app.file_stem().and_then(|s| s.to_str())) else { continue };
             let bundle = Bundle::open(path);
@@ -417,6 +426,27 @@ impl Index {
         index
     }
 
+    // Keep scanned apps, localized aliases and panes intact when preferences change.
+    pub fn reconfigure(&mut self, setting: Setting) {
+        match setting {
+            Setting::Commands | Setting::Clipboard | Setting::Windows => {
+                let mut commands = Self::commands(&config::get(), &lang::spoken());
+                commands.extend(self.entries.drain(..).filter(|entry| !matches!(entry.kind, Kind::Command(_))));
+                self.entries = commands;
+            }
+            Setting::History | Setting::Files => {
+                if setting == Setting::History {
+                    self.learned = Learned::load();
+                }
+                self.entries.retain(|entry| !matches!(entry.kind, Kind::File(_)));
+                Self::add_files(&mut self.entries, &self.learned, config::get().files);
+            }
+            _ => return,
+        }
+        Self::sort(&mut self.entries);
+        self.tune();
+    }
+
     // The local index can surface a learned file even without a Spotlight query.
     // Leave the ranking data intact, but don't even stat those paths when disabled.
     fn add_files(entries: &mut Vec<Entry>, learned: &Learned, enabled: bool) {
@@ -437,6 +467,10 @@ impl Index {
             entry.usage = heats.get(entry.id()).map_or(0.0, |&heat| learn::worth(heat, now));
         }
         self.taste = Arc::new(self.learned.kinds.iter().map(|(kind, heat)| (kind.clone(), (12.0 * (1.0 + learn::worth(*heat, now)).log2()).min(40.0) as f32)).collect());
+        if self.learned.picks.is_empty() {
+            self.picks.clear();
+            return;
+        }
         let at: HashMap<&str, u32> = self.entries.iter().enumerate().map(|(i, entry)| (entry.id(), i as u32)).collect();
         self.picks = self.learned.picks.iter().filter_map(|(query, id, heat)| Some((query.as_bytes().into(), *at.get(id.as_str())?, learn::worth(*heat, now)))).collect();
     }
@@ -517,6 +551,9 @@ impl Index {
     }
 
     pub fn used(&mut self, i: usize, query: &str) {
+        if self.learned.off {
+            return;
+        }
         let (entry, needle) = (&self.entries[i], normalized(query));
         self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), query, &String::from_utf8_lossy(&needle));
         self.tune();
@@ -555,6 +592,45 @@ mod tests {
 
     fn named(index: &Index, name: &str) -> usize {
         index.entries.iter().position(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn changing_commands_keeps_apps_and_rebinds_shortcuts() {
+        let mut index = index();
+        let before = named(&index, "Spotify");
+        let name = index.entries[before].name.as_ptr();
+        index.used(before, "playlists");
+        index.reconfigure(Setting::Commands);
+        let after = named(&index, "Spotify");
+        assert_ne!(before, after);
+        assert_eq!(name, index.entries[after].name.as_ptr());
+        assert_eq!(first(&index, "playlists"), Some("Spotify"));
+        let count = index.entries.len();
+        index.reconfigure(Setting::Windows);
+        assert_eq!(index.entries.len(), count);
+        assert_eq!(first(&index, "playlists"), Some("Spotify"));
+
+        index.learned.picks.clear();
+        index.reconfigure(Setting::Clipboard);
+        assert_eq!(first(&index, "playlists"), None);
+        assert_eq!(first(&index, ""), Some("Spotify"));
+    }
+
+    #[test]
+    fn command_visibility_respects_preferences() {
+        let mut config = config::get().clone();
+        for enabled in [false, true] {
+            (config.commands, config.clipboard, config.windows) = (enabled, enabled, enabled);
+            let commands = Index::commands(&config, &["en".to_string()]);
+            let actions: Vec<_> = commands.iter().filter_map(|entry| match entry.kind {
+                Kind::Command(command) => Some(&command.action),
+                _ => None,
+            }).collect();
+            assert!(actions.iter().any(|action| matches!(action, Action::Settings)));
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Clipboard)), enabled);
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Shell(_))), enabled);
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Window(_))), enabled);
+        }
     }
 
     #[test]
