@@ -540,12 +540,7 @@ impl Launcher {
                 self.hits.clear();
                 self.files.clear();
                 (self.answer, self.pending, self.good) = (None, false, 0);
-                let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
-                let matches = |clip: &clipboard::Clip| {
-                    let start: String = clip.text.chars().take(2000).flat_map(char::to_lowercase).collect();
-                    words.iter().all(|word| start.contains(word))
-                };
-                self.clips = clipboard::with(|clips| clips.iter().enumerate().filter(|(_, clip)| matches(clip)).map(|(at, _)| at).collect());
+                clipboard::with(|clips| clipboard::search(clips, &self.query, &mut self.clips));
             }
         }
         self.motion = None;
@@ -1152,7 +1147,7 @@ impl Launcher {
                 (file.name.clone().into(), brief(&file.folder).into(), icon)
             }
             Some(Row::Clip(at)) => {
-                let (line, time) = clipboard::with(|clips| clips.get(at).map_or_else(Default::default, |clip| (clip.line(), clip.time)));
+                let (line, time) = clipboard::with(|clips| clips.get(at).map_or_else(Default::default, |clip| (clip.line(&self.query), clip.time)));
                 let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
                 let symbol = if line.starts_with("https://") || line.starts_with("http://") { "link" } else { "text.alignleft" };
                 (line.into(), stamp, self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8)))

@@ -1,7 +1,7 @@
 //! --bench [gap_ms] simulates typing after idle gaps. VELA_UNSEEN skips focus timing.
 
 use crate::index::{Entry, Index, Kind};
-use crate::ui;
+use crate::{clipboard, ui};
 use gpui::AsyncApp;
 use objc2::{MainThreadMarker, class, msg_send, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
@@ -30,6 +30,22 @@ fn search(index: &Index, rounds: usize) -> Vec<Duration> {
             let t = Instant::now();
             index.search(std::hint::black_box(query), &mut hits);
             times.push(t.elapsed());
+        }
+    }
+    times
+}
+
+fn clipboard_search() -> Vec<Duration> {
+    // Measure filtering separately from capture, with no system clipboard access.
+    let prefix = "Sample · Text 123 ".repeat(100);
+    let clips: Vec<_> = (0..200).map(|i| clipboard::Clip::new(format!("{prefix} project {i}"), i)).collect();
+    let (mut results, mut times) = (Vec::new(), Vec::new());
+    for _ in 0..250 {
+        for query in ["", "Sample", "project 18", "absent"] {
+            let t = Instant::now();
+            clipboard::search(&clips, std::hint::black_box(query), &mut results);
+            times.push(t.elapsed());
+            std::hint::black_box(&results);
         }
     }
     times
@@ -82,6 +98,7 @@ pub async fn run(cx: &mut AsyncApp, start: Instant, gap: Option<u64>) {
     let name = |i: usize| format!("{} {} {}", words[i % 14], words[i / 14 % 14], i / 196);
     let synthetic = Index::with((0..10_000).map(|i| Entry::new(name(i), &[], Kind::App(String::new()))).collect());
     report("search, 10000 synthetic entries", Duration::from_millis(1), search(&synthetic, 20));
+    report("search, 200 synthetic clips", Duration::from_micros(500), clipboard_search());
 
     let gap = Duration::from_millis(gap.unwrap_or(16));
     let rounds = (8000 / gap.as_millis().max(1) as usize / keystrokes().count()).clamp(2, 9);

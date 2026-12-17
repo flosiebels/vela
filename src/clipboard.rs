@@ -8,6 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 200;
 const LONGEST: usize = 100_000;
+const SEARCH_CHARS: usize = 2_000;
+const PREVIEW_CHARS: usize = 160;
 
 // Skip concealed, transient and auto-generated items, including legacy markers.
 const PRIVATE: [&str; 8] = [
@@ -24,22 +26,62 @@ const PRIVATE: [&str; 8] = [
 pub struct Clip {
     pub text: String,
     pub time: u64,
+    searchable: Box<str>,
 }
 
 impl Clip {
-    pub fn line(&self) -> String {
+    pub fn new(text: String, time: u64) -> Self {
+        let searchable = text.chars().take(SEARCH_CHARS).flat_map(char::to_lowercase).collect();
+        Self { text, time, searchable }
+    }
+
+    // Keep the first matching word in view, even on a line far down a long copy.
+    // Offsets in the lowercased prefix need not be byte offsets in the original.
+    pub fn line(&self, query: &str) -> String {
+        let word = query.split_whitespace().next();
+        let at = word.and_then(|word| self.searchable.find(&word.to_lowercase())).unwrap_or_default();
+        let mut start = 0;
+        if at > 24 {
+            let mut folded = 0;
+            for (i, c) in self.text.char_indices() {
+                if folded + 16 >= at {
+                    start = i;
+                    break;
+                }
+                folded += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            }
+        }
         let mut line = String::new();
-        for word in self.text.split_whitespace() {
-            if line.len() > 200 {
-                break;
+        if start > 0 {
+            line.push('…');
+        }
+        let mut space = false;
+        for c in self.text[start..].trim_start().chars().take(PREVIEW_CHARS) {
+            if c.is_whitespace() {
+                space = true;
+                continue;
             }
-            if !line.is_empty() {
+            if space {
                 line.push(' ');
+                space = false;
             }
-            line.push_str(word);
+            line.push(c);
         }
         line
     }
+}
+
+// Reuse both the normalized prefix and the result buffer between keystrokes.
+pub fn search(clips: &[Clip], query: &str, results: &mut Vec<usize>) {
+    results.clear();
+    if query.trim().is_empty() {
+        results.extend(0..clips.len());
+        return;
+    }
+    let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    results.extend(clips.iter().enumerate().filter_map(|(i, clip)| {
+        words.iter().all(|word| clip.searchable.contains(word)).then_some(i)
+    }));
 }
 
 #[derive(Default)]
@@ -61,7 +103,11 @@ pub fn load() {
     let saved = std::fs::read_to_string(file()).unwrap_or_default();
     let clips = saved.lines().filter_map(|line| {
         let (time, text) = line.split_once('\t')?;
-        Some(Clip { time: time.parse().ok()?, text: unescape(text) })
+        let text = unescape(text);
+        if text.len() > LONGEST || text.trim().is_empty() {
+            return None;
+        }
+        Some(Clip::new(text, time.parse().ok()?))
     });
     STATE.with_borrow_mut(|state| *state = State { clips: clips.take(KEEP).collect(), count: Some(NSPasteboard::generalPasteboard().changeCount()) });
 }
@@ -95,23 +141,40 @@ fn save(clips: &[Clip]) {
     }
 }
 
+// Inspect metadata before requesting text. A different owner can take over
+// between any two pasteboard calls, including while a lazy provider runs.
+fn capture(types: impl IntoIterator<Item = String>, unchanged: impl Fn() -> bool, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    let mut known = false;
+    for kind in types {
+        if PRIVATE.contains(&kind.as_str()) {
+            return None;
+        }
+        known = true;
+    }
+    if !known || !unchanged() {
+        return None;
+    }
+    read().filter(|text| unchanged() && text.len() <= LONGEST && !text.trim().is_empty())
+}
+
 pub fn poll() -> bool {
     let board = NSPasteboard::generalPasteboard();
     let count = board.changeCount();
     if STATE.with_borrow_mut(|state| state.count.replace(count)) == Some(count) {
         return false;
     }
-    let private = board.types().is_some_and(|types| types.to_vec().iter().any(|kind| PRIVATE.contains(&kind.to_string().as_str())));
-    // SAFETY: the type constant is valid for the process lifetime.
-    let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }).filter(|_| !private).map(|text| text.to_string()) else { return false };
-    // Recheck the count in case private text replaced the item after the type check.
-    if text.trim().is_empty() || text.len() > LONGEST || board.changeCount() != count {
-        return false;
-    }
+    let Some(types) = board.types() else { return false };
+    let types = types.to_vec().into_iter().map(|kind| kind.to_string());
+    let read = || {
+        // SAFETY: the type constant is valid for the process lifetime.
+        let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
+        (text.len_utf16() <= LONGEST).then(|| text.to_string())
+    };
+    let Some(text) = capture(types, || board.changeCount() == count, read) else { return false };
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     STATE.with_borrow_mut(|state| {
         state.clips.retain(|clip| clip.text != text);
-        state.clips.insert(0, Clip { text, time });
+        state.clips.insert(0, Clip::new(text, time));
         state.clips.truncate(KEEP);
         save(&state.clips);
     });
@@ -166,6 +229,48 @@ mod tests {
             assert_eq!(unescape(&escape(text)), text);
             assert!(!escape(text).contains('\n'));
         }
-        assert_eq!(Clip { text: "  a\n\tb  c ".into(), time: 0 }.line(), "a b c");
+        assert_eq!(Clip::new("  a\n\tb  c ".into(), 0).line(""), "a b c");
+    }
+
+    #[test]
+    fn never_request_private_or_unidentified_text() {
+        let never = || panic!("requested text");
+        for marker in PRIVATE {
+            assert_eq!(capture(["public.utf8-plain-text".into(), marker.into()], || true, never), None);
+        }
+        assert_eq!(capture([], || true, never), None);
+        assert_eq!(capture(["public.utf8-plain-text".into()], || false, never), None);
+    }
+
+    #[test]
+    fn reject_replaced_empty_or_oversized_text() {
+        let types = || ["public.utf8-plain-text".into()];
+        let same = std::cell::Cell::new(true);
+        let replaced = capture(types(), || same.get(), || {
+            same.set(false);
+            Some("different owner".into())
+        });
+        assert_eq!(replaced, None);
+        for text in [" \t\n".into(), "é".repeat(LONGEST / 2 + 1)] {
+            assert_eq!(capture(types(), || true, || Some(text)), None);
+        }
+        assert_eq!(capture(types(), || true, || Some("  plain  ".into())).as_deref(), Some("  plain  "));
+    }
+
+    #[test]
+    fn search_in_copy_order_and_preview_a_deep_match() {
+        let clips = [
+            Clip::new("Alpha\nBÊTA".into(), 2),
+            Clip::new(format!("{}\nAlpha beta", "İ🐚".repeat(900)), 1),
+            Clip::new(format!("{}alpha", "a".repeat(LONGEST - 5)), 0),
+        ];
+        let mut results = Vec::new();
+        for (text, expected) in [("alpha", &[0, 1][..]), ("  Bêta alpha ", &[0]), ("BETA", &[1]), ("none", &[]), ("\t ", &[0, 1, 2])] {
+            search(&clips, text, &mut results);
+            assert_eq!(results, expected);
+        }
+        let line = clips[1].line("ALPHA");
+        assert!(line.starts_with('…') && line.ends_with("Alpha beta"));
+        assert_eq!(clips[2].line("").len(), PREVIEW_CHARS);
     }
 }

@@ -125,7 +125,7 @@ fn main() {
     if mode == "--window" {
         return windows::try_out(arg, arguments.get(1).and_then(|pid| pid.parse().ok()));
     }
-    if config::get().clipboard {
+    if config::get().clipboard && mode != "--bench" {
         clipboard::load();
     }
 
