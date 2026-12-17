@@ -170,13 +170,15 @@ impl Entry {
         // Any close alias qualifies a typo. All aliases compete for the best score.
         let (mut eligible, mut direct) = (!typo, false);
         let best = self.keys.iter().filter(|key| want & !key.mask == 0).filter_map(|key| {
+            if !typo && let [letter] = needle {
+                let (score, boundary) = fuzzy::single(*letter, &key.text, key.bounds)?;
+                direct |= boundary;
+                return Some(score + 8);
+            }
             let score = fuzzy::score(needle, &key.text, key.bounds)?;
             eligible |= score + key.text.len() as i32 >= 32 * needle.len() as i32 - 15;
             let whole = key.text.windows(needle.len()).any(|part| part == needle);
-            // A single letter inside a word is usually incidental.
-            if whole && !direct && !typo {
-                direct = needle.len() > 1 || key.text.iter().enumerate().any(|(i, &c)| c == needle[0] && key.bounds >> i & 1 != 0);
-            }
+            direct |= whole && !typo;
             Some(if whole { score + 8 * needle.len() as i32 } else { score })
         }).max()?;
         eligible.then_some((best, direct))
