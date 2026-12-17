@@ -67,7 +67,7 @@ Turning off learning pauses it and hides earlier choices. Turning off file searc
 
 ### Clipboard history
 
-On a new installation, turn on **Clipboard history** in Settings → Clipboard to start recording. Copies stay in memory until Vela quits. **Save between launches** writes only new copies to disk. Turning that option off removes the saved file and keeps the current list in memory. Upgrading preserves the previous setting for anyone already using saved history.
+On a new installation, turn on **Clipboard history** in Settings → Clipboard to start recording. Copies stay in memory until Vela quits. **Save between launches** writes only new copies to disk. Turning that option off removes the saved file and keeps the current list in memory. **Paste on Return** is a separate choice and needs Accessibility access. Upgrading preserves the previous behavior for anyone already using saved history.
 
 Press **⌃⌥V** to open history. Search words can appear in any order in the first 2,000 characters of each entry. Vela skips blank text, copies larger than 100,000 UTF-8 bytes and items marked concealed, transient or auto-generated. Some apps leave sensitive text unmarked. Pause before copying anything you want to keep out of history.
 
@@ -76,7 +76,7 @@ Press **⌃⌥V** to open history. Search words can appear in any order in the f
 | ⌘P | Pause or resume capture. The choice survives a restart. Copies made while paused stay out of history. |
 | ⇧⌘⌫ | Remove the selected entry from Vela, leaving the system clipboard alone. |
 | ⌘C | Copy the entry without pasting. Selected search text takes precedence. |
-| Return | Copy the entry and paste it into the previous app if Accessibility access is available. |
+| Return | Copy the entry. With **Paste on Return** enabled and Accessibility allowed, also paste it if the previous app is still active and the clipboard is unchanged. |
 
 Turning history off or choosing **Clear clipboard history** clears Vela’s list and its saved file. Neither action clears the macOS clipboard.
 

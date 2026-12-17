@@ -98,6 +98,7 @@ pub fn search(clips: &[Clip], query: &str, results: &mut Vec<usize>) {
 struct State {
     clips: Vec<Clip>,
     count: Option<isize>,
+    revision: u64,
 }
 
 // A copy either moves an existing item to the front or inserts a new item.
@@ -117,8 +118,19 @@ impl Change {
 }
 
 impl State {
-    fn changed(&mut self, count: isize) -> bool {
-        self.count.replace(count).is_some_and(|old| old != count)
+    fn skip(&mut self, count: Option<isize>) {
+        self.count = count;
+        // Even a clear or pause on the same pasteboard invalidates a lazy read.
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn begin_read(&mut self, count: isize) -> Option<u64> {
+        if self.count == Some(count) {
+            return None;
+        }
+        let before = self.count;
+        self.skip(Some(count));
+        before.map(|_| self.revision)
     }
 
     fn record(&mut self, text: String, time: u64, save: bool) -> Change {
@@ -189,7 +201,7 @@ pub fn load() {
 pub fn skip_current() {
     let recording = config::get().recording();
     let count = recording.then(|| NSPasteboard::generalPasteboard().changeCount());
-    STATE.with_borrow_mut(|state| state.count = count);
+    STATE.with_borrow_mut(|state| state.skip(count));
 }
 
 fn escape(text: &str) -> String {
@@ -274,8 +286,14 @@ pub fn forget_saved() {
 // Inspect metadata before requesting text. A different owner can take over
 // between any two pasteboard calls, including while a lazy provider runs.
 fn capture(types: impl IntoIterator<Item = String>, unchanged: impl Fn() -> bool, read: impl FnOnce() -> Option<String>) -> Option<String> {
-    let mut types = types.into_iter().peekable();
-    if types.peek().is_none() || types.any(|kind| PRIVATE.contains(&kind.as_str())) || !unchanged() {
+    let mut plain = false;
+    for kind in types {
+        if PRIVATE.contains(&kind.as_str()) {
+            return None;
+        }
+        plain |= matches!(kind.as_str(), "public.utf8-plain-text" | "NSStringPboardType");
+    }
+    if !plain || !unchanged() {
         return None;
     }
     read().filter(|text| unchanged() && text.len() <= LONGEST && !text.trim().is_empty())
@@ -301,9 +319,7 @@ pub fn poll() -> Option<Change> {
     };
     let board = NSPasteboard::generalPasteboard();
     let count = board.changeCount();
-    if !STATE.with_borrow_mut(|state| state.changed(count)) {
-        return None;
-    }
+    let revision = STATE.with_borrow_mut(|state| state.begin_read(count))?;
     let text = read_text(&board, count)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     // A provider can run the event loop while supplying its text.
@@ -311,13 +327,16 @@ pub fn poll() -> Option<Change> {
     if !config.recording() || config.clipboard_save != save {
         return None;
     }
-    Some(STATE.with_borrow_mut(|state| {
+    STATE.with_borrow_mut(|state| {
+        if state.revision != revision {
+            return None;
+        }
         let change = state.record(text, time, save);
         if save {
             WRITER.queue(state.snapshot());
         }
-        change
-    }))
+        Some(change)
+    })
 }
 
 pub fn stamp(time: u64) -> String {
@@ -346,9 +365,10 @@ pub fn with<R>(f: impl FnOnce(&[Clip]) -> R) -> R {
 }
 
 fn write_text(board: &NSPasteboard, text: &str) -> Option<isize> {
-    board.clearContents();
+    let count = board.clearContents();
     // SAFETY: the type constant is valid for the process lifetime.
-    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }).then(|| board.changeCount())
+    let written = board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    (written && board.changeCount() == count).then_some(count)
 }
 
 pub fn copy(text: &str) -> Option<isize> {
@@ -359,7 +379,7 @@ pub fn copy_entry(at: usize) -> Option<isize> {
     let text = with(|clips| clips.get(at).map(|clip| clip.text.clone()))?;
     let count = copy(&text)?;
     // Reusing a session-only entry must not make it persistent.
-    STATE.with_borrow_mut(|state| state.count = Some(count));
+    STATE.with_borrow_mut(|state| state.skip(Some(count)));
     Some(count)
 }
 
@@ -419,6 +439,7 @@ mod tests {
             assert_eq!(capture(["public.utf8-plain-text".into(), marker.into()], || true, never), None);
         }
         assert_eq!(capture([], || true, never), None);
+        assert_eq!(capture(["public.png".into(), "public.file-url".into()], || true, never), None);
         assert_eq!(capture(["public.utf8-plain-text".into()], || false, never), None);
     }
 
@@ -459,13 +480,16 @@ mod tests {
     #[test]
     fn start_and_resume_skip_the_current_copy() {
         let mut state = State::default();
-        assert!(!state.changed(4));
-        assert!(!state.changed(4));
-        assert!(state.changed(5));
-        state.count = None;
-        assert!(!state.changed(20));
-        assert!(state.changed(21));
-        assert!(!state.changed(21));
+        assert!(state.begin_read(4).is_none());
+        assert!(state.begin_read(4).is_none());
+        let reading = state.begin_read(5).unwrap();
+        state.skip(Some(5));
+        assert_ne!(reading, state.revision);
+        assert!(state.begin_read(5).is_none());
+        state.skip(None);
+        assert!(state.begin_read(20).is_none());
+        assert!(state.begin_read(21).is_some());
+        assert!(state.begin_read(21).is_none());
     }
 
     #[test]

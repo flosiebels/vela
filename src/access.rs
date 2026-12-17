@@ -30,7 +30,7 @@ pub fn allowed(what: u8) -> bool {
 // macOS tracks key posting and window control separately.
 pub fn wanted() -> u8 {
     let config = crate::config::get();
-    (config.clipboard as u8 * KEYS) | (config.windows as u8 * WINDOWS)
+    (config.clipboard_paste as u8 * KEYS) | (config.windows as u8 * WINDOWS)
 }
 
 fn record(permission: u8, granted: bool) -> bool {

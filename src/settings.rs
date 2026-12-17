@@ -149,6 +149,7 @@ pub fn state(setting: Setting) -> bool {
         Setting::Files => config.files,
         Setting::Clipboard => config.clipboard,
         Setting::ClipboardSave => config.clipboard_save,
+        Setting::ClipboardPaste => config.clipboard_paste,
         Setting::MenuIcon => config.menu_icon,
         Setting::Commands => config.commands,
         Setting::History => config.history,
@@ -189,6 +190,7 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
             config::update(|config| {
                 config.clipboard = on;
                 config.clipboard_save = false;
+                config.clipboard_paste = false;
                 config.clipboard_paused = false;
             });
             if on {
@@ -208,6 +210,7 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
             // Copies made before this setting changed keep their previous scope.
             clipboard::skip_current();
         }
+        Setting::ClipboardPaste => config::update(|config| config.clipboard_paste = on && config.clipboard),
         Setting::Windows => {
             config::update(|config| config.windows = on);
             hotkey::windows(on);
@@ -220,14 +223,14 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
             refresh();
         }
     }
-    if matches!(setting, Setting::Clipboard | Setting::Windows) {
+    if matches!(setting, Setting::Clipboard | Setting::ClipboardPaste | Setting::Windows) {
         cx.spawn(async move |cx| {
             cx.background_executor().spawn(async { access::look_for_keys() }).await;
             let _ = cx.update(redraw);
         }).detach();
     }
     match setting {
-        Setting::Compact | Setting::ClipboardSave | Setting::Drag => ui::redraw(cx),
+        Setting::Compact | Setting::ClipboardSave | Setting::ClipboardPaste | Setting::Drag => ui::redraw(cx),
         Setting::MenuIcon | Setting::Login => {}
         _ => ui::reconfigure(setting, cx),
     }
@@ -653,11 +656,13 @@ impl Settings {
             rows.push(row(t("hotkey.title"), self.recorder(hotkey::CLIPBOARD, colors, cx)));
             let detail = if config.clipboard_save { t("settings.clipboard.save.description") } else { t("settings.clipboard.memory.description") };
             rows.push(detailed(t("settings.clipboard.save.title"), detail, self.switch("save clips", Setting::ClipboardSave, cx), colors));
-            if !access::allowed(access::KEYS) {
-                let privacy = self.button("paste access", t("settings.tab.privacy.title"), colors)
-                    .on_click(cx.listener(|this, _, _, cx| this.show(Tab::Privacy, cx)));
-                rows.push(detailed(t("action.paste"), t("settings.clipboard.paste.description"), privacy, colors));
-            }
+            let needs_access = config.clipboard_paste && !access::allowed(access::KEYS);
+            let detail = if needs_access { t("settings.clipboard.paste.description") } else { t("settings.clipboard.paste.behavior") };
+            let paste = div().flex().gap(px(10.0)).items_center()
+                .when(needs_access, |row| row.child(self.button("paste access", t("settings.tab.privacy.title"), colors)
+                    .on_click(cx.listener(|this, _, _, cx| this.show(Tab::Privacy, cx)))))
+                .child(self.switch("paste", Setting::ClipboardPaste, cx));
+            rows.push(detailed(t("settings.clipboard.paste.title"), detail, paste, colors));
         }
         let mut page = page().child(self.noted(card(rows, colors), self.about == hotkey::CLIPBOARD, colors));
         if config.clipboard || clipboard::disk_error() {
@@ -711,7 +716,7 @@ impl Settings {
             if access::allowed(wanted) {
                 allowed.push(row(title, quiet(t("permission.allowed"))));
             } else {
-                let pasting = config.clipboard.then(|| t("permission.accessibility.paste"));
+                let pasting = config.clipboard_paste.then(|| t("permission.accessibility.paste"));
                 let moving = config.windows.then(|| t("permission.accessibility.windows"));
                 let detail = [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ");
                 let request = self.button("ask keys", t("permission.allow"), colors)

@@ -635,7 +635,7 @@ impl Launcher {
 
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
-        self.paste_target = if mode == Mode::Clipboard {
+        self.paste_target = if mode == Mode::Clipboard && config::get().clipboard_paste {
             native::front_pid().filter(|pid| *pid != std::process::id() as i32)
         } else {
             None
@@ -782,12 +782,14 @@ impl Launcher {
             Some(Row::Calc(result)) if real => _ = clipboard::copy(&result),
             Some(Row::Clip(at)) if real => {
                 let Some(count) = clipboard::copy_entry(at) else { return };
-                if let Some(target) = self.paste_target.filter(|_| access::allowed(access::KEYS)) {
+                if let Some(target) = self.paste_destination() {
                     // Allow focus to return. If the destination or pasteboard
                     // changed in the meantime, leave this as a copy only.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(80)).await;
-                        if !visible() && native::front_pid() == Some(target) && clipboard::unchanged(count) {
+                        if config::get().clipboard_paste && access::allowed(access::KEYS)
+                            && !visible() && native::front_pid() == Some(target) && clipboard::unchanged(count)
+                        {
                             access::paste();
                         }
                     })
@@ -869,6 +871,10 @@ impl Launcher {
         let Some(path) = self.path(self.sel) else { return };
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(path))]));
         later(cx, hide);
+    }
+
+    fn paste_destination(&self) -> Option<i32> {
+        self.paste_target.filter(|_| config::get().clipboard_paste && access::allowed(access::KEYS))
     }
 
     fn copy_clip(&self, cx: &mut Context<Self>) {
@@ -1257,7 +1263,7 @@ impl Launcher {
 
     fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
-            Some(Row::Clip(_)) if self.paste_target.is_some() && access::allowed(access::KEYS) => (t("action.paste"), false),
+            Some(Row::Clip(_)) if self.paste_destination().is_some() => (t("action.paste"), false),
             Some(Row::Calc(_) | Row::Clip(_)) => (t("action.copy"), false),
             Some(Row::Link(_)) => (t("action.open"), false),
             Some(Row::File(_)) => (t("action.open"), true),
@@ -1308,7 +1314,7 @@ impl Launcher {
             if !self.clips.is_empty() {
                 bar = bar.child(button("remove clip").child(t("action.remove")).child(keycap("⇧ ⌘ ⌫", colors))
                     .on_click(cx.listener(|this, _, _, cx| this.remove_clip(cx))));
-                if self.paste_target.is_some() && access::allowed(access::KEYS) && self.selection().is_empty() {
+                if self.paste_destination().is_some() && self.selection().is_empty() {
                     bar = bar.child(button("copy clip").child(t("action.copy")).child(keycap("⌘ C", colors))
                         .on_click(cx.listener(|this, _, _, cx| this.copy_clip(cx))));
                 }

@@ -39,6 +39,7 @@ pub enum Setting {
     Files,
     Clipboard,
     ClipboardSave,
+    ClipboardPaste,
     MenuIcon,
     Login,
     Commands,

@@ -18,6 +18,7 @@ pub struct Config {
     pub files: bool,
     pub clipboard: bool,
     pub clipboard_save: bool,
+    pub clipboard_paste: bool,
     pub clipboard_paused: bool,
     pub drag: bool,
     pub position: (f64, f64), // top center as fractions from the screen's bottom left
@@ -46,6 +47,7 @@ const DEFAULT: Config = Config {
     files: true,
     clipboard: false,
     clipboard_save: false,
+    clipboard_paste: false,
     clipboard_paused: false,
     drag: true,
     position: PLACE,
@@ -87,7 +89,7 @@ pub fn load(test: bool) {
 fn parse(settings: &str, test: bool) -> Config {
     let mut config = DEFAULT;
     let (mut legacy_history, mut remember_queries) = (false, None);
-    let mut save_clips = None;
+    let (mut save_clips, mut paste_clips, mut pause_clips) = (None, None, None);
     config.hotkeys[LAUNCHER] = "alt+space".into();
     if test {
         config.windows = false;
@@ -116,7 +118,8 @@ fn parse(settings: &str, test: bool) -> Config {
             "files" => config.files = on,
             "clipboard" => config.clipboard = on,
             "clipboard_save" => save_clips = Some(on),
-            "clipboard_paused" => config.clipboard_paused = on,
+            "clipboard_paste" => paste_clips = Some(on),
+            "clipboard_paused" => pause_clips = Some(on),
             "clipboard_hotkey" => config.hotkeys[CLIPBOARD] = value.into(),
             "drag" => config.drag = on,
             "position" => {
@@ -135,10 +138,12 @@ fn parse(settings: &str, test: bool) -> Config {
     // Older installations had one preference for both ranking and recall.
     // Preserve that choice, including when learning is temporarily paused.
     config.remember_queries = remember_queries.unwrap_or(legacy_history);
-    // Older versions always wrote the history when it was enabled. Respect
-    // existing installations without opting a new installation into capture.
-    config.clipboard_save = config.clipboard && save_clips.unwrap_or(true);
-    config.clipboard_paused &= config.clipboard;
+    // Older versions saved copies and pasted on Return when permitted.
+    // A new installation opts in to these features separately.
+    let legacy = save_clips.is_none() && paste_clips.is_none() && pause_clips.is_none();
+    config.clipboard_save = config.clipboard && save_clips.unwrap_or(legacy);
+    config.clipboard_paste = config.clipboard && paste_clips.unwrap_or(legacy);
+    config.clipboard_paused = config.clipboard && pause_clips.unwrap_or(false);
     config
 }
 
@@ -164,7 +169,7 @@ pub fn save_failed() -> bool {
 fn serialize(config: &Config) -> String {
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paste = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkeys[LAUNCHER],
         THEMES[config.theme.min(2) as usize],
         config.language,
@@ -176,6 +181,7 @@ fn serialize(config: &Config) -> String {
         yes_no(config.files),
         yes_no(config.clipboard),
         yes_no(config.clipboard_save),
+        yes_no(config.clipboard_paste),
         yes_no(config.clipboard_paused),
         config.hotkeys[CLIPBOARD],
         yes_no(config.drag),
@@ -217,6 +223,7 @@ mod tests {
             ("", (false, false, false)),
             ("clipboard = no\nclipboard_save = yes\nclipboard_paused = yes", (false, false, false)),
             ("clipboard = yes", (true, true, false)),
+            ("clipboard = yes\nclipboard_paste = yes", (true, false, false)),
             ("clipboard = yes\nclipboard_save = no\nclipboard_paused = yes", (true, false, true)),
             ("clipboard_save = yes\nclipboard = yes", (true, true, false)),
             ("clipboard = yes\nclipboard_save = invalid", (true, false, false)),
@@ -225,6 +232,22 @@ mod tests {
             for value in [&config, &parse(&serialize(&config), false)] {
                 assert_eq!((value.clipboard, value.clipboard_save, value.clipboard_paused), expected);
             }
+        }
+    }
+
+    #[test]
+    fn clipboard_pasting_is_independent_of_storage_and_window_access() {
+        for (settings, paste) in [
+            ("windows = yes", false),
+            ("clipboard = yes", true),
+            ("clipboard = yes\nclipboard_save = yes", false),
+            ("clipboard = yes\nclipboard_save = no\nclipboard_paste = yes", true),
+            ("clipboard = no\nclipboard_paste = yes", false),
+            ("clipboard = yes\nclipboard_paste = no\nwindows = yes", false),
+        ] {
+            let config = parse(settings, false);
+            assert_eq!(config.clipboard_paste, paste);
+            assert_eq!(parse(&serialize(&config), false).clipboard_paste, paste);
         }
     }
 
