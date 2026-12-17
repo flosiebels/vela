@@ -518,17 +518,16 @@ impl Launcher {
         match self.mode {
             Mode::Search => {
                 let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
-                let query = files::Query::new(&self.query);
-                let enabled = config::get().files;
-                self.good = if enabled && query.hinted() {
+                let query = (config::get().files && self.query.trim().len() >= 2).then(|| files::Query::new(&self.query));
+                self.good = if query.as_ref().is_some_and(files::Query::hinted) {
                     self.index.prioritize_exact_nonfiles(&self.query, &mut self.hits)
                 } else {
                     self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count()
                 };
                 self.answer = answer(&self.query);
                 self.clips.clear();
-                self.pending = enabled && self.query.trim().len() >= 2;
-                if self.pending {
+                self.pending = query.is_some();
+                if let Some(query) = query {
                     // Keep matching files visible while Spotlight catches up.
                     query.refresh(&mut self.files);
                     deduplicate(&self.index, &mut self.hits, &mut self.files);

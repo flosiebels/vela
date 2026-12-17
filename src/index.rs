@@ -407,15 +407,26 @@ impl Index {
             entries.push(Entry::new(name, &aliases, Kind::Pane { id, path }));
         }
         let learned = Learned::load();
-        crate::access::look_for_disk();
+        if config.files {
+            crate::access::look_for_disk();
+        }
+        Self::add_files(&mut entries, &learned, config.files);
+        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
+        index.tune();
+        index
+    }
+
+    // The local index can surface a learned file even without a Spotlight query.
+    // Leave the ranking data intact, but don't even stat those paths when disabled.
+    fn add_files(entries: &mut Vec<Entry>, learned: &Learned, enabled: bool) {
+        if !enabled {
+            return;
+        }
         for path in learned.files.keys().filter(|path| crate::access::guarded(path) || Path::new(path).exists()) {
             if let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) {
                 entries.push(Entry::new(name.to_string(), &[], Kind::File(path.clone())));
             }
         }
-        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
-        index.tune();
-        index
     }
 
     fn tune(&mut self) {
@@ -543,6 +554,22 @@ mod tests {
 
     fn named(index: &Index, name: &str) -> usize {
         index.entries.iter().position(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn disabled_file_search_excludes_learned_files_and_shortcuts() {
+        let mut learned = Learned::default();
+        learned.note("Cargo.toml", true, "shortcut", "shortcut");
+        let mut entries = vec![app("Mail")];
+        Index::add_files(&mut entries, &learned, false);
+        let mut index = Index { learned, ..Index::with(entries) };
+        index.tune();
+        assert_eq!(first(&index, ""), Some("Mail"));
+        assert_eq!(first(&index, "cargo"), None);
+        assert_eq!(first(&index, "shortcut"), None);
+        Index::add_files(&mut index.entries, &index.learned, true);
+        index.tune();
+        assert_eq!(first(&index, "shortcut"), Some("Cargo.toml"));
     }
 
     #[test]

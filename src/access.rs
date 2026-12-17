@@ -66,17 +66,12 @@ pub fn look_for_disk() -> bool {
 
 // Suppress the warning until the first check finishes.
 pub fn missing() -> bool {
-    ALLOWED.load(Ordering::Relaxed) & (FULL_DISK | LOOKED) == LOOKED
+    ALLOWED.load(Ordering::Relaxed) & (FULL_DISK | LOOKED) == LOOKED && crate::config::get().files
 }
 
 pub fn guarded(path: &str) -> bool {
     let home = home();
     !allowed(FULL_DISK) && ["Desktop", "Documents", "Downloads"].iter().any(|folder| std::path::Path::new(path).starts_with(home.join(folder)))
-}
-
-pub fn check() {
-    look_for_disk();
-    look_for_keys();
 }
 
 // Request window access first. It usually covers key posting too.

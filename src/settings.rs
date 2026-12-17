@@ -431,7 +431,12 @@ impl Settings {
 
     fn look(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async { (refresh(), access::check()) }).await;
+            cx.background_executor().spawn(async {
+                refresh();
+                if config::get().files {
+                    access::look_for_disk();
+                }
+            }).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -637,7 +642,10 @@ impl Settings {
             true => row(title, quiet(t("permission.allowed"))),
             false => detailed(title, why, self.button(id, t("permission.allow"), colors).on_click(move |_, _, _| access::open_settings(what)), colors),
         };
-        let (mut allowed, wanted) = (vec![access(t("permission.disk.title"), "ask disk", access::FULL_DISK, format!("{}. {}", t("permission.disk.description"), t("permission.disk.reopen")))], access::wanted());
+        let (mut allowed, wanted) = (Vec::new(), access::wanted());
+        if config.files {
+            allowed.push(access(t("permission.disk.title"), "ask disk", access::FULL_DISK, format!("{}. {}", t("permission.disk.description"), t("permission.disk.reopen"))));
+        }
         if wanted != 0 {
             let pasting = config.clipboard.then(|| t("permission.accessibility.paste"));
             let moving = config.windows.then(|| t("permission.accessibility.windows"));
@@ -666,12 +674,12 @@ impl Settings {
         ];
         let read = vec![
             row(t("settings.privacy.read.apps.title"), quiet(t("settings.privacy.read.apps.description"))),
-            row(t("settings.privacy.read.files.title"), quiet(t("settings.privacy.read.files.description"))),
+            row(t("settings.privacy.read.files.title"), quiet(if config.files { t("settings.privacy.read.files.description") } else { t("state.off") })),
             row(t("settings.privacy.read.clipboard.title"), quiet(t("settings.privacy.read.clipboard.description"))),
             row(t("windows.title"), quiet(t("settings.privacy.read.windows.description"))),
         ];
         page()
-            .child(section(t("settings.privacy.permissions.title"), card(allowed, colors), colors))
+            .children((!allowed.is_empty()).then(|| section(t("settings.privacy.permissions.title"), card(allowed, colors), colors)))
             .child(section(t("settings.privacy.sent.title"), card(sent, colors), colors))
             .child(section(t("settings.privacy.stored.title"), card(stored, colors), colors))
             .child(section(t("settings.privacy.read.title"), card(read, colors), colors))

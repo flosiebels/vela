@@ -91,7 +91,9 @@ fn main() {
             println!("{:>7.2} uses  {:>5}  {:<36} {kind}", hit.usage, hit.score, entry.name);
         }
         println!("{} of {} entries in {took:.1?}; languages {:?}; calculator: {:?}", hits.len(), index.entries.len(), lang::spoken(), calc::eval(text, lang::code() == "en"));
-        println!("Full Disk Access: {}", if access::missing() { "missing" } else { "allowed" });
+        if config::get().files {
+            println!("Full Disk Access: {}", if access::missing() { "missing" } else { "allowed" });
+        }
         return;
     }
     if mode == "--files" {
@@ -173,12 +175,13 @@ fn main() {
                 if config::get().files {
                     files::warm();
                 }
-                access::check();
             });
             std::thread::spawn(update::watch);
             let _ = cx.update(|cx| {
-                let ask = !config::get().asked && !access::look_for_disk();
-                if first_run || !config::get().asked {
+                // Index::load already probed for disk access when file search is on.
+                let asked = config::get().asked;
+                let ask = !asked && access::missing();
+                if first_run || !asked {
                     config::update(|config| config.asked = true);
                 }
                 if ask {
