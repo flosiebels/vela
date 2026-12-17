@@ -49,6 +49,16 @@ fn bake(width: f64, height: f64, draw: impl FnOnce()) -> Option<Image> {
     CGBitmapContextCreateImage(Some(&*context))
 }
 
+// Window captures inherit the display's ICC profile. Convert the pixels to
+// standard sRGB so a shared preview doesn't include local display metadata.
+pub fn preview(image: &CGImage) -> Option<Image> {
+    let width = CGImage::width(Some(image)) as f64 / SCALE;
+    let height = CGImage::height(Some(image)) as f64 / SCALE;
+    let (context, _pixels, ..) = paint(width, height, || {})?;
+    CGContext::draw_image(Some(&context), NSRect::new(NSPoint::ZERO, NSSize::new(width, height)), Some(image));
+    CGBitmapContextCreateImage(Some(&context))
+}
+
 // GPUI expects straight alpha.
 fn sprite(width: f64, height: f64, draw: impl FnOnce()) -> Option<Sprite> {
     let (context, mut pixels, columns, rows) = paint(width, height, draw)?;

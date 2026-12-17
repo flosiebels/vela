@@ -48,6 +48,18 @@ fn preview_isolated_history_controls() {
         assert!(status.success(), "failed to render {name}");
         let png = fs::read(image).unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // A window capture can inherit a machine-specific display profile.
+        // Check the metadata chunks, leaving the compressed pixels alone.
+        let mut chunks = &png[8..];
+        let mut srgb = false;
+        while !chunks.is_empty() {
+            let size = u32::from_be_bytes(chunks[..4].try_into().unwrap()) as usize;
+            let kind = &chunks[4..8];
+            assert_ne!(kind, b"iCCP");
+            srgb |= kind == b"sRGB";
+            chunks = &chunks[size + 12..];
+        }
+        assert!(srgb);
         u32::from_be_bytes(png[20..24].try_into().unwrap())
     };
     let read = |file: &str| fs::read_to_string(preview.join(file)).unwrap();

@@ -5,6 +5,7 @@ use crate::{clipboard, ui};
 use gpui::AsyncApp;
 use objc2::{MainThreadMarker, class, msg_send, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -160,8 +161,8 @@ pub async fn run(cx: &mut AsyncApp, start: Instant, gap: Option<u64>) {
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
-    fn CGWindowListCreateImage(bounds: NSRect, option: u32, window: u32, image: u32) -> *mut c_void;
-    fn CGWindowListCreateImageFromArray(bounds: NSRect, windows: *const c_void, image: u32) -> *mut c_void;
+    fn CGWindowListCreateImage(bounds: NSRect, option: u32, window: u32, image: u32) -> *mut CGImage;
+    fn CGWindowListCreateImageFromArray(bounds: NSRect, windows: *const c_void, image: u32) -> *mut CGImage;
     fn CFArrayCreate(allocator: *const c_void, values: *const *const c_void, count: isize, callbacks: *const c_void) -> *const c_void;
     fn CGImageDestinationCreateWithURL(url: &NSURL, kind: &NSString, count: usize, options: *const c_void) -> *mut c_void;
     fn CGImageDestinationAddImage(destination: *mut c_void, image: *mut c_void, properties: *const c_void);
@@ -218,6 +219,9 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
     };
     wait.timer(Duration::from_millis(700)).await;
     ui::flush();
+    if window <= 0 || MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).windowWithWindowNumber(window)).is_none() {
+        return eprintln!("preview window unavailable");
+    }
     // SAFETY: plain framework calls; the process exits right after, so nothing is released.
     unsafe {
         let null = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
@@ -244,9 +248,7 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
         } else {
             image = CGWindowListCreateImage(null, 1 << 3, window as u32, 1 << 3);
         }
-        if image.is_null() || !save(image, path) {
-            eprintln!("could not capture the window");
-        }
+        picture(image.as_ref().and_then(crate::art::preview), path);
     }
 }
 
@@ -292,7 +294,7 @@ fn picture(image: Option<crate::art::Image>, path: &str) {
     match image {
         // SAFETY: `image` is a CGImage that lives until the end of this function.
         Some(image) if unsafe { save(objc2_core_foundation::CFRetained::as_ptr(&image).as_ptr().cast(), path) } => {}
-        _ => eprintln!("could not draw {path}"),
+        _ => eprintln!("could not save image"),
     }
 }
 

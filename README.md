@@ -28,9 +28,9 @@ Download `Vela.dmg` from the [latest release](https://github.com/flosiebels/vela
 
 ## Network
 
-One connection: Vela asks GitHub whether there is a newer version of it, when it starts and every 15 minutes, and downloads the one it finds. If GitHub does not answer or the download fails, it tries again, sooner at first and then less often. Nothing about you or your Mac is sent. No telemetry, no crash reports.
+Official builds contact GitHub for updates. By default, Vela checks at launch and every 15 minutes and downloads newer versions. It backs off after failed attempts. GitHub sees your IP address when you connect. Vela sends no search terms, clipboard contents, file names, analytics or crash reports. Opening a web link hands it to your default browser.
 
-How much of that happens on its own is yours to say, in Settings under Updates:
+Choose how updates work in Settings under Updates.
 
 | | |
 | --- | --- |
@@ -39,7 +39,7 @@ How much of that happens on its own is yours to say, in Settings under Updates:
 | Check automatically | Only looks. Return on the row downloads and installs. |
 | Check manually | Connects to nothing until you run "Check for Updates". |
 
-An update is installed only if it is newer and signed by the same developer as the Vela you have. A copy you build yourself has no updater and connects to nothing.
+An update is installed only if it is newer and signed by the same developer as the Vela you have. Source builds omit the updater by default.
 
 macOS's own `curl` does the asking and the downloading, so the binary still links no networking code:
 
@@ -55,7 +55,7 @@ Window controls request Accessibility when you first use them. You can also revi
 
 ## Local data
 
-Vela keeps its settings, learned selections and any saved clipboard history in `~/Library/Application Support/Vela`. These files are plain text. New writes use owner-only permissions. A downloaded update waits in the same folder. Settings → Privacy shows which features are active and opens the folder in Finder.
+Vela keeps its settings, learned selections and any saved clipboard history in `~/Library/Application Support/Vela`. These files are plain text. New writes use owner-only permissions. A downloaded update waits in the same folder. Settings → Privacy shows which features are active and opens the folder in Finder. [See an example of the Privacy page in a source build](docs/privacy.png).
 
 ### Search history
 
@@ -69,7 +69,7 @@ Turning off learning pauses it and hides earlier choices. Turning off file searc
 
 On a new installation, turn on **Clipboard history** in Settings → Clipboard to start recording. Copies stay in memory until Vela quits. **Save between launches** writes only new copies to disk. Turning that option off removes the saved file and keeps the current list in memory. **Paste on Return** is a separate choice and needs Accessibility access. Upgrading preserves the previous behavior for anyone already using saved history.
 
-Press **⌃⌥V** to open history. Search words can appear in any order in the first 2,000 characters of each entry. A preview highlights matching words and shows a color swatch for a hex code like `#278AC5` or `#39C`. Vela never fetches a preview of a copied link.
+Press **⌃⌥V** to open [clipboard history](docs/clipboard.png). Search words can appear in any order in the first 2,000 characters of each entry. A preview highlights matching words and shows a color swatch for a hex code like `#278AC5` or `#39C`. Vela never fetches a preview of a copied link.
 
 Vela skips blank text, copies larger than 100,000 UTF-8 bytes and items marked concealed, transient or auto-generated. Some apps leave sensitive text unmarked. Pause before copying anything you want to keep out of history.
 
@@ -101,7 +101,7 @@ open /Applications/Vela.app
 
 ### Previewing the interface
 
-The `--shot` command uses `~/Library/Application Support/Vela Preview` for settings and sample history. It only lists system apps and skips Spotlight, live clipboard access and global shortcut registration. Use fictional data in this profile. Anything visible in the window, including your search text, can appear in the image.
+The `--shot` command uses `~/Library/Application Support/Vela Preview` for settings and sample history. It only lists system apps and skips Spotlight, live clipboard access and global shortcut registration. It exports sRGB images without the display’s own color profile. Use fictional data in this profile. Anything visible in the window, including your search text, can appear in the image.
 
 To generate sample images and check the history controls in a disposable profile, run this from a logged-in macOS session with a Latin keyboard layout.
 
