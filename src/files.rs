@@ -436,6 +436,33 @@ mod tests {
     use std::{pin::Pin, task::Context};
 
     #[test]
+    fn localized_queries_reorder_the_same_results_as_the_requested_type_changes() {
+        // Reuse the current list while the next Spotlight pass runs. Popularity
+        // breaks ties but must not outweigh an explicit type, even after edits.
+        let mut files = vec![Found::sample("Workshop", true, 500.0), Found::sample("Workshop.txt", false, 400.0)];
+        for ext in ["pdf", "png", "mov", "mp3", "csv", "pptx"] {
+            files.push(Found::sample(&format!("Workshop.{ext}"), false, 1.0));
+        }
+        for (at, (code, ..)) in crate::lang::LANGUAGES.iter().enumerate() {
+            for (key, first) in [
+                ("files.hint.folder", "Workshop"), ("files.hint.file", "Workshop.txt"), ("files.hint.document", "Workshop.txt"),
+                ("files.hint.pdf", "Workshop.pdf"), ("files.hint.image", "Workshop.png"), ("files.hint.video", "Workshop.mov"),
+                ("files.hint.audio", "Workshop.mp3"), ("files.hint.spreadsheet", "Workshop.csv"), ("files.hint.presentation", "Workshop.pptx"),
+            ] {
+                let keyword = crate::lang::translate(at, key);
+                for phrase in keyword.split(',').map(str::trim) {
+                    Query::new(&format!("Workshop {phrase}")).refresh(&mut files);
+                    assert_eq!(files.len(), 8, "{code} {phrase}");
+                    assert_eq!(files[0].name, first, "{code} {phrase}");
+                }
+            }
+        }
+        Query::new("Workshop").refresh(&mut files);
+        assert_eq!(files[0].name, "Workshop");
+        assert!(files.iter().all(|file| !file.preferred()));
+    }
+
+    #[test]
     fn folder_search_uses_type_and_name_separately() {
         for text in ["palcase folder", "Folders  PALCASE", "  PalCase Ordner ", "directory PalCase"] {
             let query = Query::new(text);
