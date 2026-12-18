@@ -215,16 +215,42 @@ impl IconSource {
     }
 }
 
-// A learned file normally keeps its index rank. When it matches the requested
-// type, keep the Spotlight copy so it ranks with the other preferred results.
-fn deduplicate(index: &Index, hits: &mut Vec<Hit>, files: &mut Vec<Found>) {
+// Return the number of index hits to display above Spotlight.
+fn search_index(index: &Index, text: &str, query: Option<&files::Query>, hits: &mut Vec<Hit>) -> usize {
+    let enough = 24 * index.search(text, hits) as i32;
+    if query.is_some_and(files::Query::hinted) {
+        return index.prioritize_exact_nonfiles(text, hits);
+    }
+    let strong = |hit: &Hit| hit.usage > 0.0 || hit.score >= enough;
+    if let Some(query) = query.filter(|q| q.predicting()) {
+        // A shortcut learned for "x folder" also fires for "x folde".
+        // Keep real matches ahead of guesses, even without a Spotlight copy.
+        let above = |hit: &Hit| {
+            let entry = &index.entries[hit.entry as usize];
+            match entry.kind {
+                Kind::File(_) => query.exact_name(&entry.name),
+                _ => strong(hit),
+            }
+        };
+        hits.sort_by_cached_key(|hit| !above(hit));
+        return hits.partition_point(above);
+    }
+    hits.iter().take_while(|hit| strong(hit)).count()
+}
+
+// Keep strong index hits in place. Below them, a preferred Spotlight copy
+// takes precedence over a learned shortcut to the same file.
+fn deduplicate(index: &Index, hits: &mut Vec<Hit>, good: usize, files: &mut Vec<Found>) {
+    files.retain(|file| {
+        let keep = if file.preferred() { good } else { hits.len() };
+        !hits[..keep].iter().any(|hit| matches!(&index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path))
+    });
     if files.first().is_some_and(Found::preferred) {
         hits.retain(|hit| match &index.entries[hit.entry as usize].kind {
             Kind::File(path) => !files.iter().any(|file| file.preferred() && *path == file.path),
             _ => true,
         });
     }
-    files.retain(|file| !hits.iter().any(|hit| matches!(&index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path)));
 }
 
 fn brief(folder: &str) -> String {
@@ -562,20 +588,15 @@ impl Launcher {
         (self.update, self.arrived) = (self.known(), self.renewed());
         match self.mode {
             Mode::Search => {
-                let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
                 let query = (!config::preview() && config::get().files && self.query.trim().len() >= 2).then(|| files::Query::new(&self.query));
-                self.good = if query.as_ref().is_some_and(files::Query::hinted) {
-                    self.index.prioritize_exact_nonfiles(&self.query, &mut self.hits)
-                } else {
-                    self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count()
-                };
+                self.good = search_index(&self.index, &self.query, query.as_ref(), &mut self.hits);
                 self.answer = answer(&self.query);
                 self.clips.clear();
                 self.pending = query.is_some();
                 if let Some(query) = query {
                     // Keep matching files visible while Spotlight catches up.
                     query.refresh(&mut self.files);
-                    deduplicate(&self.index, &mut self.hits, &mut self.files);
+                    deduplicate(&self.index, &mut self.hits, self.good, &mut self.files);
                     self.look(query, cx);
                 } else {
                     self.files.clear();
@@ -645,7 +666,7 @@ impl Launcher {
             _ => None,
         };
         let mut found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
-        deduplicate(&self.index, &mut self.hits, &mut found);
+        deduplicate(&self.index, &mut self.hits, self.good, &mut found);
         (self.pending, self.files) = (round < 2 && found.is_empty(), found);
         if let Some(id) = chosen {
             if let Some(at) = self.files.iter().position(|file| file.path == id) {
@@ -1957,6 +1978,35 @@ mod tests {
     }
 
     #[test]
+    fn learned_type_shortcuts_cannot_hide_a_literal_filename() {
+        let mut index = Index::default();
+        index.remember_queries(true);
+        for _ in 0..5 {
+            index.opened("/test/X", "x folder");
+        }
+        let mut hits = vec![];
+        let query = files::Query::new("x folde");
+        for learned in [false, true] {
+            if learned {
+                index.opened("/test/X folde.md", "x folde");
+            }
+            let good = search_index(&index, "x folde", Some(&query), &mut hits);
+            assert_eq!(good, usize::from(learned));
+            let mut files = vec![Found::sample("X", true, 500.0), Found::sample("X folde.md", false, 1.0)];
+            query.refresh(&mut files);
+            deduplicate(&index, &mut hits, good, &mut files);
+            assert_eq!(hits.len(), good);
+            assert_eq!(hits.len() + files.len(), 2);
+            if learned {
+                assert_eq!(index.entries[hits[0].entry as usize].name, "X folde.md");
+            } else {
+                assert_eq!(files[0].name, "X folde.md");
+            }
+            assert_eq!(files.last().unwrap().name, "X");
+        }
+    }
+
+    #[test]
     fn learned_matches_appear_once_in_the_right_group() {
         let mut index = Index::default();
         index.remember_queries(true);
@@ -1964,11 +2014,12 @@ mod tests {
             index.opened(path, "palcase folder");
         }
         let mut hits = vec![];
-        index.search("palcase folder", &mut hits);
+        let query = files::Query::new("palcase folder");
+        let good = search_index(&index, "palcase folder", Some(&query), &mut hits);
         assert_eq!(hits.len(), 2);
         let mut files = vec![Found::sample("PalCase.pdf", false, 200.0), Found::sample("PalCase", true, 0.0)];
-        files::Query::new("palcase folder").refresh(&mut files);
-        deduplicate(&index, &mut hits, &mut files);
+        query.refresh(&mut files);
+        deduplicate(&index, &mut hits, good, &mut files);
         assert_eq!(hits.len(), 1);
         assert_eq!(index.entries[hits[0].entry as usize].name, "PalCase.pdf");
         assert_eq!(files.len(), 1);
