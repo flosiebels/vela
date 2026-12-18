@@ -1,10 +1,11 @@
 //! --bench [gap_ms] simulates typing after idle gaps. VELA_UNSEEN skips focus timing.
 
-use crate::index::{Entry, Index, Kind};
-use crate::ui;
+use crate::index::{Entry, Index, Kind, Setting};
+use crate::{clipboard, ui};
 use gpui::AsyncApp;
 use objc2::{MainThreadMarker, class, msg_send, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -35,6 +36,22 @@ fn search(index: &Index, rounds: usize) -> Vec<Duration> {
     times
 }
 
+fn clipboard_search() -> Vec<Duration> {
+    // Measure filtering separately from capture, with no system clipboard access.
+    let prefix = "Sample · Text 123 ".repeat(100);
+    let clips: Vec<_> = (0..200).map(|i| clipboard::Clip::new(format!("{prefix} project {i}"), i)).collect();
+    let (mut results, mut times) = (Vec::new(), Vec::new());
+    for _ in 0..250 {
+        for query in ["", "Sample", "project 18", "absent"] {
+            let t = Instant::now();
+            clipboard::search(&clips, std::hint::black_box(query), &mut results);
+            times.push(t.elapsed());
+            std::hint::black_box(&results);
+        }
+    }
+    times
+}
+
 struct Keyboard(Vec<(String, u16, bool)>);
 
 impl Keyboard {
@@ -60,9 +77,15 @@ impl Keyboard {
         true
     }
 
-    fn command(&self, character: char) {
-        if let Some((text, code, _)) = self.0.iter().find(|key| !key.2 && key.0 == character.to_string()) {
-            ui::press(text, *code, NSEventModifierFlags::Command);
+    fn command(&self, character: char, shift: bool) {
+        let mut flags = NSEventModifierFlags::Command;
+        if shift {
+            flags |= NSEventModifierFlags::Shift;
+        }
+        if character == '⌫' {
+            ui::press("\u{7f}", 51, flags);
+        } else if let Some((text, code, _)) = self.0.iter().find(|key| !key.2 && key.0 == character.to_string()) {
+            ui::press(text, *code, flags);
         }
     }
 }
@@ -75,13 +98,23 @@ pub async fn run(cx: &mut AsyncApp, start: Instant, gap: Option<u64>) {
     ui::warm();
     println!("{:<34} {:.1?}", "warm-up after that", t.elapsed());
 
-    let real = Index::load();
+    let t = Instant::now();
+    let mut real = Index::load();
+    println!("{:<34} {:.1?}", "rebuild app and command index", t.elapsed());
     report(&format!("search, {} real entries", real.entries.len()), Duration::from_micros(100), search(&real, 500));
+    // Rebuild command entries with the current preferences, without changing settings.
+    let times = (0..100).map(|_| {
+        let t = Instant::now();
+        real.reconfigure(Setting::Commands);
+        t.elapsed()
+    }).collect();
+    report("refresh command index", Duration::from_millis(2), times);
 
     let words = ["Studio", "Pro", "Note", "Mail", "Code", "Player", "Chat", "Sync", "Draw", "Desk", "Cloud", "Term", "Zen", "Flow"];
     let name = |i: usize| format!("{} {} {}", words[i % 14], words[i / 14 % 14], i / 196);
     let synthetic = Index::with((0..10_000).map(|i| Entry::new(name(i), &[], Kind::App(String::new()))).collect());
     report("search, 10000 synthetic entries", Duration::from_millis(1), search(&synthetic, 20));
+    report("search, 200 synthetic clips", Duration::from_micros(500), clipboard_search());
 
     let gap = Duration::from_millis(gap.unwrap_or(16));
     let rounds = (8000 / gap.as_millis().max(1) as usize / keystrokes().count()).clamp(2, 9);
@@ -128,8 +161,8 @@ pub async fn run(cx: &mut AsyncApp, start: Instant, gap: Option<u64>) {
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
-    fn CGWindowListCreateImage(bounds: NSRect, option: u32, window: u32, image: u32) -> *mut c_void;
-    fn CGWindowListCreateImageFromArray(bounds: NSRect, windows: *const c_void, image: u32) -> *mut c_void;
+    fn CGWindowListCreateImage(bounds: NSRect, option: u32, window: u32, image: u32) -> *mut CGImage;
+    fn CGWindowListCreateImageFromArray(bounds: NSRect, windows: *const c_void, image: u32) -> *mut CGImage;
     fn CFArrayCreate(allocator: *const c_void, values: *const *const c_void, count: isize, callbacks: *const c_void) -> *const c_void;
     fn CGImageDestinationCreateWithURL(url: &NSURL, kind: &NSString, count: usize, options: *const c_void) -> *mut c_void;
     fn CGImageDestinationAddImage(destination: *mut c_void, image: *mut c_void, properties: *const c_void);
@@ -169,7 +202,10 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
         let (keyboard, mut keys) = (Keyboard::new(), clipboard.unwrap_or(subject).chars());
         while let Some(key) = keys.next() {
             match key {
-                '⌘' => keyboard.command(keys.next().unwrap_or_default()),
+                '⌘' => {
+                    let key = keys.next().unwrap_or_default();
+                    keyboard.command(if key == '⇧' { keys.next().unwrap_or_default() } else { key }, key == '⇧');
+                }
                 '…' => {
                     ui::flush();
                     wait.timer(Duration::from_millis(900)).await;
@@ -183,6 +219,9 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
     };
     wait.timer(Duration::from_millis(700)).await;
     ui::flush();
+    if window <= 0 || MainThreadMarker::new().and_then(|mtm| NSApplication::sharedApplication(mtm).windowWithWindowNumber(window)).is_none() {
+        return eprintln!("preview window unavailable");
+    }
     // SAFETY: plain framework calls; the process exits right after, so nothing is released.
     unsafe {
         let null = NSRect::new(NSPoint::new(f64::INFINITY, f64::INFINITY), NSSize::new(0.0, 0.0));
@@ -209,9 +248,7 @@ pub async fn shot(cx: &mut AsyncApp, arguments: &[String]) {
         } else {
             image = CGWindowListCreateImage(null, 1 << 3, window as u32, 1 << 3);
         }
-        if image.is_null() || !save(image, path) {
-            eprintln!("could not capture the window");
-        }
+        picture(image.as_ref().and_then(crate::art::preview), path);
     }
 }
 
@@ -257,7 +294,7 @@ fn picture(image: Option<crate::art::Image>, path: &str) {
     match image {
         // SAFETY: `image` is a CGImage that lives until the end of this function.
         Some(image) if unsafe { save(objc2_core_foundation::CFRetained::as_ptr(&image).as_ptr().cast(), path) } => {}
-        _ => eprintln!("could not draw {path}"),
+        _ => eprintln!("could not save image"),
     }
 }
 

@@ -1,6 +1,8 @@
 use crate::hotkey::{CLIPBOARD, LAUNCHER, SLOTS, WINDOWS};
 use crate::windows::CONTROLS;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
 #[derive(Clone)]
@@ -9,16 +11,25 @@ pub struct Config {
     pub theme: u8,
     pub language: String,
     pub history: bool,
+    pub remember_queries: bool,
     pub commands: bool,
     pub menu_icon: bool,
     pub compact: bool,
     pub files: bool,
     pub clipboard: bool,
-    pub asked: bool,
+    pub clipboard_save: bool,
+    pub clipboard_paste: bool,
+    pub clipboard_paused: bool,
     pub drag: bool,
     pub position: (f64, f64), // top center as fractions from the screen's bottom left
     pub windows: bool,
     pub updates: u8,
+}
+
+impl Config {
+    pub fn recording(&self) -> bool {
+        self.clipboard && !self.clipboard_paused
+    }
 }
 
 const THEMES: [&str; 3] = ["system", "light", "dark"];
@@ -29,23 +40,50 @@ const DEFAULT: Config = Config {
     theme: 0,
     language: String::new(),
     history: true,
+    remember_queries: false,
     commands: true,
     menu_icon: true,
     compact: true,
     files: true,
-    clipboard: true,
-    asked: false,
+    clipboard: false,
+    clipboard_save: false,
+    clipboard_paste: false,
+    clipboard_paused: false,
     drag: true,
     position: PLACE,
     windows: true,
     updates: crate::update::DOWNLOAD,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Profile {
+    Standard,
+    Test,
+    Preview,
+}
+
+impl Profile {
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Standard => "Vela",
+            Self::Test => "Vela Test",
+            Self::Preview => "Vela Preview",
+        }
+    }
+}
+
 static CONFIG: RwLock<Config> = RwLock::new(DEFAULT);
-static TEST_INSTANCE: OnceLock<bool> = OnceLock::new();
+static PROFILE: OnceLock<Profile> = OnceLock::new();
+static READ_FAILED: AtomicBool = AtomicBool::new(false);
+static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
 
 pub fn test_instance() -> bool {
-    TEST_INSTANCE.get().copied().unwrap_or(false)
+    PROFILE.get() == Some(&Profile::Test)
+}
+
+// Keep screenshot generation isolated even when the preview window is visible.
+pub fn preview() -> bool {
+    PROFILE.get() == Some(&Profile::Preview)
 }
 
 pub fn name() -> &'static str {
@@ -53,7 +91,7 @@ pub fn name() -> &'static str {
 }
 
 pub fn dir() -> PathBuf {
-    home().join("Library/Application Support").join(name())
+    home().join("Library/Application Support").join(PROFILE.get().copied().unwrap_or(Profile::Standard).folder())
 }
 
 pub fn home() -> PathBuf {
@@ -64,20 +102,30 @@ pub fn get() -> RwLockReadGuard<'static, Config> {
     CONFIG.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub fn load(test: bool) {
-    TEST_INSTANCE.set(test).expect("instance already selected");
-    let settings = std::fs::read_to_string(dir().join("settings")).unwrap_or_default();
-    let config = parse(&settings, test);
+pub fn load(profile: Profile) {
+    PROFILE.set(profile).expect("instance already selected");
+    let (config, failed) = from_settings(std::fs::read_to_string(dir().join("settings")), test_instance());
+    READ_FAILED.store(failed, Ordering::Relaxed);
     adjust(|current| *current = config);
+}
+
+fn from_settings(settings: io::Result<String>, test: bool) -> (Config, bool) {
+    match settings {
+        Ok(text) => (parse(&text, test), false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (parse("", test), false),
+        // A read error must not turn learning, Spotlight, global window
+        // shortcuts or automatic network requests back on.
+        Err(_) => (Config { history: false, files: false, windows: false, updates: 0, ..parse("", test) }, true),
+    }
 }
 
 fn parse(settings: &str, test: bool) -> Config {
     let mut config = DEFAULT;
+    let (mut legacy_history, mut remember_queries) = (false, None);
+    let (mut save_clips, mut paste_clips, mut pause_clips) = (None, None, None);
     config.hotkeys[LAUNCHER] = "alt+space".into();
     if test {
-        config.clipboard = false;
         config.windows = false;
-        config.asked = true;
     } else {
         config.hotkeys[CLIPBOARD] = "ctrl+alt+v".into();
         for (slot, control) in config.hotkeys[WINDOWS..].iter_mut().zip(CONTROLS) {
@@ -92,14 +140,20 @@ fn parse(settings: &str, test: bool) -> Config {
             "hotkey" if !test => config.hotkeys[LAUNCHER] = value.into(),
             "theme" => config.theme = THEMES.iter().position(|theme| *theme == value).unwrap_or(0) as u8,
             "language" => config.language = value.into(),
-            "history" => config.history = on,
+            "history" => {
+                config.history = on;
+                legacy_history = matches!(value, "yes" | "no");
+            }
+            "remember_queries" => remember_queries = Some(on),
             "commands" => config.commands = on,
             "menu_icon" => config.menu_icon = on,
             "compact" => config.compact = on,
             "files" => config.files = on,
             "clipboard" => config.clipboard = on,
+            "clipboard_save" => save_clips = Some(on),
+            "clipboard_paste" => paste_clips = Some(on),
+            "clipboard_paused" => pause_clips = Some(on),
             "clipboard_hotkey" => config.hotkeys[CLIPBOARD] = value.into(),
-            "asked_disk" => config.asked = on,
             "drag" => config.drag = on,
             "position" => {
                 let part = |text: &str| text.trim().parse::<f64>().ok().filter(|part| (0.0..=1.0).contains(part));
@@ -114,6 +168,15 @@ fn parse(settings: &str, test: bool) -> Config {
             }
         }
     }
+    // Older installations had one preference for both ranking and recall.
+    // Preserve that choice, including when learning is temporarily paused.
+    config.remember_queries = remember_queries.unwrap_or(legacy_history);
+    // Older versions saved copies and pasted on Return when permitted.
+    // A new installation opts in to these features separately.
+    let legacy = save_clips.is_none() && paste_clips.is_none() && pause_clips.is_none();
+    config.clipboard_save = config.clipboard && save_clips.unwrap_or(legacy);
+    config.clipboard_paste = config.clipboard && paste_clips.unwrap_or(legacy);
+    config.clipboard_paused = config.clipboard && pause_clips.unwrap_or(false);
     config
 }
 
@@ -123,21 +186,45 @@ pub fn adjust(change: impl FnOnce(&mut Config)) {
 
 pub fn update(change: impl FnOnce(&mut Config)) {
     adjust(change);
-    let config = get().clone();
+    save();
+}
+
+pub fn save() {
+    // Keep an unreadable file intact even if the user moves the panel.
+    if read_failed() {
+        return;
+    }
+    let text = serialize(&get());
+    let result = crate::storage::replace(&dir().join("settings"), |out| out.write_all(text.as_bytes()));
+    SAVE_FAILED.store(result.is_err(), Ordering::Relaxed);
+}
+
+pub fn read_failed() -> bool {
+    READ_FAILED.load(Ordering::Relaxed)
+}
+
+pub fn save_failed() -> bool {
+    read_failed() || SAVE_FAILED.load(Ordering::Relaxed)
+}
+
+fn serialize(config: &Config) -> String {
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_hotkey = {}\nasked_disk = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
+        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paste = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkeys[LAUNCHER],
         THEMES[config.theme.min(2) as usize],
         config.language,
         yes_no(config.history),
+        yes_no(config.remember_queries),
         yes_no(config.commands),
         yes_no(config.menu_icon),
         yes_no(config.compact),
         yes_no(config.files),
         yes_no(config.clipboard),
+        yes_no(config.clipboard_save),
+        yes_no(config.clipboard_paste),
+        yes_no(config.clipboard_paused),
         config.hotkeys[CLIPBOARD],
-        yes_no(config.asked),
         yes_no(config.drag),
         config.position.0,
         config.position.1,
@@ -147,20 +234,77 @@ pub fn update(change: impl FnOnce(&mut Config)) {
     for (control, hotkey) in CONTROLS.iter().zip(&config.hotkeys[WINDOWS..]) {
         text.push_str(&format!("window_{} = {hotkey}\n", control.id));
     }
-    // A partial settings file could silently re-enable clipboard history.
-    let dir = dir();
-    let (file, tmp) = (dir.join("settings"), dir.join("settings.tmp"));
-    let _ = std::fs::create_dir_all(dir);
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, file);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_preferences_use_a_private_session_without_changing_new_install_defaults() {
+        for error in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData, io::ErrorKind::Other] {
+            let (config, failed) = from_settings(Err(error.into()), false);
+            assert!(failed);
+            assert!(!config.history && !config.remember_queries && !config.files && !config.windows);
+            assert!(!config.recording() && !config.clipboard_save && !config.clipboard_paste);
+            assert!(config.updates < crate::update::CHECK);
+        }
+        let (new, failed) = from_settings(Err(io::ErrorKind::NotFound.into()), false);
+        assert!(!failed);
+        assert_eq!(serialize(&new), serialize(&parse("", false)));
+    }
+
+    #[test]
+    fn new_profiles_rank_without_recording_text_and_existing_profiles_keep_recall() {
+        for (settings, expected) in [
+            ("", (true, false)),
+            ("history = yes", (true, true)),
+            ("history = no", (false, true)),
+            ("history = no\nremember_queries = no", (false, false)),
+            ("remember_queries = no\nhistory = yes", (true, false)),
+            ("history = yes\nremember_queries = unknown", (true, false)),
+        ] {
+            let config = parse(settings, false);
+            for value in [&config, &parse(&serialize(&config), false)] {
+                assert_eq!((value.history, value.remember_queries), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_is_opt_in_and_preserves_legacy_choices() {
+        for (settings, expected) in [
+            ("", (false, false, false)),
+            ("clipboard = no\nclipboard_save = yes\nclipboard_paused = yes", (false, false, false)),
+            ("clipboard = yes", (true, true, false)),
+            ("clipboard = yes\nclipboard_paste = yes", (true, false, false)),
+            ("clipboard = yes\nclipboard_save = no\nclipboard_paused = yes", (true, false, true)),
+            ("clipboard_save = yes\nclipboard = yes", (true, true, false)),
+            ("clipboard = yes\nclipboard_save = invalid", (true, false, false)),
+        ] {
+            let config = parse(settings, false);
+            for value in [&config, &parse(&serialize(&config), false)] {
+                assert_eq!((value.clipboard, value.clipboard_save, value.clipboard_paused), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_pasting_is_independent_of_storage_and_window_access() {
+        for (settings, paste) in [
+            ("windows = yes", false),
+            ("clipboard = yes", true),
+            ("clipboard = yes\nclipboard_save = yes", false),
+            ("clipboard = yes\nclipboard_save = no\nclipboard_paste = yes", true),
+            ("clipboard = no\nclipboard_paste = yes", false),
+            ("clipboard = yes\nclipboard_paste = no\nwindows = yes", false),
+        ] {
+            let config = parse(settings, false);
+            assert_eq!(config.clipboard_paste, paste);
+            assert_eq!(parse(&serialize(&config), false).clipboard_paste, paste);
+        }
+    }
 
     #[test]
     fn test_instance_keeps_option_space_and_leaves_other_shortcuts_free() {

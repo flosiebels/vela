@@ -1,13 +1,20 @@
-use crate::config;
+use crate::{config, lock, storage};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 use std::cell::RefCell;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const KEEP: usize = 200;
 const LONGEST: usize = 100_000;
+const SEARCH_CHARS: usize = 2_000;
+const PREVIEW_CHARS: usize = 160;
 
 // Skip concealed, transient and auto-generated items, including legacy markers.
 const PRIVATE: [&str; 8] = [
@@ -22,30 +29,177 @@ const PRIVATE: [&str; 8] = [
 ];
 
 pub struct Clip {
-    pub text: String,
+    text: Arc<str>,
     pub time: u64,
+    pub kind: Kind,
+    leading: usize,
+    searchable: Box<str>,
+    saved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Text,
+    Link,
+    Color(u32),
+}
+
+// Classify the original once. Never fetch a link or infer its type from a
+// fragment in the middle of a search preview.
+fn kind(text: &str) -> Kind {
+    if text.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        || text.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        return Kind::Link;
+    }
+    if let Some(hex) = text.strip_prefix('#') && matches!(hex.len(), 3 | 6) && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        let value = u32::from_str_radix(hex, 16).unwrap();
+        // #abc expands to #aabbcc.
+        return Kind::Color(if hex.len() == 3 {
+            ((value & 0xf00) << 8 | (value & 0xf0) << 4 | value & 0xf) * 17
+        } else {
+            value
+        });
+    }
+    Kind::Text
+}
+
+fn fold(word: &str) -> String {
+    word.chars().flat_map(char::to_lowercase).collect()
 }
 
 impl Clip {
-    pub fn line(&self) -> String {
-        let mut line = String::new();
-        for word in self.text.split_whitespace() {
-            if line.len() > 200 {
+    pub fn new(text: String, time: u64) -> Self {
+        let searchable = text.chars().take(SEARCH_CHARS).flat_map(char::to_lowercase).collect();
+        let leading = text.len() - text.trim_start().len();
+        let kind = kind(text[leading..].trim_end());
+        Self { text: text.into(), time, kind, leading, searchable, saved: false }
+    }
+
+    // Offsets in the lowercased prefix need not be byte offsets in the original.
+    fn preview_start(&self, at: usize) -> usize {
+        if at <= self.leading + 24 || self.text.len() - self.leading <= 48 {
+            return self.leading;
+        }
+        let (mut folded, mut start, mut end) = (0, 0, self.text.len());
+        for (i, c) in self.text.char_indices() {
+            let next = folded + c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if next > at {
+                end = i;
                 break;
             }
-            if !line.is_empty() {
-                line.push(' ');
+            if folded + 16 < at {
+                start = i + c.len_utf8();
             }
-            line.push_str(word);
+            folded = next;
+        }
+        // Prefer a new line or whole word over a fragment of the previous one.
+        let prefix = &self.text[start..end];
+        let boundary = prefix.rfind(['\n', '\r']).or_else(|| prefix.find(char::is_whitespace));
+        (start + boundary.unwrap_or(0)).max(self.leading)
+    }
+
+    // Looking up offsets is more expensive than checking for a match. Do
+    // this only for rows that scroll into view, and start at the first word
+    // in the copy regardless of the order typed.
+    pub fn line(&self, query: &str) -> String {
+        let offset = query.split_whitespace().filter_map(|word| self.searchable.find(&fold(word))).min().unwrap_or(0);
+        let start = self.preview_start(offset);
+        let mut line = String::new();
+        if start > self.leading {
+            line.push_str("… ");
+        }
+        let mut space = false;
+        for c in self.text[start..].trim_start().chars().take(PREVIEW_CHARS) {
+            if c.is_whitespace() {
+                space = true;
+                continue;
+            }
+            if space {
+                line.push(' ');
+                space = false;
+            }
+            line.push(c);
         }
         line
     }
+}
+
+// Reuse both the normalized prefix and the result buffer between keystrokes.
+pub fn search(clips: &[Clip], query: &str, results: &mut Vec<usize>) {
+    results.clear();
+    if query.trim().is_empty() {
+        results.extend(0..clips.len());
+        return;
+    }
+    let words: Vec<_> = query.split_whitespace().map(fold).collect();
+    results.extend(clips.iter().enumerate().filter_map(|(i, clip)| {
+        words.iter().all(|word| clip.searchable.contains(word)).then_some(i)
+    }));
 }
 
 #[derive(Default)]
 struct State {
     clips: Vec<Clip>,
     count: Option<isize>,
+    revision: u64,
+}
+
+// A copy either moves an existing item to the front or inserts a new item.
+// Track selection across the move without retaining an extra copy of any text.
+pub struct Change {
+    previous: Option<usize>,
+    pub saved: bool,
+}
+
+impl Change {
+    pub fn position(&self, before: usize) -> usize {
+        match self.previous {
+            Some(at) if before == at => 0,
+            Some(at) if before > at => before,
+            _ => before + 1,
+        }
+    }
+}
+
+impl State {
+    fn skip(&mut self, count: Option<isize>) {
+        self.count = count;
+        // Even a clear or pause on the same pasteboard invalidates a lazy read.
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn begin_read(&mut self, count: isize) -> Option<u64> {
+        if self.count == Some(count) {
+            return None;
+        }
+        let before = self.count;
+        self.skip(Some(count));
+        before.map(|_| self.revision)
+    }
+
+    fn record(&mut self, text: String, time: u64, save: bool) -> Change {
+        let previous = self.clips.iter().position(|clip| *clip.text == text);
+        let mut clip = match previous {
+            Some(at) => self.clips.remove(at),
+            None => Clip::new(text, time),
+        };
+        clip.time = time;
+        clip.saved = save;
+        self.clips.insert(0, clip);
+        self.clips.truncate(KEEP);
+        Change { previous, saved: save }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.clips.iter().filter(|clip| clip.saved).map(|clip| (clip.time, clip.text.clone())).collect()
+    }
+
+    fn forget_saved(&mut self) {
+        for clip in &mut self.clips {
+            clip.saved = false;
+        }
+    }
 }
 
 thread_local! {
@@ -56,14 +210,43 @@ fn file() -> std::path::PathBuf {
     config::dir().join("clipboard")
 }
 
-// Start at the current change count so earlier copies stay private.
+fn restore(path: &Path) -> io::Result<Vec<Clip>> {
+    // At most two bytes per escaped byte, plus timestamp and separators. A
+    // reusable line buffer avoids holding a second copy of the whole history.
+    const LIMIT: usize = 2 * LONGEST + 23;
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let (mut clips, mut line) = (Vec::new(), String::new());
+    let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+    loop {
+        line.clear();
+        let length = reader.by_ref().take((LIMIT + 1) as u64).read_line(&mut line)?;
+        if length == 0 {
+            return Ok(clips);
+        }
+        if length > LIMIT || clips.len() == KEEP {
+            return Err(invalid());
+        }
+        let (time, text) = line.trim_end_matches(['\n', '\r']).split_once('\t').ok_or_else(invalid)?;
+        let time = time.parse().map_err(|_| invalid())?;
+        let text = if text.contains('\\') { unescape(text) } else { text.to_owned() };
+        if text.len() > LONGEST || text.trim().is_empty() {
+            return Err(invalid());
+        }
+        clips.push(Clip { saved: true, ..Clip::new(text, time) });
+    }
+}
+
 pub fn load() {
-    let saved = std::fs::read_to_string(file()).unwrap_or_default();
-    let clips = saved.lines().filter_map(|line| {
-        let (time, text) = line.split_once('\t')?;
-        Some(Clip { time: time.parse().ok()?, text: unescape(text) })
-    });
-    STATE.with_borrow_mut(|state| *state = State { clips: clips.take(KEEP).collect(), count: Some(NSPasteboard::generalPasteboard().changeCount()) });
+    let clips = if config::get().clipboard_save { WRITER.load(&file()) } else { Vec::new() };
+    STATE.with_borrow_mut(|state| state.clips = clips);
+    skip_current();
+}
+
+// Never import a copy made before history was enabled, cleared or resumed.
+pub fn skip_current() {
+    let recording = config::get().recording() && !config::preview();
+    let count = recording.then(|| NSPasteboard::generalPasteboard().changeCount());
+    STATE.with_borrow_mut(|state| state.skip(count));
 }
 
 fn escape(text: &str) -> String {
@@ -84,58 +267,175 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn save(clips: &[Clip]) {
-    let text: String = clips.iter().map(|clip| format!("{}\t{}\n", clip.time, escape(&clip.text))).collect();
-    let (path, tmp) = (file(), file().with_extension("tmp"));
-    let _ = std::fs::create_dir_all(config::dir());
-    let _ = std::fs::remove_file(&tmp);
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut file| file.write_all(text.as_bytes()));
-    if written.is_ok() {
-        let _ = std::fs::rename(tmp, path);
+// Share only the text of copies made while saving was on. Indexes and
+// in-memory-only entries never reach the writer.
+type Snapshot = Vec<(u64, Arc<str>)>;
+static WRITER: LazyLock<Writer> = LazyLock::new(Writer::default);
+
+fn save(path: &Path, snapshot: &[(u64, Arc<str>)]) -> io::Result<()> {
+    if snapshot.is_empty() {
+        return storage::remove(path);
+    }
+    storage::replace(path, |out| {
+        for (time, text) in snapshot {
+            if text.contains(['\\', '\n', '\r']) {
+                writeln!(out, "{time}\t{}", escape(text))?;
+            } else {
+                writeln!(out, "{time}\t{text}")?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[derive(Default)]
+struct Writer {
+    pending: Mutex<Option<Snapshot>>,
+    writing: Mutex<()>,
+    unreadable: AtomicBool,
+    error: AtomicBool,
+}
+
+impl Writer {
+    fn load(&self, path: &Path) -> Vec<Clip> {
+        match restore(path) {
+            Ok(clips) => clips,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    // Don't overwrite a file we couldn't restore on the next copy.
+                    self.unreadable.store(true, Ordering::Relaxed);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    fn queue(&self, snapshot: Snapshot) {
+        if !self.unreadable.load(Ordering::Relaxed) {
+            *lock(&self.pending) = Some(snapshot);
+        }
+    }
+
+    // Serialize writes and deletions through the rename, but release the
+    // queue before doing IO so accepting the next copy doesn't wait for disk.
+    fn flush(&self, path: &Path) {
+        let _writing = lock(&self.writing);
+        let snapshot = lock(&self.pending).take();
+        if let Some(snapshot) = snapshot {
+            self.error.store(save(path, &snapshot).is_err(), Ordering::Relaxed);
+        }
+    }
+
+    fn discard(&self, path: &Path) {
+        let _writing = lock(&self.writing);
+        *lock(&self.pending) = None;
+        let failed = storage::remove(path).is_err();
+        if !failed {
+            self.unreadable.store(false, Ordering::Relaxed);
+        }
+        self.error.store(failed, Ordering::Relaxed);
     }
 }
 
-pub fn poll() -> bool {
+pub fn read_failed() -> bool {
+    WRITER.unreadable.load(Ordering::Relaxed)
+}
+
+pub fn disk_error() -> bool {
+    read_failed() || WRITER.error.load(Ordering::Relaxed)
+}
+
+pub fn flush() {
+    WRITER.flush(&file());
+}
+
+pub fn forget_saved() {
+    STATE.with_borrow_mut(State::forget_saved);
+    WRITER.discard(&file());
+}
+
+// Inspect metadata before requesting text. A different owner can take over
+// between any two pasteboard calls, including while a lazy provider runs.
+fn capture(types: impl IntoIterator<Item = String>, unchanged: impl Fn() -> bool, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    let mut plain = false;
+    for kind in types {
+        if PRIVATE.contains(&kind.as_str()) {
+            return None;
+        }
+        plain |= matches!(kind.as_str(), "public.utf8-plain-text" | "NSStringPboardType");
+    }
+    if !plain || !unchanged() {
+        return None;
+    }
+    read().filter(|text| unchanged() && text.len() <= LONGEST && !text.trim().is_empty())
+}
+
+fn read_text(board: &NSPasteboard, count: isize) -> Option<String> {
+    let types = board.types()?.to_vec().into_iter().map(|kind| kind.to_string());
+    let read = || {
+        // SAFETY: the type constant is valid for the process lifetime.
+        let text = board.stringForType(unsafe { NSPasteboardTypeString })?;
+        (text.len_utf16() <= LONGEST).then(|| text.to_string())
+    };
+    capture(types, || board.changeCount() == count, read)
+}
+
+pub fn poll() -> Option<Change> {
+    let save = {
+        let config = config::get();
+        if !config.recording() {
+            return None;
+        }
+        config.clipboard_save
+    };
     let board = NSPasteboard::generalPasteboard();
     let count = board.changeCount();
-    if STATE.with_borrow_mut(|state| state.count.replace(count)) == Some(count) {
-        return false;
-    }
-    let private = board.types().is_some_and(|types| types.to_vec().iter().any(|kind| PRIVATE.contains(&kind.to_string().as_str())));
-    // SAFETY: the type constant is valid for the process lifetime.
-    let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }).filter(|_| !private).map(|text| text.to_string()) else { return false };
-    // Recheck the count in case private text replaced the item after the type check.
-    if text.trim().is_empty() || text.len() > LONGEST || board.changeCount() != count {
-        return false;
-    }
+    let revision = STATE.with_borrow_mut(|state| state.begin_read(count))?;
+    let text = read_text(&board, count)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    // A provider can run the event loop while supplying its text.
+    let config = config::get();
+    if !config.recording() || config.clipboard_save != save {
+        return None;
+    }
     STATE.with_borrow_mut(|state| {
-        state.clips.retain(|clip| clip.text != text);
-        state.clips.insert(0, Clip { text, time });
-        state.clips.truncate(KEEP);
-        save(&state.clips);
-    });
-    true
+        if state.revision != revision {
+            return None;
+        }
+        let change = state.record(text, time, save && !read_failed());
+        if change.saved {
+            WRITER.queue(state.snapshot());
+        }
+        Some(change)
+    })
 }
 
-pub fn stamp(time: u64) -> String {
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{class, msg_send};
-    // SAFETY: NSDateFormatter, NSLocale and NSDate messages with the argument types of their declarations.
-    unsafe {
-        let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
+pub struct DateFormat(Retained<AnyObject>);
+
+impl DateFormat {
+    pub fn new() -> Self {
         let language = config::get().language.clone();
-        if !language.is_empty() {
-            let locale: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(&language)];
-            let _: () = msg_send![&formatter, setLocale: &*locale];
+        // SAFETY: NSDateFormatter and NSLocale messages with their declared argument types.
+        unsafe {
+            let formatter: Retained<AnyObject> = msg_send![class!(NSDateFormatter), new];
+            if !language.is_empty() {
+                let locale: Retained<AnyObject> = msg_send![class!(NSLocale), localeWithLocaleIdentifier: &*NSString::from_str(&language)];
+                let _: () = msg_send![&formatter, setLocale: &*locale];
+            }
+            let _: () = msg_send![&formatter, setDateStyle: 2usize];
+            let _: () = msg_send![&formatter, setTimeStyle: 1usize];
+            let _: () = msg_send![&formatter, setDoesRelativeDateFormatting: true];
+            Self(formatter)
         }
-        let _: () = msg_send![&formatter, setDateStyle: 2usize];
-        let _: () = msg_send![&formatter, setTimeStyle: 1usize];
-        let _: () = msg_send![&formatter, setDoesRelativeDateFormatting: true];
-        let date: Retained<AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSince1970: time as f64];
-        let text: Retained<NSString> = msg_send![&formatter, stringFromDate: &*date];
-        text.to_string()
+    }
+
+    pub fn stamp(&self, time: u64) -> String {
+        // SAFETY: self owns the formatter and NSDate takes an interval in seconds.
+        unsafe {
+            let date: Retained<AnyObject> = msg_send![class!(NSDate), dateWithTimeIntervalSince1970: time as f64];
+            let text: Retained<NSString> = msg_send![&self.0, stringFromDate: &*date];
+            text.to_string()
+        }
     }
 }
 
@@ -143,17 +443,45 @@ pub fn with<R>(f: impl FnOnce(&[Clip]) -> R) -> R {
     STATE.with_borrow(|state| f(&state.clips))
 }
 
-pub fn copy(text: &str) {
-    let board = NSPasteboard::generalPasteboard();
-    board.clearContents();
+fn write_text(board: &NSPasteboard, text: &str) -> Option<isize> {
+    let count = board.clearContents();
     // SAFETY: the type constant is valid for the process lifetime.
-    board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    let written = board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    (written && board.changeCount() == count).then_some(count)
+}
+
+pub fn copy(text: &str) -> Option<isize> {
+    if config::preview() {
+        return None;
+    }
+    write_text(&NSPasteboard::generalPasteboard(), text)
+}
+
+pub fn copy_entry(at: usize) -> Option<isize> {
+    let text = with(|clips| clips.get(at).map(|clip| clip.text.clone()))?;
+    let count = copy(&text)?;
+    // Reusing a session-only entry must not make it persistent.
+    STATE.with_borrow_mut(|state| state.skip(Some(count)));
+    Some(count)
+}
+
+pub fn unchanged(count: isize) -> bool {
+    NSPasteboard::generalPasteboard().changeCount() == count
+}
+
+pub fn remove(at: usize) {
+    STATE.with_borrow_mut(|state| {
+        if at < state.clips.len() && state.clips.remove(at).saved {
+            WRITER.queue(state.snapshot());
+            flush();
+        }
+    });
 }
 
 pub fn clear() {
     STATE.with_borrow_mut(|state| state.clips.clear());
-    let _ = std::fs::remove_file(file());
-    let _ = std::fs::remove_file(file().with_extension("tmp"));
+    forget_saved();
+    skip_current();
 }
 
 #[cfg(test)]
@@ -161,11 +489,238 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires the macOS pasteboard server"]
+    fn named_pasteboard_respects_private_types_and_ownership_changes() {
+        objc2::rc::autoreleasepool(|_| {
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            let first = write_text(&board, "sample\ntext").unwrap();
+            assert_eq!(read_text(&board, first).as_deref(), Some("sample\ntext"));
+            let second = write_text(&board, "replacement").unwrap();
+            assert_ne!(first, second);
+            assert!(read_text(&board, first).is_none());
+            assert!(board.setString_forType(&NSString::from_str(""), &NSString::from_str(PRIVATE[0])));
+            assert!(read_text(&board, board.changeCount()).is_none());
+            // SAFETY: this test owns a uniquely named board, never the general one.
+            let _: () = unsafe { objc2::msg_send![&board, releaseGlobally] };
+        });
+    }
+
+    #[test]
     fn escaping() {
         for text in ["plain", "two\nlines\r\n", "back\\slash \\n", "tab\there", "\\", ""] {
             assert_eq!(unescape(&escape(text)), text);
             assert!(!escape(text).contains('\n'));
         }
-        assert_eq!(Clip { text: "  a\n\tb  c ".into(), time: 0 }.line(), "a b c");
+        assert_eq!(Clip::new("  a\n\tb  c ".into(), 0).line(""), "a b c");
+    }
+
+    #[test]
+    fn classify_whole_copies_without_changing_their_contents() {
+        for (text, expected) in [
+            (" \n#F8c \t", Kind::Color(0xff88cc)),
+            ("#000", Kind::Color(0)),
+            ("#12a4E0", Kind::Color(0x12a4e0)),
+            ("#FFFF", Kind::Text),
+            ("#12345678", Kind::Text),
+            ("#+01", Kind::Text),
+            ("color: #123", Kind::Text),
+            ("#00f\nanother line", Kind::Text),
+            ("HTTPS://example.org/#123", Kind::Link),
+            (" See https://example.com", Kind::Text),
+        ] {
+            let clip = Clip::new(text.into(), 0);
+            assert_eq!(clip.kind, expected);
+            assert_eq!(clip.text.as_ref(), text);
+        }
+    }
+
+    #[test]
+    fn never_request_private_or_unidentified_text() {
+        let never = || panic!("requested text");
+        for marker in PRIVATE {
+            assert_eq!(capture(["public.utf8-plain-text".into(), marker.into()], || true, never), None);
+        }
+        assert_eq!(capture([], || true, never), None);
+        assert_eq!(capture(["public.png".into(), "public.file-url".into()], || true, never), None);
+        assert_eq!(capture(["public.utf8-plain-text".into()], || false, never), None);
+    }
+
+    #[test]
+    fn reject_replaced_empty_or_oversized_text() {
+        let types = || ["public.utf8-plain-text".into()];
+        let same = std::cell::Cell::new(true);
+        let replaced = capture(types(), || same.get(), || {
+            same.set(false);
+            Some("different owner".into())
+        });
+        assert_eq!(replaced, None);
+        for text in [" \t\n".into(), "é".repeat(LONGEST / 2 + 1)] {
+            assert_eq!(capture(types(), || true, || Some(text)), None);
+        }
+        assert_eq!(capture(types(), || true, || Some("  plain  ".into())).as_deref(), Some("  plain  "));
+    }
+
+    #[test]
+    fn search_in_copy_order_and_preview_a_deep_match() {
+        let clips = [
+            Clip::new("Alpha\nBÊTA".into(), 2),
+            Clip::new(format!("{}\nAlpha beta", "İ🐚".repeat(900)), 1),
+            Clip::new(format!("{}alpha", "a".repeat(LONGEST - 5)), 0),
+        ];
+        let mut results = Vec::new();
+        for (text, expected) in [("alpha", &[0, 1][..]), ("  Bêta alpha ", &[0]), ("BETA", &[1]), ("none", &[]), ("\t ", &[0, 1, 2])] {
+            search(&clips, text, &mut results);
+            assert_eq!(results, expected);
+        }
+        let line = clips[1].line("ALPHA");
+        assert_eq!(line, "… Alpha beta");
+        let last = Clip::new(format!("{}İ", "a".repeat(90)), 0);
+        assert!(last.line("\u{307}").ends_with('İ'));
+        assert_eq!(clips[2].line("").len(), PREVIEW_CHARS);
+    }
+
+    #[test]
+    fn preview_shows_the_earliest_word_regardless_of_query_order() {
+        let clip = Clip::new(format!("{}\nFirst a few words in between last", "prefix ".repeat(20)), 0);
+        let mut results = Vec::new();
+        for query in ["LAST first", "first last", "FIRST FIRST"] {
+            search(std::slice::from_ref(&clip), query, &mut results);
+            assert_eq!(results, [0]);
+            assert_eq!(clip.line(query), "… First a few words in between last");
+        }
+        let leading = Clip::new(format!("{}Word", " ".repeat(1_500)), 0);
+        assert_eq!(leading.line("Word"), "Word");
+        let short = "Add keyboard shortcuts to the design notes";
+        assert_eq!(Clip::new(short.into(), 0).line("notes design"), short);
+    }
+
+    #[test]
+    fn start_and_resume_skip_the_current_copy() {
+        let mut state = State::default();
+        assert!(state.begin_read(4).is_none());
+        assert!(state.begin_read(4).is_none());
+        let reading = state.begin_read(5).unwrap();
+        state.skip(Some(5));
+        assert_ne!(reading, state.revision);
+        assert!(state.begin_read(5).is_none());
+        state.skip(None);
+        assert!(state.begin_read(20).is_none());
+        assert!(state.begin_read(21).is_some());
+        assert!(state.begin_read(21).is_none());
+    }
+
+    #[test]
+    fn selection_follows_an_entry_when_another_copy_arrives() {
+        let mut state = State::default();
+        for value in ["last", "middle", "first"] {
+            state.record(value.into(), 1, false);
+        }
+        let change = state.record("middle".into(), 2, false);
+        assert_eq!([0, 1, 2].map(|i| change.position(i)), [1, 0, 2]);
+        let change = state.record("new".into(), 3, false);
+        assert_eq!([0, 1, 2].map(|i| change.position(i)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn saved_history_never_backfills_memory_only_copies() {
+        let mut state = State::default();
+        state.record("session".into(), 1, false);
+        state.record("saved".into(), 2, true);
+        assert_eq!(state.snapshot(), [(2, "saved".into())]);
+        state.forget_saved();
+        assert!(state.snapshot().is_empty());
+        assert_eq!(state.clips.len(), 2);
+        state.record("new".into(), 3, true);
+        assert_eq!(state.snapshot(), [(3, "new".into())]);
+        state.record("new".into(), 4, true);
+        assert_eq!(state.clips.len(), 3);
+        assert_eq!(state.snapshot(), [(4, "new".into())]);
+        for i in 0..KEEP {
+            state.record(i.to_string(), i as u64, true);
+        }
+        assert_eq!(state.clips.len(), KEEP);
+        assert_eq!(state.snapshot().last().unwrap().1.as_ref(), "0");
+    }
+
+    #[test]
+    fn unreadable_history_survives_new_copies_until_explicitly_cleared() {
+        let dir = std::env::temp_dir().join(format!("vela-read-clips-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("clipboard");
+        for damaged in [
+            vec![0xff],
+            b"1\tgood\nincomplete".to_vec(),
+            format!("1\t{}\n", "a".repeat(LONGEST + 1)).into_bytes(),
+            format!("2\t{}\n", "\\".repeat(2 * LONGEST + 30)).into_bytes(),
+            "1\titem\n".repeat(KEEP + 1).into_bytes(),
+        ] {
+            std::fs::write(&path, &damaged).unwrap();
+            let writer = Writer::default();
+            assert!(writer.load(&path).is_empty());
+            assert!(writer.unreadable.load(Ordering::Relaxed));
+            writer.queue(vec![(3, "new".into())]);
+            writer.flush(&path);
+            assert_eq!(std::fs::read(&path).unwrap(), damaged);
+            writer.discard(&path);
+            assert!(!writer.unreadable.load(Ordering::Relaxed));
+            assert!(!path.exists());
+        }
+        let writer = Writer::default();
+        assert!(writer.load(&path).is_empty());
+        let text = "\\".repeat(LONGEST);
+        writer.queue(vec![(u64::MAX, text.clone().into())]);
+        writer.flush(&path);
+        assert_eq!(writer.load(&path)[0].text.as_ref(), text);
+        writer.discard(&path);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn accepting_a_new_copy_does_not_wait_for_disk() {
+        let writer = Writer::default();
+        let writing = lock(&writer.writing);
+        writer.queue(vec![(1, "old".into())]);
+        writer.queue(vec![(2, "latest".into())]);
+        assert_eq!(lock(&writer.pending).take().unwrap(), [(2, "latest".into())]);
+        drop(writing);
+    }
+
+    #[test]
+    fn clear_and_remove_supersede_a_queued_save() {
+        let dir = std::env::temp_dir().join(format!("vela-clips-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("clipboard");
+        let mut state = State::default();
+        state.record("one".into(), 1, true);
+        state.record("two\\\n\ttext".into(), 2, true);
+        let writer = Writer::default();
+        writer.queue(state.snapshot());
+        writer.flush(&path);
+        let clips = restore(&path).unwrap();
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].text.as_ref(), "two\\\n\ttext");
+        assert!(clips[0].saved);
+
+        writer.queue(state.snapshot());
+        state.clips.remove(0);
+        writer.queue(state.snapshot());
+        writer.flush(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1\tone\n");
+
+        writer.queue(state.snapshot());
+        writer.discard(&path);
+        writer.flush(&path);
+        assert!(!path.exists());
+        save(&path, &state.snapshot()).unwrap();
+        save(&path, &[]).unwrap();
+        assert!(!path.exists());
+        std::fs::create_dir(&path).unwrap();
+        writer.discard(&path);
+        writer.flush(&path);
+        assert!(writer.error.load(Ordering::Relaxed));
+        std::fs::remove_dir(&path).unwrap();
+        writer.discard(&path);
+        assert!(!writer.error.load(Ordering::Relaxed));
+        std::fs::remove_dir(dir).unwrap();
     }
 }

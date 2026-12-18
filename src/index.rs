@@ -38,10 +38,13 @@ pub enum Setting {
     Compact,
     Files,
     Clipboard,
+    ClipboardSave,
+    ClipboardPaste,
     MenuIcon,
     Login,
     Commands,
     History,
+    RememberQueries,
     Drag,
     Windows,
 }
@@ -167,13 +170,15 @@ impl Entry {
         // Any close alias qualifies a typo. All aliases compete for the best score.
         let (mut eligible, mut direct) = (!typo, false);
         let best = self.keys.iter().filter(|key| want & !key.mask == 0).filter_map(|key| {
+            if !typo && let [letter] = needle {
+                let (score, boundary) = fuzzy::single(*letter, &key.text, key.bounds)?;
+                direct |= boundary;
+                return Some(score + 8);
+            }
             let score = fuzzy::score(needle, &key.text, key.bounds)?;
             eligible |= score + key.text.len() as i32 >= 32 * needle.len() as i32 - 15;
             let whole = key.text.windows(needle.len()).any(|part| part == needle);
-            // A single letter inside a word is usually incidental.
-            if whole && !direct && !typo {
-                direct = needle.len() > 1 || key.text.iter().enumerate().any(|(i, &c)| c == needle[0] && key.bounds >> i & 1 != 0);
-            }
+            direct |= whole && !typo;
             Some(if whole { score + 8 * needle.len() as i32 } else { score })
         }).max()?;
         eligible.then_some((best, direct))
@@ -342,29 +347,19 @@ pub struct Index {
 
 impl Index {
     pub fn with(mut entries: Vec<Entry>) -> Index {
-        entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
+        Self::sort(&mut entries);
         Index { entries, ..Default::default() }
+    }
+
+    fn sort(entries: &mut [Entry]) {
+        entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
     }
 
     pub fn load() -> Index {
         objc2::rc::autoreleasepool(|_| Index::read())
     }
 
-    fn read() -> Index {
-        let config = config::get().clone();
-        let spoken = lang::spoken();
-        let pages = {
-            let spoken = spoken.clone();
-            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
-        };
-        let home = config::home();
-        let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
-        for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
-            scan(root.into(), 2, &mut apps, &mut dirs);
-        }
-        scan(home.join("Applications"), 2, &mut apps, &mut dirs);
-
-        let files = NSFileManager::defaultManager();
+    fn commands(config: &config::Config, spoken: &[String]) -> Vec<Entry> {
         let offered = |command: &&Command| match command.action {
             Action::Shell(_) => config.commands,
             Action::Clipboard => config.clipboard,
@@ -391,6 +386,30 @@ impl Index {
             }
             entries.push(Entry::new(names[0].clone(), &names[1..], Kind::Command(command)));
         }
+        entries
+    }
+
+    fn read() -> Index {
+        let config = config::get().clone();
+        let spoken = lang::spoken();
+        let pages = {
+            let spoken = spoken.clone();
+            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
+        };
+        let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
+        // Shareable screenshots should only list apps shipped with macOS.
+        if !config::preview() {
+            scan("/Applications".into(), 2, &mut apps, &mut dirs);
+        }
+        for root in ["/System/Applications", "/System/Library/CoreServices/Applications"] {
+            scan(root.into(), 2, &mut apps, &mut dirs);
+        }
+        if !config::preview() {
+            scan(config::home().join("Applications"), 2, &mut apps, &mut dirs);
+        }
+
+        let files = NSFileManager::defaultManager();
+        let mut entries = Self::commands(&config, &spoken);
         for app in apps {
             let (Some(path), Some(stem)) = (app.to_str(), app.file_stem().and_then(|s| s.to_str())) else { continue };
             let bundle = Bundle::open(path);
@@ -407,15 +426,44 @@ impl Index {
             entries.push(Entry::new(name, &aliases, Kind::Pane { id, path }));
         }
         let learned = Learned::load();
-        crate::access::look_for_disk();
+        Self::add_files(&mut entries, &learned, config.files);
+        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
+        index.tune();
+        index
+    }
+
+    // Keep scanned apps, localized aliases and panes intact when preferences change.
+    pub fn reconfigure(&mut self, setting: Setting) {
+        match setting {
+            Setting::Commands | Setting::Clipboard | Setting::Windows => {
+                let mut commands = Self::commands(&config::get(), &lang::spoken());
+                commands.extend(self.entries.drain(..).filter(|entry| !matches!(entry.kind, Kind::Command(_))));
+                self.entries = commands;
+            }
+            Setting::History | Setting::Files => {
+                if setting == Setting::History {
+                    self.learned = Learned::load();
+                }
+                self.entries.retain(|entry| !matches!(entry.kind, Kind::File(_)));
+                Self::add_files(&mut self.entries, &self.learned, config::get().files);
+            }
+            _ => return,
+        }
+        Self::sort(&mut self.entries);
+        self.tune();
+    }
+
+    // The local index can surface a learned file even without a Spotlight query.
+    // Leave the ranking data intact, but don't even stat those paths when disabled.
+    fn add_files(entries: &mut Vec<Entry>, learned: &Learned, enabled: bool) {
+        if !enabled || config::preview() {
+            return;
+        }
         for path in learned.files.keys().filter(|path| crate::access::guarded(path) || Path::new(path).exists()) {
             if let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) {
                 entries.push(Entry::new(name.to_string(), &[], Kind::File(path.clone())));
             }
         }
-        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
-        index.tune();
-        index
     }
 
     fn tune(&mut self) {
@@ -425,12 +473,23 @@ impl Index {
             entry.usage = heats.get(entry.id()).map_or(0.0, |&heat| learn::worth(heat, now));
         }
         self.taste = Arc::new(self.learned.kinds.iter().map(|(kind, heat)| (kind.clone(), (12.0 * (1.0 + learn::worth(*heat, now)).log2()).min(40.0) as f32)).collect());
+        if self.learned.picks.is_empty() {
+            self.picks.clear();
+            return;
+        }
         let at: HashMap<&str, u32> = self.entries.iter().enumerate().map(|(i, entry)| (entry.id(), i as u32)).collect();
         self.picks = self.learned.picks.iter().filter_map(|(query, id, heat)| Some((query.as_bytes().into(), *at.get(id.as_str())?, learn::worth(*heat, now)))).collect();
     }
 
     pub fn searched(&self) -> &[String] {
         &self.learned.queries
+    }
+
+    pub fn remember_queries(&mut self, on: bool) {
+        self.learned.remember(on);
+        if !on {
+            self.picks.clear();
+        }
     }
 
     // Only the directory snapshot crosses threads. Search can keep using this index.
@@ -505,8 +564,13 @@ impl Index {
     }
 
     pub fn used(&mut self, i: usize, query: &str) {
-        let (entry, needle) = (&self.entries[i], normalized(query));
-        self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), query, &String::from_utf8_lossy(&needle));
+        if self.learned.off {
+            return;
+        }
+        let entry = &self.entries[i];
+        let typed = if self.learned.remember_queries { query } else { "" };
+        let needle = normalized(typed);
+        self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), typed, &String::from_utf8_lossy(&needle));
         self.tune();
     }
 
@@ -532,7 +596,9 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index::with(["Safari", "Slack", "Spotify", "System Settings", "Mail", "Notes"].map(app).into())
+        let mut index = Index::with(["Safari", "Slack", "Spotify", "System Settings", "Mail", "Notes"].map(app).into());
+        index.learned.remember(true);
+        index
     }
 
     fn first<'a>(index: &'a Index, query: &str) -> Option<&'a str> {
@@ -543,6 +609,82 @@ mod tests {
 
     fn named(index: &Index, name: &str) -> usize {
         index.entries.iter().position(|entry| entry.name == name).unwrap()
+    }
+
+    #[test]
+    fn ranking_and_recall_are_separate() {
+        let mut index = Index::with(vec![app("Mail"), app("Notes")]);
+        let notes = named(&index, "Notes");
+        index.used(notes, "journal");
+        assert_eq!(first(&index, ""), Some("Notes"));
+        assert!(index.searched().is_empty());
+        assert_eq!(first(&index, "journal"), None);
+
+        index.remember_queries(true);
+        index.used(notes, "journal");
+        assert_eq!(first(&index, "journal"), Some("Notes"));
+        assert_eq!(index.searched(), ["journal"]);
+        index.remember_queries(false);
+        index.remember_queries(true);
+        assert_eq!(first(&index, "journal"), None);
+        assert!(index.searched().is_empty());
+        assert_eq!(first(&index, ""), Some("Notes"));
+    }
+
+    #[test]
+    fn changing_commands_keeps_apps_and_rebinds_shortcuts() {
+        let mut index = index();
+        let before = named(&index, "Spotify");
+        let name = index.entries[before].name.as_ptr();
+        index.used(before, "playlists");
+        index.reconfigure(Setting::Commands);
+        let after = named(&index, "Spotify");
+        assert_ne!(before, after);
+        assert_eq!(name, index.entries[after].name.as_ptr());
+        assert_eq!(first(&index, "playlists"), Some("Spotify"));
+        let count = index.entries.len();
+        index.reconfigure(Setting::Windows);
+        assert_eq!(index.entries.len(), count);
+        assert_eq!(first(&index, "playlists"), Some("Spotify"));
+
+        index.learned.picks.clear();
+        index.reconfigure(Setting::Clipboard);
+        assert_eq!(first(&index, "playlists"), None);
+        assert_eq!(first(&index, ""), Some("Spotify"));
+    }
+
+    #[test]
+    fn command_visibility_respects_preferences() {
+        let mut config = config::get().clone();
+        for enabled in [false, true] {
+            (config.commands, config.clipboard, config.windows) = (enabled, enabled, enabled);
+            let commands = Index::commands(&config, &["en".to_string()]);
+            let actions: Vec<_> = commands.iter().filter_map(|entry| match entry.kind {
+                Kind::Command(command) => Some(&command.action),
+                _ => None,
+            }).collect();
+            assert!(actions.iter().any(|action| matches!(action, Action::Settings)));
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Clipboard)), enabled);
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Shell(_))), enabled);
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Window(_))), enabled);
+        }
+    }
+
+    #[test]
+    fn disabled_file_search_excludes_learned_files_and_shortcuts() {
+        let mut learned = Learned::default();
+        learned.remember(true);
+        learned.note("Cargo.toml", true, "shortcut", "shortcut");
+        let mut entries = vec![app("Mail")];
+        Index::add_files(&mut entries, &learned, false);
+        let mut index = Index { learned, ..Index::with(entries) };
+        index.tune();
+        assert_eq!(first(&index, ""), Some("Mail"));
+        assert_eq!(first(&index, "cargo"), None);
+        assert_eq!(first(&index, "shortcut"), None);
+        Index::add_files(&mut index.entries, &index.learned, true);
+        index.tune();
+        assert_eq!(first(&index, "shortcut"), Some("Cargo.toml"));
     }
 
     #[test]

@@ -38,12 +38,24 @@ pub enum Pass {
     Recent,
 }
 
+// Compare the text the user entered before considering a predicted type.
+// Among scattered word matches ("x pd"), prefer a real PDF to "x.pdf.zip".
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Ordinary,
+    Type(u8),
+    Words(u8),
+    Prefix,
+    Stem,
+    Exact,
+}
+
 pub struct Found {
     pub name: String,
     pub path: String,
     pub folder: String,
     pub kind: String,
-    priority: u8,
+    rank: Rank,
     points: f32,
     used: f64,
     buried: bool,
@@ -53,11 +65,11 @@ impl Found {
     #[cfg(test)]
     pub fn sample(name: &str, folder: bool, points: f32) -> Found {
         let kind = if folder { "public.folder" } else { "public.data" };
-        Found { name: name.into(), path: format!("/test/{name}"), folder: "/test".into(), kind: kind.into(), priority: 0, points, used: 0.0, buried: false }
+        Found { name: name.into(), path: format!("/test/{name}"), folder: "/test".into(), kind: kind.into(), rank: Rank::Ordinary, points, used: 0.0, buried: false }
     }
 
     pub fn preferred(&self) -> bool {
-        self.priority > 0
+        self.rank != Rank::Ordinary
     }
 }
 
@@ -113,7 +125,29 @@ const HINTS: &[(&str, Hint)] = &[
 #[derive(Default)]
 struct Keywords {
     phrases: HashMap<Vec<Vec<u8>>, Hint>,
+    prefixes: HashMap<Vec<Vec<u8>>, Option<Hint>>,
     longest: usize,
+}
+
+impl Keywords {
+    fn add(&mut self, phrase: &str, hint: Hint) {
+        let tokens: Vec<_> = phrase.split_whitespace().map(crate::index::normalized).collect();
+        self.longest = self.longest.max(tokens.len());
+        // Only complete the last word of a phrase. Several aliases can agree
+        // on a type, but a prefix like "fo" (folder, foto) is ambiguous.
+        if let Some((word, leading)) = tokens.split_last() {
+            let min = if leading.is_empty() { 2 } else { 1 };
+            for len in min..word.len() {
+                let mut prefix = leading.to_vec();
+                prefix.push(word[..len].to_vec());
+                let entry = self.prefixes.entry(prefix).or_insert(Some(hint));
+                if *entry != Some(hint) {
+                    *entry = None;
+                }
+            }
+        }
+        self.phrases.insert(tokens, hint);
+    }
 }
 
 // Keep the vocabulary independent of the UI language. Only keywords are
@@ -123,17 +157,20 @@ static KEYWORDS: LazyLock<Keywords> = LazyLock::new(|| {
     for at in 0..crate::lang::LANGUAGES.len() {
         for &(key, hint) in HINTS {
             for phrase in crate::lang::translate(at, key).split(',') {
-                let tokens: Vec<_> = phrase.split_whitespace().map(crate::index::normalized).collect();
-                keywords.longest = keywords.longest.max(tokens.len());
-                keywords.phrases.insert(tokens, hint);
+                keywords.add(phrase, hint);
             }
         }
     }
     keywords
 });
 
+enum Filter {
+    Complete(Hint),
+    Prefix(Hint, usize),
+}
+
 impl Hint {
-    fn extract(words: &mut Vec<(String, bool)>) -> Option<Self> {
+    fn extract(words: &mut Vec<(String, bool)>, typing: bool) -> Option<Filter> {
         if words.len() < 2 {
             return None;
         }
@@ -157,6 +194,15 @@ impl Hint {
             }
         }
 
+        // Never reinterpret an explicit keyword or a word the user has left.
+        if hints.is_empty() && typing {
+            for len in (1..=KEYWORDS.longest.min(tokens.len())).rev() {
+                if let Some(&hint) = KEYWORDS.prefixes.get(&tokens[tokens.len() - len..]) {
+                    return hint.map(|hint| Filter::Prefix(hint, len));
+                }
+            }
+        }
+
         // A folder name can itself be a type ("Photos folder"). Leave other
         // ambiguous combinations and standalone keywords literal.
         if hints.len() > 1 {
@@ -167,7 +213,7 @@ impl Hint {
             return None;
         }
         words.drain(range.clone());
-        Some(*hint)
+        Some(Filter::Complete(*hint))
     }
 
     fn predicate(self) -> String {
@@ -182,10 +228,17 @@ impl Hint {
     }
 }
 
+struct Prediction {
+    hint: Hint,
+    name_words: usize,
+    name: String,
+}
+
 pub struct Query {
     words: Vec<String>,
     name: String,
     hint: Option<Hint>,
+    prediction: Option<Prediction>,
 }
 
 impl Query {
@@ -211,24 +264,42 @@ impl Query {
             let literal = word.trim_matches('\'');
             (literal.to_lowercase(), quoted || literal.len() != word.len())
         }).collect();
-        let hint = Hint::extract(&mut words);
+        let filter = Hint::extract(&mut words, !text.ends_with(char::is_whitespace));
         let mut words: Vec<_> = words.into_iter().map(|(word, _)| word).collect();
         for word in &mut words {
             word.retain(|c| !matches!(c, '\\' | '"' | '*'));
         }
         words.retain(|word| !word.is_empty());
-        Self { name: words.join(" "), words, hint }
+        let mut query = Self { name: words.join(" "), words, hint: None, prediction: None };
+        match filter {
+            Some(Filter::Complete(hint)) => query.hint = Some(hint),
+            Some(Filter::Prefix(hint, len)) if query.words.len() > len => {
+                let name_words = query.words.len() - len;
+                query.prediction = Some(Prediction { hint, name_words, name: query.words[..name_words].join(" ") });
+            }
+            _ => {}
+        }
+        query
     }
 
     pub fn hinted(&self) -> bool {
         self.hint.is_some()
     }
 
+    pub fn predicting(&self) -> bool {
+        self.prediction.is_some()
+    }
+
+    pub fn exact_name(&self, name: &str) -> bool {
+        let lower = name.to_lowercase();
+        lower == self.name || stem(&lower) == self.name
+    }
+
     pub fn refresh(&self, files: &mut Vec<Found>) {
         files.retain_mut(|file| {
             let lower = file.name.to_lowercase();
-            file.priority = self.priority(&lower, file.kind == "public.folder");
-            self.matches(&lower)
+            file.rank = self.rank(&lower, file.kind == "public.folder");
+            if self.predicting() { file.preferred() } else { self.matches(&lower) }
         });
         sort(files);
     }
@@ -237,16 +308,30 @@ impl Query {
         !self.words.is_empty() && self.words.iter().all(|word| lower.contains(word))
     }
 
-    // Give the requested type its own pass so Spotlight's limit can't hide it
-    // behind more popular files. The other passes still collect alternatives.
+    // Keep broad one-letter searches off Spotlight, but allow a name like
+    // "x" when the first pass can also constrain the type.
+    fn searchable(&self, pass: Pass) -> bool {
+        !self.words.is_empty() && (self.name.len() >= 2 || pass == Pass::First && self.hinted())
+    }
+
+    // Only the first pass can use a prediction. Keep literal filename
+    // prefixes in that batch too, and search all typed words independently
+    // in the other passes so the type can't crowd them out.
     fn predicate(&self, pass: Pass) -> String {
-        let preferred = pass == Pass::First && self.hinted();
-        let mut query: String = if preferred || pass == Pass::Full {
-            self.words.iter().map(|word| format!("kMDItemDisplayName == \"*{word}*\"cd && ")).collect()
-        } else {
-            self.words.iter().map(|word| format!("kMDItemDisplayName == \"{word}*\"cdw && ")).collect()
+        let prediction = self.prediction.as_ref().filter(|_| pass == Pass::First);
+        let (words, hint) = match prediction {
+            Some(p) => (&self.words[..p.name_words], Some(p.hint)),
+            None => (&self.words[..], self.hint),
         };
-        match (pass, self.hint) {
+        let mut query: String = if pass == Pass::First && hint.is_some() || pass == Pass::Full {
+            words.iter().map(|word| format!("kMDItemDisplayName == \"*{word}*\"cd && ")).collect()
+        } else {
+            words.iter().map(|word| format!("kMDItemDisplayName == \"{word}*\"cdw && ")).collect()
+        };
+        match (pass, hint) {
+            (Pass::First, Some(hint)) if prediction.is_some() => {
+                query = format!("(kMDItemFSName == \"{}*\"cd || ({}{})) && ", self.name, query, hint.predicate());
+            }
             (Pass::First, Some(hint)) => query.push_str(&format!("{} && ", hint.predicate())),
             (Pass::First, None) => query.push_str("kMDItemLastUsedDate >= $time.today(-365) && "),
             (Pass::Recent, _) => query.push_str("(kMDItemFSContentChangeDate >= $time.today(-30) || kMDItemLastUsedDate >= $time.today(-365)) && "),
@@ -256,19 +341,50 @@ impl Query {
         query
     }
 
+    fn rank(&self, lower: &str, folder: bool) -> Rank {
+        let priority = self.priority(lower, folder);
+        if self.predicting() {
+            if lower == self.name {
+                return Rank::Exact;
+            }
+            if !folder && stem(lower) == self.name {
+                return Rank::Stem;
+            }
+            if lower.starts_with(&self.name) {
+                return Rank::Prefix;
+            }
+            if self.matches(lower) {
+                return Rank::Words(priority);
+            }
+        }
+        if priority == 0 { Rank::Ordinary } else { Rank::Type(priority) }
+    }
+
     fn priority(&self, lower: &str, folder: bool) -> u8 {
-        let preferred = match self.hint {
-            Some(Hint::Folder) => folder,
-            Some(Hint::File) => !folder,
-            Some(Hint::Extensions(extensions)) => !folder && lower.rsplit_once('.').is_some_and(|(_, ext)| extensions.contains(&ext)),
-            None => false,
+        let (hint, name) = if let Some(p) = &self.prediction {
+            if !self.words[..p.name_words].iter().all(|word| lower.contains(word)) {
+                return 0;
+            }
+            (p.hint, &p.name)
+        } else if let Some(hint) = self.hint {
+            (hint, &self.name)
+        } else {
+            return 0;
+        };
+        let preferred = match hint {
+            Hint::Folder => folder,
+            Hint::File => !folder,
+            Hint::Extensions(extensions) => !folder && lower.rsplit_once('.').is_some_and(|(_, ext)| extensions.contains(&ext)),
         };
         if !preferred {
             return 0;
         }
-        let stem = if folder { lower } else { lower.rsplit_once('.').map_or(lower, |(stem, _)| stem) };
-        if stem == self.name || lower == self.name { 3 } else if lower.starts_with(&self.name) { 2 } else { 1 }
+        if lower == name || !folder && stem(lower) == name { 3 } else if lower.starts_with(name) { 2 } else { 1 }
     }
+}
+
+fn stem(name: &str) -> &str {
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
 struct Facts<'a> {
@@ -309,7 +425,7 @@ pub fn folder(path: &str) -> String {
 
 // Blocks until Spotlight answers. The flag indicates a truncated result set.
 pub fn search(request: &Query, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Found>, bool) {
-    if request.words.iter().map(String::len).sum::<usize>() < 2 {
+    if !request.searchable(pass) {
         return (Vec::new(), false);
     }
     let query = request.predicate(pass);
@@ -338,16 +454,16 @@ pub fn search(request: &Query, pass: Pass, taste: &HashMap<String, f32>) -> (Vec
                 let (opened, changed) = (date(search, kMDItemLastUsedDate, index), date(search, kMDItemFSContentChangeDate, index).unwrap_or(0.0));
                 let folder = string(search, kMDItemContentType, index).is_some_and(|kind| kind == "public.folder");
                 let facts = Facts { name: &name, folder, fit, opened: opened.map(|at| (now - at) / day), changed: (now - changed) / day, times: number(search, count, index).unwrap_or(0.0) };
-                candidates.push((request.priority(&name, folder), points(&facts, taste), opened.unwrap_or(changed), index));
+                candidates.push((request.rank(&name, folder), points(&facts, taste), opened.unwrap_or(changed), index));
             }
             candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.total_cmp(&a.2)));
             // Path lookups require a separate call per file. Rank candidates first.
-            for (priority, points, used, index) in candidates.into_iter().take(WEIGHED) {
+            for (rank, points, used, index) in candidates.into_iter().take(WEIGHED) {
                 let Some(path) = Retained::from_raw(MDItemCopyAttribute(MDQueryGetResultAtIndex(search, index), kMDItemPath).cast::<NSString>()) else { continue };
                 let path = path.to_string();
                 let name = path.rsplit_once('/').map_or(path.as_str(), |split| split.1).to_string();
                 let buried = buried(&path, &home);
-                found.push(Found { name, folder: folder(&path), kind: string(search, kMDItemContentType, index).unwrap_or_default(), priority, points, used, buried, path });
+                found.push(Found { name, folder: folder(&path), kind: string(search, kMDItemContentType, index).unwrap_or_default(), rank, points, used, buried, path });
                 if found.iter().filter(|file| !file.buried).count() == SHOWN {
                     break;
                 }
@@ -427,13 +543,154 @@ pub fn merge(mut files: Vec<Found>, more: Vec<Found>) -> Vec<Found> {
 }
 
 fn sort(files: &mut [Found]) {
-    files.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.buried.cmp(&b.buried)).then(b.points.total_cmp(&a.points)).then(b.used.total_cmp(&a.used)));
+    files.sort_by(|a, b| b.rank.cmp(&a.rank).then(a.buried.cmp(&b.buried)).then(b.points.total_cmp(&a.points)).then(b.used.total_cmp(&a.used)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{pin::Pin, task::Context};
+
+    #[test]
+    fn unfinished_types_keep_literal_names_ahead_of_suggestions() {
+        let query = Query::new("x folde");
+        let mut suggestions = vec![
+            Found::sample("X", true, 200.0),
+            Found::sample("Archive X", true, 500.0),
+            Found::sample("X.txt", false, 900.0),
+            Found::sample("Unrelated", true, 900.0),
+        ];
+        query.refresh(&mut suggestions);
+        assert_eq!(suggestions.len(), 2);
+        assert_eq!(suggestions[0].name, "X");
+
+        let mut literal = vec![
+            Found::sample("X folder notes.txt", false, 10.0),
+            Found::sample("X Folde", false, 0.0),
+            Found::sample("X folde.md", false, 0.0),
+        ];
+        literal[1].buried = true;
+        query.refresh(&mut literal);
+        let mut files = merge(suggestions, literal);
+        assert_eq!(files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["X Folde", "X folde.md", "X folder notes.txt", "X", "Archive X"]);
+
+        // Completing the keyword promotes folders. Backspacing restores literal matches.
+        Query::new("x folder").refresh(&mut files);
+        assert_eq!(files[0].name, "X");
+        for text in ["x folde", "x fold", "x fol"] {
+            Query::new(text).refresh(&mut files);
+            assert!(files[0].name.to_lowercase().starts_with(text), "{text}");
+            assert_eq!(files.len(), 5);
+        }
+        Query::new("x folderi").refresh(&mut files);
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn a_full_page_of_suggestions_cannot_displace_a_literal_result() {
+        let query = Query::new("x folde");
+        let mut folders: Vec<_> = (0..SHOWN).map(|i| Found::sample(&format!("X {i}"), true, 500.0)).collect();
+        let mut files = vec![Found::sample("X folde", false, 0.0)];
+        query.refresh(&mut folders);
+        query.refresh(&mut files);
+        let merged = merge(folders, files);
+        assert_eq!(merged.len(), SHOWN);
+        assert_eq!(merged[0].name, "X folde");
+    }
+
+    #[test]
+    fn only_the_first_pass_predicts_a_type() {
+        let query = Query::new("X folde");
+        assert_eq!(query.name, "x folde");
+        let first = query.predicate(Pass::First);
+        assert!(first.contains(r#"kMDItemFSName == "x folde*"cd"#));
+        assert!(first.contains(r#"kMDItemDisplayName == "*x*"cd && kMDItemContentType == "public.folder""#));
+        assert!(!first.contains("LastUsedDate"));
+        let complete = Query::new("x folder");
+        assert!(complete.searchable(Pass::First));
+        assert!(!Query::new("x").searchable(Pass::First));
+        assert!(!Query::new("* folder").searchable(Pass::First));
+        for pass in [Pass::Quick, Pass::Full, Pass::Recent] {
+            assert!(query.searchable(pass));
+            assert!(!complete.searchable(pass));
+            assert_eq!(query.predicate(pass), Query::new(r#"x "folde""#).predicate(pass));
+        }
+    }
+
+    #[test]
+    fn spotlight_parses_predicted_types_without_executing_a_search() {
+        for text in ["x folde", "Café date", "O'Brien imág", "winter trip pd", "budget hoja de cál"] {
+            let query = Query::new(text);
+            assert!(query.predicting(), "{text}");
+            let predicate = NSString::from_str(&query.predicate(Pass::First));
+            // SAFETY: the string outlives the call. The unused attribute and
+            // sorting arrays are optional. Release the created query once.
+            unsafe {
+                let search = MDQueryCreate(std::ptr::null(), Retained::as_ptr(&predicate).cast(), std::ptr::null(), std::ptr::null());
+                assert!(!search.is_null(), "{text}");
+                crate::CFRelease(search);
+            }
+        }
+    }
+
+    #[test]
+    fn predictions_use_localized_aliases_and_real_types() {
+        for (prefix, name, folder) in [
+            ("ORDNE", "café", true), ("dossie", "café", true), ("date", "café.rs", false),
+            ("docu", "café.txt", false), ("pd", "café.pdf", false), ("imág", "café.jpg", false),
+            ("vide", "café.mov", false), ("musi", "café.mp3", false), ("hoja de ca\u{301}l", "café.xlsx", false),
+            ("präsenta", "café.key", false),
+        ] {
+            let query = Query::new(&format!("Café {prefix}"));
+            assert!(query.predicting(), "{prefix}");
+            assert_eq!(query.priority(name, folder), 3, "{prefix}");
+            assert_eq!(query.priority(name, !folder), 0, "{prefix}");
+            assert_eq!(query.priority("other", folder), 0, "{prefix}");
+        }
+        let pdf = Query::new("café pd");
+        assert!(pdf.rank("café pd", false) > pdf.rank("café.pdf", false));
+        assert!(pdf.rank("café.pdf", false) > pdf.rank("café.pdf.zip", false));
+    }
+
+    #[test]
+    fn only_predict_an_unambiguous_unquoted_suffix_with_a_name() {
+        for text in [
+            "folde", "hoja de cál", "x f", "x fo", "x fi", "x folde ", "folde project", "x folde notes",
+            "x.folde", "x folderish", "x 'folde'", r#"x "folde""#, r#""x folde"#, "x *folde", "* folde",
+            "x image video", "folder file", "folder folde", "x pdf folde",
+        ] {
+            assert!(!Query::new(text).predicting(), "{text}");
+        }
+        assert_eq!(Query::new("x pdf folde").name, "x folde");
+        assert!(Query::new(r#""winter trip" folde"#).predicting());
+    }
+
+    #[test]
+    fn localized_queries_reorder_the_same_results_as_the_requested_type_changes() {
+        // Reuse the current list while the next Spotlight pass runs. Popularity
+        // breaks ties but must not outweigh an explicit type, even after edits.
+        let mut files = vec![Found::sample("Workshop", true, 500.0), Found::sample("Workshop.txt", false, 400.0)];
+        for ext in ["pdf", "png", "mov", "mp3", "csv", "pptx"] {
+            files.push(Found::sample(&format!("Workshop.{ext}"), false, 1.0));
+        }
+        for (at, (code, ..)) in crate::lang::LANGUAGES.iter().enumerate() {
+            for (key, first) in [
+                ("files.hint.folder", "Workshop"), ("files.hint.file", "Workshop.txt"), ("files.hint.document", "Workshop.txt"),
+                ("files.hint.pdf", "Workshop.pdf"), ("files.hint.image", "Workshop.png"), ("files.hint.video", "Workshop.mov"),
+                ("files.hint.audio", "Workshop.mp3"), ("files.hint.spreadsheet", "Workshop.csv"), ("files.hint.presentation", "Workshop.pptx"),
+            ] {
+                let keyword = crate::lang::translate(at, key);
+                for phrase in keyword.split(',').map(str::trim) {
+                    Query::new(&format!("Workshop {phrase}")).refresh(&mut files);
+                    assert_eq!(files.len(), 8, "{code} {phrase}");
+                    assert_eq!(files[0].name, first, "{code} {phrase}");
+                }
+            }
+        }
+        Query::new("Workshop").refresh(&mut files);
+        assert_eq!(files[0].name, "Workshop");
+        assert!(files.iter().all(|file| !file.preferred()));
+    }
 
     #[test]
     fn folder_search_uses_type_and_name_separately() {
