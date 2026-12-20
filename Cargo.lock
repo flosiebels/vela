@@ -5918,6 +5918,7 @@ version = "0.1.6"
 dependencies = [
  "gpui",
  "image",
+ "image-webp",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

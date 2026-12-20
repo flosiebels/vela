@@ -3,6 +3,7 @@ mod art;
 mod bench;
 mod calc;
 mod clipboard;
+mod color;
 mod config;
 mod files;
 mod fuzzy;

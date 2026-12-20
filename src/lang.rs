@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn keys_in_use() {
-        let sources = [include_str!("ui.rs"), include_str!("ui/player.rs"), include_str!("widgets.rs"), include_str!("settings.rs"), include_str!("index.rs"), include_str!("hotkey.rs"), include_str!("main.rs"), include_str!("access.rs")];
+        let sources = [include_str!("ui.rs"), include_str!("ui/player.rs"), include_str!("ui/widget.rs"), include_str!("widgets.rs"), include_str!("widgets/weather.rs"), include_str!("settings.rs"), include_str!("index.rs"), include_str!("hotkey.rs"), include_str!("main.rs"), include_str!("access.rs")];
         let en = texts(0);
         for source in sources {
             for prefix in ["t(\"", "english(\"", "translate(at, \""] {

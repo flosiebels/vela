@@ -52,16 +52,7 @@ fn kind(text: &str) -> Kind {
     {
         return Kind::Link;
     }
-    if let Some(hex) = text.strip_prefix('#') && matches!(hex.len(), 3 | 6) && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        let value = u32::from_str_radix(hex, 16).unwrap();
-        // #abc expands to #aabbcc.
-        return Kind::Color(if hex.len() == 3 {
-            ((value & 0xf00) << 8 | (value & 0xf0) << 4 | value & 0xf) * 17
-        } else {
-            value
-        });
-    }
-    Kind::Text
+    crate::color::hex(text).map_or(Kind::Text, Kind::Color)
 }
 
 fn fold(word: &str) -> String {

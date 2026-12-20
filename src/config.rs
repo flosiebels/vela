@@ -5,10 +5,61 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum WidgetTheme {
+    Live,
+    Glass,
+    Minimal,
+}
+
+impl WidgetTheme {
+    pub const ALL: [Self; 3] = [Self::Live, Self::Glass, Self::Minimal];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Glass => "glass",
+            Self::Minimal => "minimal",
+        }
+    }
+}
+
+// Light and dark foreground colors, with a matching swatch in Appearance.
+pub const ACCENTS: [(&str, u32, u32); 6] = [
+    ("blue", 0x125bbb, 0x78baff),
+    ("violet", 0x7042c4, 0xbf9aff),
+    ("rose", 0xc12756, 0xff809e),
+    ("amber", 0xa05105, 0xffb560),
+    ("green", 0x027247, 0x61db91),
+    ("teal", 0x027078, 0x54d3d9),
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum WidgetAccent {
+    Preset(usize),
+    Custom(u32),
+}
+
+impl WidgetAccent {
+    fn parse(value: &str) -> Option<Self> {
+        ACCENTS.iter().position(|(name, ..)| *name == value).map(Self::Preset)
+            .or_else(|| crate::color::hex(value).map(Self::Custom))
+    }
+
+    fn key(self) -> String {
+        match self {
+            Self::Preset(i) => ACCENTS[i].0.into(),
+            Self::Custom(value) => format!("#{value:06X}"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub hotkeys: [String; SLOTS],
     pub theme: u8,
+    pub widget_theme: WidgetTheme,
+    pub widget_accent: Option<WidgetAccent>,
     pub language: String,
     pub history: bool,
     pub remember_queries: bool,
@@ -38,6 +89,8 @@ pub const PLACE: (f64, f64) = (0.5, 0.8);
 const DEFAULT: Config = Config {
     hotkeys: [const { String::new() }; SLOTS],
     theme: 0,
+    widget_theme: WidgetTheme::Live,
+    widget_accent: None,
     language: String::new(),
     history: true,
     remember_queries: false,
@@ -139,6 +192,8 @@ fn parse(settings: &str, test: bool) -> Config {
         match key.trim() {
             "hotkey" if !test => config.hotkeys[LAUNCHER] = value.into(),
             "theme" => config.theme = THEMES.iter().position(|theme| *theme == value).unwrap_or(0) as u8,
+            "widget_theme" => config.widget_theme = WidgetTheme::ALL.into_iter().find(|t| t.key() == value).unwrap_or(WidgetTheme::Live),
+            "widget_accent" => config.widget_accent = WidgetAccent::parse(value),
             "language" => config.language = value.into(),
             "history" => {
                 config.history = on;
@@ -210,9 +265,11 @@ pub fn save_failed() -> bool {
 fn serialize(config: &Config) -> String {
     let yes_no = |on: bool| if on { "yes" } else { "no" };
     let mut text = format!(
-        "hotkey = {}\ntheme = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paste = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
+        "hotkey = {}\ntheme = {}\nwidget_theme = {}\nwidget_accent = {}\nlanguage = {}\nhistory = {}\nremember_queries = {}\ncommands = {}\nmenu_icon = {}\ncompact = {}\nfiles = {}\nclipboard = {}\nclipboard_save = {}\nclipboard_paste = {}\nclipboard_paused = {}\nclipboard_hotkey = {}\ndrag = {}\nposition = {:.4},{:.4}\nwindows = {}\nupdates = {}\n",
         config.hotkeys[LAUNCHER],
         THEMES[config.theme.min(2) as usize],
+        config.widget_theme.key(),
+        config.widget_accent.map_or_else(|| "auto".into(), WidgetAccent::key),
         config.language,
         yes_no(config.history),
         yes_no(config.remember_queries),
@@ -240,6 +297,19 @@ fn serialize(config: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_themes_are_independent_of_the_launcher() {
+        for theme in WidgetTheme::ALL {
+            for accent in [None, Some(WidgetAccent::Preset(0)), Some(WidgetAccent::Preset(5)), Some(WidgetAccent::Custom(0x0000ab))] {
+                let saved = serialize(&Config { widget_theme: theme, widget_accent: accent, theme: 2, ..parse("", false) });
+                let config = parse(&saved, false);
+                assert_eq!((config.widget_theme, config.widget_accent, config.theme), (theme, accent, 2));
+            }
+        }
+        let unknown = parse("widget_theme = missing\nwidget_accent = missing", false);
+        assert_eq!((unknown.widget_theme, unknown.widget_accent), (WidgetTheme::Live, None));
+    }
 
     #[test]
     fn unreadable_preferences_use_a_private_session_without_changing_new_install_defaults() {

@@ -317,26 +317,37 @@ fn unit(name: &str, group: Option<u8>) -> Option<(u8, &'static str, f64)> {
     Some((known.0, known.1[0], known.2))
 }
 
-fn convert(left: &str, target: &str, english: bool) -> Option<String> {
+pub enum Calculation {
+    Number(String),
+    Units { source: String, result: String, reverse: String },
+}
+
+fn convert(left: &str, target: &str, english: bool) -> Option<Calculation> {
     let mut p = Parser::new(left, english);
     let v = p.expr().filter(|v| v.is_finite())?;
     p.peek();
     let from: String = p.s[p.i..].iter().collect();
     let whole = (from.is_empty() && v >= 0.0 && v.fract() == 0.0 && v < 1e15).then_some(v as u64);
     match (target, whole) {
-        ("hex", Some(v)) => return Some(format!("0x{v:X}")),
-        ("bin" | "binary" | "binär", Some(v)) => return Some(format!("0b{v:b}")),
-        ("oct", Some(v)) => return Some(format!("0o{v:o}")),
-        ("dec", Some(v)) if p.ops == 0 && left.trim().starts_with('0') => return Some(v.to_string()),
+        ("hex", Some(v)) => return Some(Calculation::Number(format!("0x{v:X}"))),
+        ("bin" | "binary" | "binär", Some(v)) => return Some(Calculation::Number(format!("0b{v:b}"))),
+        ("oct", Some(v)) => return Some(Calculation::Number(format!("0o{v:o}"))),
+        ("dec", Some(v)) if p.ops == 0 && left.trim().starts_with('0') => return Some(Calculation::Number(v.to_string())),
         _ => {}
     }
     // Ambiguous units (e.g. watts and weeks) must match the target dimension.
     let (to, from) = UNITS.iter().filter(|known| known.1.contains(&target)).find_map(|known| Some(((known.0, known.1[0], known.2), unit(from.trim(), Some(known.0))?)))?;
     let base = (v + zero(from.1)) * from.2;
-    Some(format!("{} {}", shown(base / to.2 - zero(to.1), 6), to.1))
+    let result = base / to.2 - zero(to.1);
+    result.is_finite().then(|| Calculation::Units {
+        source: format!("{} {}", shown(v, 10), from.1),
+        result: format!("{} {}", shown(result, 6), to.1),
+        // Keep the original expression and decimal punctuation on a swap.
+        reverse: format!("{} {} to {}", p.s[..p.i].iter().collect::<String>().trim_end(), to.1, from.1),
+    })
 }
 
-fn shown(v: f64, digits: usize) -> String {
+pub fn shown(v: f64, digits: usize) -> String {
     let trimmed = |text: &str| if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_string() } else { text.to_string() };
     if v != 0.0 && (v.abs() >= 1e15 || v.abs() < 1e-9) {
         if v.fract() == 0.0 && v.abs() < 9e15 {
@@ -358,6 +369,12 @@ pub fn amount(text: &str, english: bool) -> Option<f64> {
 }
 
 pub fn eval(s: &str, english: bool) -> Option<String> {
+    match calculate(s, english)? {
+        Calculation::Number(result) | Calculation::Units { result, .. } => Some(result),
+    }
+}
+
+pub fn calculate(s: &str, english: bool) -> Option<Calculation> {
     let text = s.trim().to_lowercase();
     for word in [" in ", " to ", " as ", " -> ", " → ", " nach ", " zu ", " en ", " a "] {
         if let Some(result) = text.rsplit_once(word).and_then(|(left, target)| convert(left, target.trim(), english)) {
@@ -369,13 +386,29 @@ pub fn eval(s: &str, english: bool) -> Option<String> {
     if p.peek().is_some() || p.ops == 0 || !v.is_finite() {
         return None;
     }
-    Some(shown(v, 10))
+    Some(Calculation::Number(shown(v, 10)))
 }
 
 #[cfg(test)]
 mod tests {
     fn eval(text: &str) -> Option<String> {
         super::eval(text, false)
+    }
+
+    #[test]
+    fn swaps_preserve_the_amount_expression() {
+        for (query, expected) in [
+            ("(2+3) km to mi", "(2+3) mi to km"),
+            ("37 °C to °F", "37 °F to °C"),
+            ("1,5 km/h in mph", "1,5 mph to km/h"),
+            ("128 MiB to GB", "128 GB to MiB"),
+            ("4 kg to g", "4 g to kg"),
+        ] {
+            let Some(super::Calculation::Units { reverse, result, .. }) = super::calculate(query, false) else { panic!("{query}") };
+            assert_eq!(reverse, expected);
+            let Some(super::Calculation::Units { reverse, .. }) = super::calculate(&reverse, false) else { panic!("{reverse}") };
+            assert_eq!(eval(&reverse), Some(result));
+        }
     }
 
     #[test]

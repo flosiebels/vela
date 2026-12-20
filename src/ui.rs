@@ -1,6 +1,8 @@
 //! Reuse one panel and prepare it while hidden to keep the hotkey fast.
 
 mod player;
+mod sky;
+mod widget;
 
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
@@ -9,6 +11,7 @@ use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
 use crate::widgets::{self, Widget};
+use crate::widgets::weather::Forecast;
 use crate::{access, calc, clipboard, config, hotkey, settings, windows};
 use gpui::prelude::*;
 use gpui::{
@@ -115,8 +118,8 @@ impl ResultLayout {
     fn new(answer: usize, widget: Option<widgets::Kind>) -> Self {
         use widgets::Kind::*;
         let extra = match widget {
-            Some(Music | Spotify | Weather) => ROW_H,
-            Some(Clock | Currency | Units) => ROW_H / 2.0,
+            Some(Music | Spotify | Clock | Color | Weather) => ROW_H,
+            Some(Currency | Units) => 32.0,
             None => 0.0,
         };
         Self { answer, extra }
@@ -218,6 +221,8 @@ pub struct Launcher {
     sel: usize,
     motion: Option<SelectionMotion>,
     reduce_motion: bool,
+    sky: Option<sky::Sky>,
+    sky_task: Option<gpui::Task<()>>,
     offset: f32,
     target: f32,
     bar: f32,
@@ -231,7 +236,7 @@ pub struct Launcher {
     stamps: HashMap<u64, SharedString>,
     clip_lines: HashMap<usize, SharedString>,
     shortcuts: HashMap<usize, SharedString>,
-    art: HashMap<&'static str, Option<Sprite>>,
+    art: HashMap<(&'static str, bool), Option<Sprite>>,
     rendering: Option<gpui::Task<()>>,
     dark: bool,
     accent: Hsla,
@@ -362,13 +367,11 @@ fn web_link(query: &str) -> Option<url::Url> {
 
 fn answer(query: &str) -> Option<Row> {
     let english = lang::code() == "en";
-    if let Some(result) = calc::eval(query, english) {
-        let result = if english { result } else { result.replace('.', ",") };
-        // Unit answers carry their destination unit after a space.
-        if result.contains(' ') {
-            return Some(Row::Widget(Widget::units(result).into()));
-        }
-        return Some(Row::Calc(result.into()));
+    if let Some(answer) = calc::calculate(query, english) {
+        return Some(match answer {
+            calc::Calculation::Number(value) => Row::Calc(if english { value } else { value.replace('.', ",") }.into()),
+            calc::Calculation::Units { source, result, reverse } => Row::Widget(Widget::units(source, result, reverse).into()),
+        });
     }
     if !query.trim().is_empty() && let Some(widget) = widgets::search(query) {
         return Some(Row::Widget(widget.into()));
@@ -444,6 +447,8 @@ impl Launcher {
             sel: 0,
             motion: None,
             reduce_motion: false,
+            sky: None,
+            sky_task: None,
             offset: 0.0,
             target: 0.0,
             bar: 0.0,
@@ -544,17 +549,18 @@ impl Launcher {
     }
 
     fn layout(&self) -> ResultLayout {
-        let widget = match &self.answer {
-            Some(Row::Widget(widget)) => Some(widget.kind),
-            _ => None,
-        };
-        ResultLayout::new(self.notices(), widget)
+        let Some(Row::Widget(widget)) = &self.answer else { return ResultLayout::new(self.notices(), None) };
+        let mut layout = ResultLayout::new(self.notices(), Some(widget.kind));
+        if self.live_weather(widget) && let widgets::Action::Copy(widgets::Reading::Weather(w)) = &widget.action && w.forecast.is_some() {
+            layout.extra += widget::FORECAST_H;
+        }
+        layout
     }
 
     fn height(&self) -> f32 {
         if !self.expanded() {
             INPUT_H
-        } else if matches!(self.answer, Some(Row::Widget(_))) && config::get().compact {
+        } else if matches!(self.answer, Some(Row::Widget(_))) && (config::get().compact || self.full_sky()) {
             H - LIST_H + self.layout().top(self.rows()).min(LIST_H) - if self.player_only() { FOOTER_H } else { 0.0 }
         } else {
             H
@@ -663,11 +669,17 @@ impl Launcher {
     }
 
     fn art(&mut self, name: &'static str, make: impl FnOnce() -> Option<Sprite>) -> Option<Sprite> {
-        self.art.entry(name).or_insert_with(make).clone()
+        self.art.entry((name, self.dark)).or_insert_with(make).clone()
+    }
+
+    fn panel_icon(&mut self, name: &'static str, symbol: &str, size: f64, side: f64, opacity: f64) -> Option<Sprite> {
+        let dark = self.dark || self.full_sky();
+        self.art.entry((name, dark)).or_insert_with(|| art::glyph(symbol, size, side, dark, opacity)).clone()
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clip_lines.clear();
+        self.clear_sky();
         self.asked += 1;
         files::ASKED.store(self.asked, Ordering::Relaxed);
         (self.update, self.arrived) = (self.known(), self.renewed());
@@ -676,6 +688,13 @@ impl Launcher {
                 let query = (!config::preview() && config::get().files && self.query.trim().len() >= 2).then(|| files::Query::new(&self.query));
                 self.good = search_index(&self.index, &self.query, query.as_ref(), &mut self.hits);
                 self.answer = answer(&self.query);
+                if config::preview() && let Some(Row::Widget(widget)) = &mut self.answer
+                    && let Ok(state) = std::env::var("VELA_WIDGET")
+                {
+                    let mut sample = (**widget).clone();
+                    sample.pose(&state);
+                    *widget = sample.into();
+                }
                 if self.player_row(self.notices()) { self.watch_player(cx); }
                 if matches!(&self.answer, Some(Row::Widget(w)) if w.kind == widgets::Kind::Clock) {
                     let asked = self.asked;
@@ -940,22 +959,23 @@ impl Launcher {
         self.enter(Mode::Search, cx);
     }
 
-    fn run_widget(&mut self, widget: Widget, cx: &mut Context<Self>) {
-        if config::preview() || native::UNSEEN.load(Ordering::Relaxed) || matches!(widget.action, widgets::Action::None) {
+    fn run_widget(&mut self, widget: Widget, control: Option<widgets::Control>, cx: &mut Context<Self>) {
+        if config::preview() || native::UNSEEN.load(Ordering::Relaxed) || widget.status == widgets::Status::Pending || matches!(widget.action, widgets::Action::None | widgets::Action::Copy(_)) {
             return;
         }
         let asked = self.asked;
         let mut pending = widget.clone();
-        if !matches!(widget.action, widgets::Action::Control(_)) { pending.detail = "…".into(); }
-        pending.action = widgets::Action::None;
+        pending.status = widgets::Status::Pending;
         self.answer = Some(Row::Widget(pending.into()));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { widget.run() }).await;
+            let result = cx.background_executor().spawn(async move { widget.run(control) }).await;
             let _ = this.update(cx, |this, cx| {
                 // Editing, clearing, hiding and switching modes all invalidate the request.
                 if this.asked == asked {
                     this.answer = Some(Row::Widget(result.into()));
+                    this.follow();
+                    later(cx, flush);
                     cx.notify();
                 }
             });
@@ -972,10 +992,12 @@ impl Launcher {
             Some(Row::Updated) if real => update::open_notes(update::VERSION),
             Some(Row::Link(url)) if real => cx.open_url(&url),
             Some(Row::Update | Row::Updated | Row::Link(_)) => {}
-            Some(Row::Widget(widget)) if real => match widget.action {
-                widgets::Action::Copy => _ = clipboard::copy(&widget.title),
-                _ => return self.run_widget((*widget).clone(), cx),
-            },
+            Some(Row::Widget(widget)) if real => {
+                let Some(text) = widget.copy_text() else { return self.run_widget((*widget).clone(), None, cx) };
+                if clipboard::copy(&text).is_none() {
+                    return;
+                }
+            }
             Some(Row::Calc(result)) if real => _ = clipboard::copy(&result),
             Some(Row::Clip(at)) if real => {
                 let Some(count) = clipboard::copy_entry(at) else { return };
@@ -1128,7 +1150,24 @@ impl Launcher {
                 self.point(end, true, cx);
             }
             (true, "c") if selected.is_empty() && self.mode == Mode::Clipboard => self.copy_clip(cx),
-            (true, "c" | "x") if selected.is_empty() => {}
+            (true, "c") if selected.is_empty() => {
+                if let Some(Row::Widget(widget)) = self.row(self.sel) && let Some(text) = widget.copy_text() {
+                    clipboard::copy(&text);
+                }
+            }
+            (true, "x") if selected.is_empty() => {}
+            (true, "r") if !event.is_held && !held.shift && !held.alt && !held.control => self.swap_units(cx),
+            (true, "f") if !event.is_held && !held.shift && !held.alt && !held.control => self.toggle_temperature(cx),
+            (true, "u") if !event.is_held && !held.shift && !held.alt && !held.control => self.use_color(cx),
+            (true, "e" | "d") if !event.is_held && !held.shift && !held.alt && !held.control => {
+                self.toggle_forecast(if key == "d" { Forecast::Daily } else { Forecast::Hourly }, cx);
+            }
+            (true, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") if !event.is_held && !held.shift && !held.alt && !held.control => {
+                self.choose_column((key.as_bytes()[0] - b'0') as usize, cx);
+            }
+            (true, "[" | "]" | "j" | "l") if self.player_row(self.sel) && !held.shift && !held.alt && !held.control => {
+                if !event.is_held { self.player_key(key, cx); }
+            }
             (true, "c" | "x") => {
                 clipboard::copy(&self.query[selected.clone()]);
                 if key == "x" {
@@ -1166,6 +1205,7 @@ impl Launcher {
             (false, "left") => self.point(if select || selected.is_empty() { self.before(self.cursor) } else { selected.start }, select, cx),
             (false, "right") => self.point(if select || selected.is_empty() { self.after(self.cursor) } else { selected.end }, select, cx),
             (false, "a" | "e") if held.control => self.point(if key == "a" { 0 } else { end }, select, cx),
+            (false, "enter") if event.is_held && matches!(self.row(self.sel), Some(Row::Widget(_))) => {}
             (false, "enter") => self.activate(cx),
             (false, "backspace") if end == 0 && self.mode == Mode::Clipboard => self.enter(Mode::Search, cx),
             (false, "backspace" | "delete") if !selected.is_empty() => self.put(selected, "", cx),
@@ -1231,7 +1271,8 @@ impl Launcher {
     fn click(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self.row_at(event.position) {
             self.select(row);
-            if self.player_row(row) { return cx.notify(); }
+            // Widget controls handle clicks on release, after the row is selected.
+            if matches!(self.row(row), Some(Row::Widget(_))) { return cx.notify(); }
             match self.path(row).map(String::from) {
                 Some(path) => self.held = Some((path, event.position)),
                 None => return self.activate(cx),
@@ -1294,7 +1335,7 @@ impl Launcher {
 
     fn input(&self, colors: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let entity = cx.entity();
-        let (primary, quiet, accent) = (colors.primary, colors.quiet, self.accent);
+        let (primary, quiet, accent) = (colors.primary, colors.quiet, if self.full_sky() { white() } else { self.accent });
         let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
             let this = entity.read(cx);
             let caret_visible = this.caret_visible;
@@ -1357,8 +1398,8 @@ impl Launcher {
     }
 
     fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let (dark, hover) = (self.dark, colors.faint);
-        let sliders = self.art("sliders", || art::glyph("slider.horizontal.3", 15.0, 20.0, dark, 0.72));
+        let hover = colors.faint;
+        let sliders = self.panel_icon("sliders", "slider.horizontal.3", 15.0, 20.0, 0.72);
         let settings = div().id("settings").cursor_pointer().h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
             .children(sliders.map(|icon| img(icon).size(px(20.0))))
@@ -1366,7 +1407,7 @@ impl Launcher {
         let mut tools = div().absolute().top(px((INPUT_H - 30.0) / 2.0)).right(px(14.0)).flex().items_center().gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !self.query.is_empty() {
-            let clear = self.art("clear", || art::glyph("xmark.circle.fill", 15.0, 20.0, dark, 0.56));
+            let clear = self.panel_icon("clear", "xmark.circle.fill", 15.0, 20.0, 0.56);
             let button = div().id("clear").cursor_pointer().size(px(30.0)).flex().items_center().justify_center().rounded_full()
                 .hover(move |style| style.bg(hover))
                 .children(clear.map(|icon| img(icon).size(px(20.0))))
@@ -1381,8 +1422,7 @@ impl Launcher {
 
     fn search_symbol(&mut self) -> Div {
         let (key, symbol) = if self.mode == Mode::Clipboard { ("clipboard", "doc.on.clipboard") } else { ("magnifier", "magnifyingglass") };
-        let dark = self.dark;
-        let icon = self.art(key, || art::glyph(symbol, 18.0, 26.0, dark, 0.62));
+        let icon = self.panel_icon(key, symbol, 18.0, 26.0, 0.62);
         div().absolute().top(px((INPUT_H - 26.0) / 2.0)).left(px(ICON_X + (ICON - 26.0) / 2.0)).size(px(26.0))
             .children(icon.map(|icon| img(icon).size(px(26.0))))
     }
@@ -1398,33 +1438,6 @@ impl Launcher {
             .h(px(layout.height(self.sel) - 2.0 * inset))
             .rounded(px(7.0))
             .bg(colors.selection)
-    }
-
-    fn widget(&mut self, widget: &Widget, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        use widgets::Kind::*;
-        let (bundle, symbol) = match widget.kind {
-            Music | Spotify => return self.player(widget, widgets::player::bundle(widget.kind).unwrap(), y, colors, cx),
-            Clock => (Some("com.apple.clock"), "clock"),
-            Weather => (Some("com.apple.weather"), "cloud.sun"),
-            Units => (None, "ruler"),
-            Currency => (None, "banknote"),
-        };
-        let dark = self.dark;
-        let height = self.layout().height(self.notices());
-        let side = height - 24.0;
-        let icon = self.art(bundle.unwrap_or(symbol), || {
-            bundle.and_then(|id| art::app_icon(id, side as f64))
-                .or_else(|| art::glyph(symbol, side as f64 * 0.54, side as f64, dark, 0.85))
-        });
-        let mut text = div().flex_1().min_w_0().flex().flex_col().gap(px(3.0))
-            .child(div().truncate().text_size(px(19.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(widget.title.clone()));
-        if !widget.detail.is_empty() {
-            text = text.child(div().truncate().text_size(px(13.0)).line_height(px(17.0)).text_color(colors.secondary).child(widget.detail.clone()));
-        }
-        div().absolute().top(px(y)).left(px(ICON_X)).right(px(ICON_X + 6.0)).h(px(height))
-            .flex().items_center().gap(px(12.0))
-            .child(div().size(px(side)).flex_none().children(icon.map(|icon| img(icon).size(px(side)))))
-            .child(text)
     }
 
     fn result(&mut self, row: usize, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1487,7 +1500,7 @@ impl Launcher {
                 (t("updates.status.available").into(), detail, self.art("update", || art::tile("arrow.down.circle.fill", 0x0a84ff, ICON as f64)))
             }
             Some(Row::Updated) => (t("updates.status.updated").into(), update::LABEL.into(), self.art("updated", || art::tile("checkmark.circle.fill", 0x34c759, ICON as f64))),
-            Some(Row::Widget(widget)) => return self.widget(&widget, y, colors, cx),
+            Some(Row::Widget(widget)) => return self.widget(&widget, y, cx),
             Some(Row::Calc(result)) => (format!("= {result}").into(), t("launcher.result.calculator").into(), self.art("equals", || art::tile("equal", 0xff9500, ICON as f64))),
             Some(Row::Link(url)) => (url, t("action.open_in_browser").into(), self.art("globe", || art::tile("globe", 0x0a84ff, ICON as f64))),
             None => return div(),
@@ -1579,8 +1592,52 @@ impl Launcher {
                 }
                 bar = bar.child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
             }
+        } else if let Some(Row::Widget(widget)) = self.row(self.sel) && self.live_weather(&widget)
+            && let widgets::Action::Copy(widgets::Reading::Weather(w)) = &widget.action
+        {
+            let detail = w.humidity_text().map_or_else(|| widget.detail.clone(), |humidity| format!("{}  ·  {humidity}", widget.detail));
+            bar = bar.child(div().ml(px(8.0)).min_w_0().flex_1().truncate().text_color(colors.quiet).child(detail));
         } else {
             bar = bar.child(div().ml(px(8.0)).text_color(colors.quiet).child(config::name())).child(div().flex_1());
+        }
+        if let Some(Row::Widget(widget)) = self.row(self.sel)
+            && matches!(widget.kind, widgets::Kind::Units | widgets::Kind::Currency) && widget.status != widgets::Status::Pending
+        {
+            bar = bar.child(button("swap").child(t("widget.swap")).child(keycap("⌘ R", colors))
+                .on_click(cx.listener(|this, _, _, cx| this.swap_units(cx))));
+            bar = bar.child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
+        }
+        if let Some(Row::Widget(widget)) = self.row(self.sel)
+            && let widgets::Action::Copy(widgets::Reading::Color(c)) = &widget.action
+        {
+            let active = config::get().widget_accent == Some(config::WidgetAccent::Custom(c.rgb));
+            let label = if active { t("theme.automatic") } else { t("widget.use_color") };
+            bar = bar.child(button("use color").child(label).child(keycap("⌘ U", colors))
+                .on_click(cx.listener(|this, _, _, cx| this.use_color(cx))));
+            bar = bar.child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
+        }
+        if let Some(Row::Widget(widget)) = self.row(self.sel)
+            && let widgets::Action::Copy(widgets::Reading::Weather(w)) = &widget.action
+        {
+            if w.selected_date().is_some() && !self.live_weather(&widget) {
+                bar = bar.child(button("now").child(t("widget.now")).child(keycap("⌘ 0", colors))
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_column(0, cx))));
+            }
+            if self.live_weather(&widget) {
+                for (mode, key, shortcut, empty) in [
+                    (Forecast::Hourly, "weather.hourly", "⌘ E", w.hours.is_empty()),
+                    (Forecast::Daily, "weather.daily", "⌘ D", w.days.is_empty()),
+                ] {
+                    if empty { continue; }
+                    bar = bar.child(button(key).child(t(key)).child(keycap(shortcut, colors))
+                        .when(w.forecast == Some(mode), |b| b.font_weight(FontWeight::SEMIBOLD).text_color(colors.primary)
+                            .child(div().absolute().bottom(px(-2.0)).left(px(8.0)).right(px(8.0)).h(px(1.0)).bg(colors.secondary)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_forecast(mode, cx))));
+                }
+            }
+            bar = bar.child(button("temperature").child(if w.fahrenheit { "°C" } else { "°F" }).child(keycap("⌘ F", colors))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_temperature(cx))));
+            bar = bar.child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
         }
         if finder {
             bar = bar.child(button("finder").child(t("action.show_in_finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
@@ -1707,11 +1764,19 @@ impl EntityInputHandler for Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.glide(window);
+        self.sync_sky(cx);
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
-        let dark = self.dark;
-        let colors = launcher_palette(dark, self.solid);
+        let full_sky = self.full_sky();
+        let dark = self.dark || full_sky;
+        let mut colors = launcher_palette(dark, self.solid);
+        if full_sky {
+            colors.glass = rgb(0x182338).into();
+            colors.secondary = white().opacity(0.94);
+            colors.quiet = white().opacity(0.84);
+            colors.line = white().opacity(0.16);
+        }
         let root = div()
             .track_focus(&self.focus)
             .size_full()
@@ -1726,6 +1791,7 @@ impl Render for Launcher {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
             .on_scroll_wheel(cx.listener(Self::wheel))
+            .when(full_sky, |root| root.children(self.sky.as_ref().map(|sky| sky.scene(true))))
             .child(self.search_symbol())
             .child(self.input(&colors, cx))
             .child(self.tools(&colors, cx));
@@ -1734,7 +1800,7 @@ impl Render for Launcher {
         }
         let offset = (self.offset * 2.0).round() / 2.0;
         let mut list = div().absolute().top(px(LIST_Y)).left_0().w_full().h(px(LIST_H)).overflow_hidden();
-        if self.sel < self.rows() && !self.player_row(self.sel) {
+        if self.sel < self.rows() && !(self.sel == self.notices() && matches!(self.answer, Some(Row::Widget(_)))) {
             list = list.child(self.highlight(offset, &colors));
         }
         let layout = self.layout();
@@ -1769,7 +1835,7 @@ impl Render for Launcher {
         // Keep the entire results area and its footer opaque even when blur is unavailable.
         let body = div().absolute().top(px(INPUT_H)).bottom_0().left_0().right_0().rounded_b(px(RADIUS - 1.0)).bg(colors.window);
         let divider = div().absolute().top(px(INPUT_H)).left(px(1.0)).right(px(1.0)).h(px(1.0)).bg(colors.line);
-        root.child(body).child(divider).child(list).when(!self.player_only(), |root| root.child(self.footer(&colors, cx)))
+        root.when(!full_sky, |root| root.child(body)).child(divider).child(list).when(!self.player_only(), |root| root.child(self.footer(&colors, cx)))
     }
 }
 
@@ -2312,7 +2378,7 @@ mod tests {
     #[test]
     fn widget_geometry_preserves_logical_rows() {
         use widgets::Kind::*;
-        for (kind, height) in [(None, 44.0), (Some(Clock), 66.0), (Some(Units), 66.0), (Some(Currency), 66.0),
+        for (kind, height) in [(None, 44.0), (Some(Clock), 88.0), (Some(Color), 88.0), (Some(Units), 76.0), (Some(Currency), 76.0),
                                (Some(Weather), 88.0), (Some(Music), 88.0), (Some(Spotify), 88.0)] {
             for notices in 0..=2 {
                 let layout = ResultLayout::new(notices, kind);

@@ -1,14 +1,29 @@
 use super::*;
-use crate::widgets::{Action as WidgetAction, Control, player as playback};
+use crate::widgets::{Action as WidgetAction, Control, Status, player as playback};
 
-const BUTTON: f32 = 36.0;
+const MARGIN: f32 = 14.0;
+const EDGE: f32 = PAD + 1.0 + MARGIN;
+const BUTTON: f32 = 38.0;
 const GAP: f32 = 7.0;
-const COLUMN: f32 = (W - 2.0 * ICON_X - 3.0 * BUTTON - 2.0 * GAP) / 2.0;
-const ART: f32 = 40.0;
+const COLUMN: f32 = (W - 2.0 * EDGE - 3.0 * BUTTON - 2.0 * GAP) / 2.0;
+const ART: f32 = 44.0;
 const LABEL: f32 = COLUMN - ART - 9.0 - 12.0;
 
 fn timestamp(seconds: u32) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn shortcut(key: &str, track: Option<&playback::Playback>) -> Option<Control> {
+    match key {
+        "[" => Some(Control::Previous),
+        "]" => Some(Control::Next),
+        "j" | "l" => {
+            let track = track.filter(|t| t.duration > 0)?;
+            let seconds = track.elapsed().saturating_add_signed(if key == "j" { -10 } else { 10 });
+            Some(Control::Seek(seconds.min(track.duration - 1)))
+        }
+        _ => None,
+    }
 }
 
 impl Launcher {
@@ -17,7 +32,8 @@ impl Launcher {
     }
 
     pub(super) fn player_only(&self) -> bool {
-        self.rows() == 1 && self.player_row(0) && config::get().compact
+        self.rows() == 1 && matches!(&self.answer, Some(Row::Widget(w)) if matches!(w.action, WidgetAction::Control(Control::Toggle)))
+            && config::get().compact
     }
 
     // Only poll while a music search is on screen. An in-flight status read
@@ -43,7 +59,7 @@ impl Launcher {
                     Some(widget.clone())
                 });
                 let Ok(Some(widget)) = current else { break };
-                if tick == 0 && matches!(widget.action, WidgetAction::Control(_)) {
+                if tick == 0 && widget.status != Status::Pending && matches!(widget.action, WidgetAction::Control(_)) {
                     let kind = widget.kind;
                     let status = executor.spawn(async move { playback::read(kind, None) }).await;
                     let _ = this.update(cx, |this, cx| {
@@ -53,7 +69,7 @@ impl Launcher {
                         {
                             let next = std::sync::Arc::make_mut(now);
                             next.playback = status;
-                            next.detail.clear();
+                            next.status = Status::Ready;
                             cx.notify();
                         }
                     });
@@ -65,13 +81,19 @@ impl Launcher {
         .detach();
     }
 
+    pub(super) fn player_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(Row::Widget(widget)) = &self.answer
+            && let Some(control) = shortcut(key, widget.playback.as_ref())
+        {
+            self.send_control(control, cx);
+        }
+    }
+
     fn send_control(&mut self, command: Control, cx: &mut Context<Self>) {
         if let Some(Row::Widget(widget)) = &self.answer
             && matches!(widget.action, WidgetAction::Control(_))
         {
-            let mut request = (**widget).clone();
-            request.action = WidgetAction::Control(command);
-            self.run_widget(request, cx);
+            self.run_widget((**widget).clone(), Some(command), cx);
         }
     }
 
@@ -82,7 +104,7 @@ impl Launcher {
         for (command, name) in [(Previous, "backward.end.fill"), (Toggle, if playing { "pause.fill" } else { "play.fill" }), (Next, "forward.end.fill")] {
             let primary = command == Toggle;
             let icon = self.art(name, || art::glyph(name, if primary { 15.0 } else { 14.0 }, 24.0, dark != primary, 1.0));
-            let hover = if primary { colors.secondary } else { colors.faint };
+            let hover = if primary { colors.highlight.opacity(0.80) } else { colors.faint };
             let button = div()
                 .id(name)
                 .size(px(BUTTON))
@@ -90,7 +112,7 @@ impl Launcher {
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(primary, |b| b.bg(colors.primary))
+                .when(primary, |b| b.bg(colors.highlight).shadow_sm())
                 .when(primary && !playing, |b| b.pl(px(2.0)))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
@@ -104,12 +126,16 @@ impl Launcher {
 
     // The title and app link occupy equal columns so the transport doesn't
     // shift with track length, a translation, or an approaching track change.
-    pub(super) fn player(&mut self, widget: &Widget, bundle: &'static str, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn player(&mut self, widget: &Widget, bundle: &'static str, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let dark = self.dark;
         let track = widget.playback.as_ref();
         let playing = track.is_some_and(|track| track.playing);
         let title = track.map(|track| track.title.as_str()).filter(|s| !s.is_empty()).unwrap_or(&widget.title);
-        let artist = track.map(|track| track.artist.as_str()).filter(|s| !s.is_empty()).unwrap_or(&widget.detail);
+        let artist = match widget.status {
+            Status::Failed => t("widget.failed"),
+            Status::Pending => "…",
+            Status::Ready => track.map(|track| track.artist.as_str()).unwrap_or_default(),
+        };
         let icon = self.art(bundle, || art::app_icon(bundle, ART.into()).or_else(|| art::glyph("waveform", 19.0, ART.into(), dark, 0.9)));
         let info = div().w(px(COLUMN)).flex_none().flex().items_center().gap(px(9.0)).children(icon.map(|icon| img(icon).size(px(ART)).flex_none())).child(
             div()
@@ -122,13 +148,13 @@ impl Launcher {
                 }),
         );
         let arrow = self.art("open-player", || art::glyph("arrow.up.right", 11.0, 16.0, dark, 0.7));
-        let hover = colors.faint;
+        let hover = colors.primary.opacity(0.14);
         let link = div().flex_1().min_w_0().flex().justify_end().child(
             div()
                 .id("open-player")
                 .cursor_pointer()
-                .rounded(px(5.0))
-                .px(px(6.0))
+                .rounded_full()
+                .px(px(10.0))
                 .h(px(28.0))
                 .hover(move |style| style.bg(hover))
                 .flex()
@@ -153,20 +179,16 @@ impl Launcher {
                 })),
         );
         let mut row = div()
-            .absolute()
-            .top(px(y))
-            .left(px(ICON_X))
-            .right(px(ICON_X))
-            .h(px(self.layout().height(self.notices())))
+            .size_full()
+            .px(px(MARGIN))
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(6.0))
-            .when(self.rows() > self.notices() + 1, |d| d.border_b_1().border_color(colors.line))
+            .gap(px(4.0))
             .child(div().flex().items_center().child(info).child(self.transport(playing, colors, cx)).child(link));
         if let Some(track) = track.filter(|t| t.duration > 0) {
             let (elapsed, duration) = (track.elapsed(), track.duration);
-            let edge = ICON_X + 48.0;
+            let edge = EDGE + 48.0;
             let width = W - 2.0 * edge;
             let played = width * elapsed as f32 / duration as f32;
             let progress = div()
@@ -177,7 +199,7 @@ impl Launcher {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .child(div().w_full().h(px(3.0)).rounded_full().bg(colors.line).child(div().h_full().rounded_full().w(px(played)).bg(colors.secondary)))
+                .child(div().w_full().h(px(4.0)).rounded_full().bg(colors.primary.opacity(0.18)).child(div().h_full().rounded_full().w(px(played)).bg(colors.highlight)))
                 .child(
                     div()
                         .absolute()
@@ -197,5 +219,22 @@ impl Launcher {
             row = row.child(div().flex().items_center().child(time(elapsed).pl(px(4.0))).child(progress).child(time(duration).text_right().pr(px(4.0))));
         }
         row
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_seek_within_the_known_track() {
+        let paused = playback::Playback::parse(r#"{"playing":false,"duration":13,"position":5}"#).unwrap();
+        assert_eq!(shortcut("[", None), Some(Control::Previous));
+        assert_eq!(shortcut("]", None), Some(Control::Next));
+        assert_eq!(shortcut("j", Some(&paused)), Some(Control::Seek(0)));
+        assert_eq!(shortcut("l", Some(&paused)), Some(Control::Seek(12)));
+        assert_eq!(shortcut("l", None), None);
+        let unknown = playback::Playback::parse(r#"{"playing":true}"#).unwrap();
+        assert_eq!(shortcut("j", Some(&unknown)), None);
     }
 }

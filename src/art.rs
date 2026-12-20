@@ -116,6 +116,31 @@ fn symbol(name: &str, size: f64, weight: f64, color: &NSColor) -> Option<Retaine
     NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)
 }
 
+pub fn weather(name: &str, dark: bool) -> Option<Sprite> {
+    // Use SF Symbols' sun/cloud layers at both forecast sizes.
+    let blue = if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.39, 0.85, 1.0, 1.0)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.39, 0.85, 1.0)
+    };
+    let gold = NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.69, 0.04, 1.0);
+    let cloud = if dark { NSColor::whiteColor() } else { NSColor::colorWithSRGBRed_green_blue_alpha(0.14, 0.36, 0.62, 1.0) };
+    let palette = match name {
+        "sun.max.fill" => vec![gold],
+        "cloud.moon.fill" | "moon.stars.fill" if dark => vec![cloud, NSColor::whiteColor()],
+        "cloud.sun.fill" | "cloud.moon.fill" | "cloud.bolt.rain.fill" => vec![cloud, gold, blue],
+        _ => vec![cloud, blue],
+    };
+    // SAFETY: the font weight constant is valid for the process lifetime.
+    let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(31.0, unsafe { NSFontWeightRegular })
+        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithPaletteColors(&objc2_foundation::NSArray::from_retained_slice(&palette)));
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?.imageWithSymbolConfiguration(&style)?;
+    let size = image.size();
+    let scale = 45.0 / size.width.max(size.height);
+    let size = NSSize::new(size.width * scale, size.height * scale);
+    sprite(52.0, 52.0, || image.drawInRect(NSRect::new(NSPoint::new((52.0 - size.width) / 2.0, (52.0 - size.height) / 2.0), size)))
+}
+
 pub fn glyph(name: &str, size: f64, side: f64, white: bool, opacity: f64) -> Option<Sprite> {
     // SAFETY: the font weight constant is valid for the process lifetime.
     let image = symbol(name, size, unsafe { NSFontWeightRegular }, &NSColor::colorWithWhite_alpha(white as u8 as f64, opacity))?;

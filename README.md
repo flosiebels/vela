@@ -19,7 +19,7 @@
 | Hotkeys | Global shortcuts for the launcher, the clipboard and each window action, all configurable. |
 | System | Opens System Settings panes directly; sleep, restart, shut down, empty trash, toggle dark mode. |
 | Calculator | Math expressions and unit conversions, copied with Return. |
-| Search widgets | Type `time`, `time New York`, `5 km to mi`, `20 USD to EUR`, `weather Berlin`, `music` or `spotify controls`. Widgets appear only for matching searches. |
+| [Search widgets](#search-widgets) | Check the forecast, compare world clocks, convert units, currencies and colors, or control playback. Widgets appear only for matching searches. |
 | Updates | Keeps itself up to date, as much on its own as you let it. |
 | Languages | English, German, French, Spanish, Italian, Portuguese (Brazil and Portugal), Dutch, Swedish, Danish, Norwegian, Finnish, Polish. |
 
@@ -29,11 +29,23 @@ Download `Vela.dmg` from the [latest release](https://github.com/flosiebels/vela
 
 ## Search widgets
 
-Time and unit conversions work offline. For time zones, use a city from the macOS time zone list or its full name, such as `time Europe/Berlin`.
+Each widget is one keyboard selection. Press Return to copy a reading and close Vela. With no search text selected, ⌘C copies the reading and keeps the launcher open.
 
-Search for `music` or `spotify controls` to see the player. Press Return to play or pause, or use `music next` and `spotify previous` to skip tracks. The first command may request macOS Automation access. Once allowed, Vela reads the track and artist from the running app while the result is open. Click the progress bar to seek when the track has a known duration.
+<img src="docs/weather.png" width="726" alt="The weather in Berlin with a moonlit sky and controls for hourly and daily forecasts">
 
-Weather and exchange rates require choosing **Look up** with Return or a click. Weather sends the requested place to [Open-Meteo](https://open-meteo.com/) and uses its coordinates for the current temperature and humidity. Currency conversion downloads the [European Central Bank reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) and calculates the amount locally. Press Return again to copy a result. These services see your IP address. Vela never sends text as you type.
+| Try typing | What you can do |
+| --- | --- |
+| `weather Berlin` | Choose **Look up**. In the Live theme, ⌘E opens the next eight hours and ⌘D opens the next six days. Press the same shortcut again to collapse the forecast. Click a time or use ⌘1 through ⌘8 to select a column. ⌘0 returns to now. ⌘F switches between °C and °F. |
+| `time New York, London, Tokyo` | Compare up to three clocks, including their local dates and UTC offsets. Use `time` for the local clock or a macOS time zone name such as `time Europe/Berlin`. |
+| `5 km to mi` or `20 USD to EUR` | Click the arrows or press ⌘R to swap the units and keep the amount. Currency conversion needs **Look up** once. Swapping reuses the same rates. |
+| `#278AC5`, `rgb(39, 138, 197)` or `hsl(200, 60%, 50%)` | Click HEX, RGB or HSL to copy it. Use ⌘1, ⌘2 or ⌘3 to choose which format Return copies. ⌘U uses the color as your widget accent. Press it again on the same color to restore Automatic. |
+| `music` or `spotify controls` | Return plays or pauses. ⌘[ and ⌘] skip tracks. Click the timeline or use ⌘J and ⌘L to seek ten seconds when the track duration is known. You can also search for `music next` or `spotify previous`. |
+
+Choose **Live**, **Glass** or **Minimal** and a widget color in Settings → Appearance. Live follows the weather and local time of the selected place. Reduce Motion freezes the sky. Glass, Minimal and Reduce Transparency use a static three-day forecast.
+
+Clocks, colors and units work offline. Weather and exchange rates require choosing **Look up** with Return or a click. Vela sends the place to [Open-Meteo](https://open-meteo.com/) and uses its coordinates to request current conditions and a forecast. For currency it downloads the [European Central Bank reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) and calculates the amount locally. These services see your IP address. Vela never sends text as you type.
+
+The first playback command may request macOS Automation access. Once allowed, Vela reads the track and artist from the running player while the music search is open.
 
 ## Network
 
@@ -121,6 +133,13 @@ VELA_KEEP_PREVIEWS=1 cargo test --locked --test preview -- --ignored --nocapture
 ```
 
 The test prints the directory containing the PNGs. Omit `VELA_KEEP_PREVIEWS` to discard them after the checks.
+
+For an offline weather preview, use a WMO condition code and optionally `night`. The sample cities are in Germany. The preview also accepts `VELA_WIDGET=pending` and `VELA_WIDGET=failed` to show the lookup states.
+
+```sh
+VELA_WIDGET=sample:0:night target/debug/vela --shot /tmp/vela-night.png 'weather Berlin' en 2
+VELA_WIDGET=sample:2 target/debug/vela --shot /tmp/vela-hourly.png 'weather Berlin⌘e' en 1
+```
 
 ## Translations
 

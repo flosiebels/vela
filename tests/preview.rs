@@ -43,6 +43,7 @@ fn preview_isolated_history_controls() {
             .env("HOME", &home)
             .env_remove("VELA_SEEN")
             .env_remove("VELA_UPDATE")
+            .env("VELA_WIDGET", "sample:2:night")
             .arg("--shot").arg(&image).args([subject, "en", theme])
             .status().unwrap();
         assert!(status.success(), "failed to render {name}");
@@ -91,6 +92,26 @@ fn preview_isolated_history_controls() {
     assert!(read("settings").contains("clipboard_save = no"));
     assert!(!preview.join("clipboard").exists());
     shot("privacy", "settings@84,301", "2");
+
+    // Sample data stays inside the preview. Exercise the same keyboard and
+    // appearance controls as a real lookup, including saving a custom color.
+    let folded = shot("today", "weather Berlin", "1");
+    let weather = shot("forecast", "weather Berlin⌘8⌘f", "2");
+    assert_eq!(shot("daily", "weather Berlin⌘d⌘3", "1"), weather);
+    assert_eq!(shot("folded", "weather Berlin⌘e⌘4⌘e", "2"), folded);
+    assert_eq!(shot("clocks", "time New York, Tokyo, London", "1"), folded);
+    shot("units", "5 km to mi⌘r", "2");
+    shot("rates", "25 USD to EUR⌘r", "1");
+    shot("player", "spotify controls⌘l", "2");
+    shot("color", "#278AC5⌘3⌘u", "1");
+    assert!(read("settings").contains("widget_accent = #278AC5"));
+    shot("automatic", "#278AC5⌘u", "2");
+    assert!(read("settings").contains("widget_accent = auto"));
+    shot("appearance", "settings@84,147@568,343@564,388", "1");
+    assert!(read("settings").contains("widget_theme = glass"));
+    assert!(read("settings").contains("widget_accent = rose"));
+    // Reduce Transparency also uses the compact forecast in the Live theme.
+    assert!(shot("glass", "weather Berlin⌘1⌘0", "1") <= weather);
 
     // A read error must not be treated as a fresh profile or an empty list.
     let damaged = b"invalid \xff";

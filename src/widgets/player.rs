@@ -17,7 +17,7 @@ pub struct Playback {
 }
 
 impl Playback {
-    fn parse(json: &str) -> Option<Self> {
+    pub(crate) fn parse(json: &str) -> Option<Self> {
         let data: serde_json::Value = serde_json::from_str(json).ok()?;
         let text = |key: &str| data[key].as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
         let seconds = |key: &str| data[key].as_f64().unwrap_or_default().max(0.0) as u32;

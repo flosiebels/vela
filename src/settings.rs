@@ -535,18 +535,55 @@ impl Settings {
         }))
     }
 
-    fn themes(&self, chosen: u8, colors: &Palette, cx: &mut Context<Self>) -> Div {
+    fn themes(&self, chosen: u8, widgets: bool, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let lit = if self.dark { white().opacity(0.2) } else { white() };
         let mut row = div().flex().flex_none().p(px(2.0)).rounded(px(8.0)).bg(colors.faint).text_size(px(12.0));
-        for (i, title) in [t("theme.automatic"), t("theme.light"), t("theme.dark")].into_iter().enumerate() {
-            let part = div().id(("theme", i)).h(px(22.0)).px(px(11.0)).flex().items_center().rounded(px(6.0)).child(title);
+        let (id, titles) = if widgets {
+            ("widget theme", [t("widget.live"), t("widget.glass"), t("widget.minimal")])
+        } else {
+            ("theme", [t("theme.automatic"), t("theme.light"), t("theme.dark")])
+        };
+        for (i, title) in titles.into_iter().enumerate() {
+            let part = div().id((id, i)).cursor_pointer().h(px(22.0)).px(px(11.0)).flex().items_center().rounded(px(6.0)).child(title);
             let part = if i == chosen as usize { part.bg(lit).shadow_sm() } else { part.text_color(colors.secondary) };
             row = row.child(part.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                set_theme(i as u8, cx);
+                if widgets {
+                    config::update(|c| c.widget_theme = config::WidgetTheme::ALL[i]);
+                    ui::redraw(cx);
+                } else {
+                    set_theme(i as u8, cx);
+                }
                 cx.notify();
             })));
         }
         row
+    }
+
+    fn accents(&self, chosen: Option<config::WidgetAccent>, colors: &Palette, cx: &mut Context<Self>) -> Div {
+        use config::WidgetAccent::*;
+        let set = |i, cx: &mut Context<Self>| {
+            config::update(|c| c.widget_accent = i);
+            ui::redraw(cx);
+            cx.notify();
+        };
+        let auto = self.button("widget default", t("theme.automatic"), colors)
+            .when(chosen.is_none(), |d| d.bg(colors.selection).text_color(colors.highlight))
+            .on_click(cx.listener(move |_, _, _, cx| set(None, cx)));
+        let mut choices = div().flex().items_center().gap(px(5.0)).child(auto);
+        for (i, &(_, light, dark)) in config::ACCENTS.iter().enumerate() {
+            let color = rgb(if self.dark { dark } else { light });
+            let swatch = div().id(("accent", i)).cursor_pointer().size(px(24.0)).rounded_full().p(px(2.0))
+                .border_2().border_color(if chosen == Some(Preset(i)) { color.into() } else { transparent_black() })
+                .child(div().size_full().rounded_full().bg(color))
+                .on_click(cx.listener(move |_, _, _, cx| set(Some(Preset(i)), cx)));
+            choices = choices.child(swatch);
+        }
+        if let Some(Custom(value)) = chosen {
+            choices = choices.child(div().size(px(24.0)).rounded_full().p(px(2.0))
+                .border_2().border_color(crate::color::readable(value, self.dark))
+                .child(div().size_full().rounded_full().border_1().border_color(colors.line).bg(rgb(value))));
+        }
+        choices
     }
 
     fn dropdown(&mut self, menu: Menu, titles: Vec<&'static str>, chosen: usize, action: fn(&mut Self, usize, &mut Window, &mut Context<Self>), colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -614,7 +651,10 @@ impl Settings {
     }
 
     fn appearance(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
-        let theme = self.themes(config.theme, colors, cx);
+        let theme = self.themes(config.theme, false, colors, cx);
+        let style = self.themes(config.widget_theme as u8, true, colors, cx);
+        let accent = self.accents(config.widget_accent, colors, cx);
+        let widgets = card(vec![row(t("widget.title"), style), row(t("widget.accent"), accent)], colors);
         let layouts = div().flex().gap(px(16.0)).child(self.layout(true, config.compact, colors, cx)).child(self.layout(false, !config.compact, colors, cx));
         let reset = self.button("reset", t("settings.appearance.reset_position"), colors);
         let reset = match config.position == config::PLACE {
@@ -625,7 +665,7 @@ impl Settings {
             })),
         };
         let drag = detailed(t("settings.appearance.drag.title"), t("settings.appearance.drag.description"), self.switch("drag", Setting::Drag, cx), colors);
-        page().child(card(vec![row(t("theme.title"), theme)], colors)).child(layouts).child(card(vec![drag], colors)).child(reset)
+        page().child(card(vec![row(t("theme.title"), theme)], colors)).child(layouts).child(widgets).child(card(vec![drag], colors)).child(reset)
     }
 
     fn layout(&self, compact: bool, chosen: bool, colors: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
