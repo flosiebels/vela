@@ -4,7 +4,7 @@ mod player;
 
 use crate::art::{self, Sprite};
 use crate::files::{self, Found, Pass};
-use crate::index::{Action, Hit, Index, Kind};
+use crate::index::{Action, Command, Hit, Index, Kind, Setting};
 use crate::lang::{self, t};
 use crate::native::{self, Native, later};
 use crate::update::{self, State};
@@ -14,7 +14,7 @@ use gpui::prelude::*;
 use gpui::{
     App, AsyncApp, Bounds, ContentMask, Context, Div, ElementInputHandler, EntityInputHandler, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, SharedString, TextRun, UTF16Selection, UnderlineStyle, Window, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, black, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, rgb, size, white,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div, fill, img, point, px, rgb, size, white,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -25,27 +25,27 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 const W: f32 = 680.0;
-const INPUT_H: f32 = 62.0;
+const INPUT_H: f32 = 58.0;
 const ROW_H: f32 = 44.0;
 const ROWS: usize = 8;
-const PAD: f32 = 10.0;
+const PAD: f32 = 8.0;
 const LIST_Y: f32 = INPUT_H + PAD;
 const LIST_H: f32 = ROWS as f32 * ROW_H;
-const FOOTER_H: f32 = 42.0;
+const FOOTER_H: f32 = 38.0;
 const H: f32 = LIST_Y + LIST_H + PAD + FOOTER_H;
 const ICON: f32 = 32.0;
 const ICON_X: f32 = PAD + 12.0;
 const TEXT_X: f32 = ICON_X + ICON + 10.0;
-const TOOLS_W: f32 = 132.0;
+const TOOLS_W: f32 = 88.0;
 const TEXT_SIZE: f32 = 17.0; // System font layout slows down at 18 pt.
 const CARET_H: f32 = 22.0;
+const BLINK: Duration = Duration::from_millis(530);
 const ROOM: f32 = 4.0;
-const RADIUS: f32 = 19.0;
+const RADIUS: f32 = 15.0;
 const LIFT: f32 = 4.0;
 
 pub struct Palette {
@@ -78,6 +78,18 @@ pub fn palette(dark: bool, accent: Hsla, solid: bool) -> Palette {
         line: ink.opacity(if dark { 0.105 } else { 0.09 }),
         selection: highlight.opacity(if dark { 0.24 } else { 0.14 }),
         highlight,
+    }
+}
+
+// Keep the panel and result selection neutral regardless of the system accent.
+fn launcher_palette(dark: bool, solid: bool) -> Palette {
+    let window: Hsla = rgb(if dark { 0x202021 } else { 0xfafafa }).into();
+    let base = palette(dark, window, solid);
+    Palette {
+        window,
+        glass: window.opacity(if solid { 1.0 } else { 0.94 }),
+        selection: base.primary.opacity(if dark { 0.115 } else { 0.085 }),
+        ..base
     }
 }
 
@@ -177,6 +189,7 @@ impl SelectionMotion {
 pub struct Launcher {
     focus: FocusHandle,
     index: Index,
+    reindex: Option<gpui::Task<()>>,
     mode: Mode,
     query: String,
     cursor: usize,
@@ -185,6 +198,8 @@ pub struct Launcher {
     line: Option<ShapedLine>,
     field: Bounds<Pixels>,
     caret: Bounds<Pixels>,
+    caret_visible: bool,
+    blink: Option<gpui::Task<()>>,
     shift: f32,
     dragging: bool,
     moving: Option<(NSPoint, NSPoint)>,
@@ -193,13 +208,13 @@ pub struct Launcher {
     hits: Vec<Hit>,
     good: usize,
     answer: Option<Row>,
-    notice: bool,
     update: State,
     arrived: bool,
     files: Vec<Found>,
     asked: u64,
     pending: bool,
     clips: Vec<usize>,
+    paste_target: Option<i32>,
     sel: usize,
     motion: Option<SelectionMotion>,
     reduce_motion: bool,
@@ -212,10 +227,12 @@ pub struct Launcher {
     icons: Vec<Option<Sprite>>,
     stale: Vec<Sprite>,
     kinds: HashMap<String, Option<Sprite>>,
+    dates: Option<clipboard::DateFormat>,
     stamps: HashMap<u64, SharedString>,
+    clip_lines: HashMap<usize, SharedString>,
     shortcuts: HashMap<usize, SharedString>,
     art: HashMap<&'static str, Option<Sprite>>,
-    rendered: Receiver<(usize, Sprite)>,
+    rendering: Option<gpui::Task<()>>,
     dark: bool,
     accent: Hsla,
     solid: bool,
@@ -225,7 +242,6 @@ pub struct Launcher {
 enum Row {
     Update,
     Updated,
-    Access,
     Calc(SharedString),
     Widget(std::sync::Arc<Widget>),
     Link(SharedString),
@@ -234,24 +250,66 @@ enum Row {
     Clip(usize),
 }
 
-// Rasterize icons off the main thread, most used first.
-fn render_icons(index: &Index) -> Receiver<(usize, Sprite)> {
-    let apps = index.entries.iter().enumerate().filter_map(|(i, e)| match &e.kind {
-        Kind::App(path) | Kind::Pane { path, .. } | Kind::File(path) => Some((e.usage, i, path.clone())),
-        Kind::Command(_) => None,
-    });
-    let mut apps: Vec<(f64, usize, String)> = apps.collect();
-    apps.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let (sender, receiver) = channel();
-    std::thread::spawn(move || {
-        for (_, i, path) in apps {
-            let sent = objc2::rc::autoreleasepool(|_| art::file_icon(&path, ICON as f64).is_none_or(|icon| sender.send((i, icon)).is_ok()));
-            if !sent {
-                break;
+enum IconSource {
+    App(String),
+    File(String),
+    Command(&'static Command),
+}
+
+impl IconSource {
+    fn render(&self) -> Option<Sprite> {
+        let side = ICON as f64;
+        match self {
+            Self::Command(command) if command.symbol.is_empty() => art::icon_sprite(side),
+            Self::Command(command) => art::tile(command.symbol, command.color, side),
+            Self::App(path) => art::file_icon(path, side),
+            Self::File(path) => {
+                let enabled = {
+                    let config = config::get();
+                    config.files && config.history
+                };
+                enabled.then(|| art::file_icon(path, side)).flatten()
             }
         }
+    }
+}
+
+// Return the number of index hits to display above Spotlight.
+fn search_index(index: &Index, text: &str, query: Option<&files::Query>, hits: &mut Vec<Hit>) -> usize {
+    let length = index.search(text, hits);
+    if query.is_some_and(files::Query::hinted) {
+        return index.prioritize_exact_nonfiles(text, hits);
+    }
+    let strong = |hit: &Hit| hit.above_files(length);
+    if let Some(query) = query.filter(|q| q.predicting()) {
+        // A shortcut learned for "x folder" also fires for "x folde".
+        // Keep real matches ahead of guesses, even without a Spotlight copy.
+        let above = |hit: &Hit| {
+            let entry = &index.entries[hit.entry as usize];
+            match entry.kind {
+                Kind::File(_) => query.exact_name(&entry.name),
+                _ => strong(hit),
+            }
+        };
+        hits.sort_by_cached_key(|hit| !above(hit));
+        return hits.partition_point(above);
+    }
+    hits.iter().take_while(|hit| strong(hit)).count()
+}
+
+// Keep strong index hits in place. Below them, a preferred Spotlight copy
+// takes precedence over a learned shortcut to the same file.
+fn deduplicate(index: &Index, hits: &mut Vec<Hit>, good: usize, files: &mut Vec<Found>) {
+    files.retain(|file| {
+        let keep = if file.preferred() { good } else { hits.len() };
+        !hits[..keep].iter().any(|hit| matches!(&index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path))
     });
-    receiver
+    if files.first().is_some_and(Found::preferred) {
+        hits.retain(|hit| match &index.entries[hit.entry as usize].kind {
+            Kind::File(path) => !files.iter().any(|file| file.preferred() && *path == file.path),
+            _ => true,
+        });
+    }
 }
 
 fn brief(folder: &str) -> String {
@@ -336,7 +394,12 @@ impl Launcher {
         .detach();
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
-                later(cx, hide);
+                // A second hotkey press may have reopened the panel before this runs.
+                later(cx, || {
+                    if with_stage(|stage| stage.native.window.isVisible() && !stage.native.window.isKeyWindow()) == Some(true) {
+                        hide();
+                    }
+                });
             }
         })
         .detach();
@@ -345,11 +408,14 @@ impl Launcher {
             icons: Vec::new(),
             stale: Vec::new(),
             kinds: HashMap::new(),
+            dates: None,
             stamps: HashMap::new(),
+            clip_lines: HashMap::new(),
             shortcuts: HashMap::new(),
             art: HashMap::new(),
-            rendered: channel().1,
+            rendering: None,
             index: Index::default(),
+            reindex: None,
             mode: Mode::Search,
             query: String::new(),
             cursor: 0,
@@ -358,6 +424,8 @@ impl Launcher {
             line: None,
             field: Bounds::default(),
             caret: Bounds::default(),
+            caret_visible: true,
+            blink: None,
             shift: 0.0,
             dragging: false,
             moving: None,
@@ -366,13 +434,13 @@ impl Launcher {
             hits: Vec::new(),
             good: 0,
             answer: None,
-            notice: false,
             update: State::Idle,
             arrived: false,
             files: Vec::new(),
             asked: 0,
             pending: false,
             clips: Vec::new(),
+            paste_target: None,
             sel: 0,
             motion: None,
             reduce_motion: false,
@@ -391,41 +459,84 @@ impl Launcher {
     }
 
     fn load(&mut self, index: Index, cx: &mut Context<Self>) {
+        // A language change invalidates both the formatter and its output.
+        self.dates = None;
+        self.stamps.clear();
+        self.reindex = None;
         let old = std::mem::replace(&mut self.icons, vec![None; index.entries.len()]);
         self.stale.extend(old.into_iter().flatten());
-        self.rendered = render_icons(&index);
         self.index = index;
+        self.render_icons(cx);
         self.refresh(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(30)).await;
-                if !this.update(cx, |this, cx| this.receive(cx)).unwrap_or(false) {
+    }
+
+    fn reconfigure(&mut self, setting: Setting, cx: &mut Context<Self>) {
+        self.reindex = None;
+        self.recalled = 0;
+        if setting == Setting::RememberQueries {
+            let remember = config::get().remember_queries;
+            self.index.remember_queries(remember);
+            return self.refresh(cx);
+        }
+        // A preference can insert or remove entries. Match icons by stable ID
+        // instead of reusing their old positions or rasterizing them again.
+        let mut cached: HashMap<_, _> = self.index.entries.iter().zip(self.icons.drain(..))
+            .filter_map(|(entry, icon)| Some((entry.id().to_owned(), icon?))).collect();
+        self.index.reconfigure(setting);
+        self.icons.extend(self.index.entries.iter().map(|entry| cached.remove(entry.id())));
+        self.stale.extend(cached.into_values());
+        self.render_icons(cx);
+        if self.mode == Mode::Clipboard && !config::get().clipboard {
+            self.reset(cx);
+        } else {
+            self.refresh(cx);
+        }
+    }
+
+    // Work in small batches, most used first. Replacing the task cancels
+    // pending batches for the previous index without a polling timer.
+    fn render_icons(&mut self, cx: &mut Context<Self>) {
+        let mut missing: Vec<_> = self.index.entries.iter().enumerate().filter_map(|(i, entry)| {
+            if self.icons[i].is_some() {
+                return None;
+            }
+            let source = match &entry.kind {
+                Kind::App(path) | Kind::Pane { path, .. } => IconSource::App(path.clone()),
+                Kind::File(path) => IconSource::File(path.clone()),
+                Kind::Command(command) => IconSource::Command(command),
+            };
+            Some((entry.usage, i, source))
+        }).collect();
+        missing.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| {
+            matches!(b.2, IconSource::Command(_)).cmp(&matches!(a.2, IconSource::Command(_)))
+        }));
+        self.rendering = (!missing.is_empty()).then(|| cx.spawn(async move |this, cx| {
+            let mut work = missing.into_iter();
+            while work.len() > 0 {
+                let batch: Vec<_> = work.by_ref().take(16).collect();
+                let ready: Vec<_> = cx.background_executor().spawn(async move {
+                    batch.into_iter().filter_map(|(_, i, source)| {
+                        objc2::rc::autoreleasepool(|_| Some((i, source.render()?)))
+                    }).collect()
+                }).await;
+                if this.update(cx, |this, cx| {
+                    // A batch outside the visible range needs no redraw.
+                    let first = (this.offset / ROW_H) as usize;
+                    let redraw = this.mode == Mode::Search && this.expanded() && (first..first + ROWS + 1).any(|row| {
+                        matches!(this.row(row), Some(Row::Entry(i)) if this.icons[i].is_none() && ready.iter().any(|(at, _)| *at == i))
+                    });
+                    for (i, icon) in ready {
+                        this.icons[i].get_or_insert(icon);
+                    }
+                    if redraw {
+                        cx.notify();
+                        later(cx, settle);
+                    }
+                }).is_err() {
                     break;
                 }
             }
-        })
-        .detach();
-    }
-
-    fn receive(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut arrived = false;
-        let more = loop {
-            match self.rendered.try_recv() {
-                Ok((i, icon)) => {
-                    arrived = true;
-                    if let Some(slot) = self.icons.get_mut(i) {
-                        self.stale.extend(slot.replace(icon));
-                    }
-                }
-                Err(TryRecvError::Empty) => break true,
-                Err(TryRecvError::Disconnected) => break false,
-            }
-        };
-        if arrived {
-            cx.notify();
-            later(cx, settle);
-        }
-        more
+        }));
     }
 
     fn expanded(&self) -> bool {
@@ -462,7 +573,7 @@ impl Launcher {
             return self.clips.get(row).map(|clip| Row::Clip(*clip));
         }
         if row < self.notices() {
-            return Some(self.first().filter(|_| row == 0).unwrap_or(Row::Access));
+            return self.first();
         }
         let Some(row) = row.checked_sub(self.above()) else { return self.answer.clone() };
         // Files fall between strong and weak matches.
@@ -479,7 +590,7 @@ impl Launcher {
     }
 
     fn notices(&self) -> usize {
-        self.first().is_some() as usize + self.notice as usize
+        self.first().is_some() as usize
     }
 
     fn above(&self) -> usize {
@@ -526,10 +637,6 @@ impl Launcher {
         }
     }
 
-    fn wanting(&self) -> bool {
-        self.mode == Mode::Search && access::missing()
-    }
-
     fn limit(&self) -> f32 {
         (self.layout().top(self.rows()) - LIST_H).max(0.0)
     }
@@ -560,14 +667,14 @@ impl Launcher {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.clip_lines.clear();
         self.asked += 1;
         files::ASKED.store(self.asked, Ordering::Relaxed);
-        (self.notice, self.update, self.arrived) = (self.wanting(), self.known(), self.renewed());
-        let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
+        (self.update, self.arrived) = (self.known(), self.renewed());
         match self.mode {
             Mode::Search => {
-                let enough = 24 * self.index.search(&self.query, &mut self.hits) as i32;
-                self.good = self.hits.iter().take_while(|hit| hit.usage > 0.0 || hit.score >= enough).count();
+                let query = (!config::preview() && config::get().files && self.query.trim().len() >= 2).then(|| files::Query::new(&self.query));
+                self.good = search_index(&self.index, &self.query, query.as_ref(), &mut self.hits);
                 self.answer = answer(&self.query);
                 if self.player_row(self.notices()) { self.watch_player(cx); }
                 if matches!(&self.answer, Some(Row::Widget(w)) if w.kind == widgets::Kind::Clock) {
@@ -586,31 +693,26 @@ impl Launcher {
                     }).detach();
                 }
                 self.clips.clear();
-                // Keep matching files visible while Spotlight catches up.
-                self.files.retain(|file| !words.is_empty() && words.iter().all(|word| file.name.to_lowercase().contains(word)));
-                let files = std::mem::take(&mut self.files);
-                self.files = self.fresh(files);
-                self.look(cx);
+                self.pending = query.is_some();
+                if let Some(query) = query {
+                    // Keep matching files visible while Spotlight catches up.
+                    query.refresh(&mut self.files);
+                    deduplicate(&self.index, &mut self.hits, self.good, &mut self.files);
+                    self.look(query, cx);
+                } else {
+                    self.files.clear();
+                }
             }
             Mode::Clipboard => {
                 self.hits.clear();
                 self.files.clear();
                 (self.answer, self.pending, self.good) = (None, false, 0);
-                let matches = |clip: &clipboard::Clip| {
-                    let start: String = clip.text.chars().take(2000).flat_map(char::to_lowercase).collect();
-                    words.iter().all(|word| start.contains(word))
-                };
-                self.clips = clipboard::with(|clips| clips.iter().enumerate().filter(|(_, clip)| matches(clip)).map(|(at, _)| at).collect());
+                clipboard::with(|clips| clipboard::search(clips, &self.query, &mut self.clips));
             }
         }
         self.motion = None;
         (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (self.home(), 0.0, 0.0, 0.0, None, None);
         cx.notify();
-    }
-
-    fn fresh(&self, mut files: Vec<Found>) -> Vec<Found> {
-        files.retain(|file| !self.hits.iter().any(|hit| matches!(&self.index.entries[hit.entry as usize].kind, Kind::File(path) if *path == file.path)));
-        files
     }
 
     fn recall(&mut self, cx: &mut Context<Self>) -> bool {
@@ -623,21 +725,18 @@ impl Launcher {
         if let Some(text) = searched.len().checked_sub(back).map(|at| searched[at].clone()) {
             self.put(0..self.query.len(), &text, cx);
             (self.recalled, self.anchor) = (back, 0);
+            self.restart_caret(cx);
         }
         back > 1 || !self.query.is_empty()
     }
 
-    fn look(&mut self, cx: &mut Context<Self>) {
-        let (asked, text, taste) = (self.asked, self.query.clone(), self.index.taste.clone());
-        self.pending = config::get().files && text.trim().len() >= 2;
-        if !self.pending {
-            return self.files.clear();
-        }
+    fn look(&mut self, query: files::Query, cx: &mut Context<Self>) {
+        let (asked, query, taste) = (self.asked, std::sync::Arc::new(query), self.index.taste.clone());
         cx.spawn(async move |this, cx| {
             let threads = cx.background_executor().clone();
-            let ask = |pass| files::ask(text.clone(), pass, taste.clone(), asked);
-            let (used, quick) = (ask(Pass::Used), ask(Pass::Quick));
-            let (found, _) = used.await;
+            let ask = |pass| files::ask(query.clone(), pass, taste.clone(), asked);
+            let (first, quick) = (ask(Pass::First), ask(Pass::Quick));
+            let (found, _) = first.await;
             if !this.update(cx, |this, cx| this.found(asked, found, 0, cx)).unwrap_or(false) {
                 return;
             }
@@ -659,20 +758,26 @@ impl Launcher {
         if self.asked != asked {
             return false;
         }
-        let (above, before, alone) = (self.above() + self.good, self.files.len(), self.home() == 0);
-        // Preserve explicit selections but let a new top result take the default selection.
-        let (rows, first, selected) = (self.rows(), self.sel == self.home(), self.sel);
-        let chosen = self.sel.checked_sub(above).and_then(|at| self.files.get(at)).map(|file| file.path.clone());
-        let found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
-        let found = self.fresh(found);
-        if self.sel >= above + before && self.sel < rows && !first {
-            self.sel = self.sel - before + found.len();
-        } else if let Some(at) = chosen.and_then(|path| found.iter().position(|file| file.path == path)) {
-            self.sel = above + at;
-        }
+        let (selected, home, rows) = (self.sel, self.home(), self.rows());
+        // A learned file can move from the index into the preferred Spotlight
+        // results. Follow explicit selections by identity across both groups.
+        let chosen = match self.row(selected).filter(|_| selected != home) {
+            Some(Row::File(at)) => Some(self.files[at].path.clone()),
+            Some(Row::Entry(i)) => Some(self.index.entries[i].id().to_string()),
+            _ => None,
+        };
+        let mut found = if round == 0 { found } else { files::merge(std::mem::take(&mut self.files), found) };
+        deduplicate(&self.index, &mut self.hits, self.good, &mut found);
         (self.pending, self.files) = (round < 2 && found.is_empty(), found);
+        if let Some(id) = chosen {
+            if let Some(at) = self.files.iter().position(|file| file.path == id) {
+                self.sel = self.above() + self.good + at;
+            } else if let Some(at) = self.hits.iter().position(|hit| self.index.entries[hit.entry as usize].id() == id) {
+                self.sel = self.above() + at + if at >= self.good { self.files.len() } else { 0 };
+            }
+        }
         self.sel = self.sel.min(self.rows().saturating_sub(1));
-        if alone && self.sel == 0 {
+        if home == 0 && self.sel == 0 {
             self.sel = self.home();
         }
         // Later Spotlight passes can shrink the list under a scrolled widget.
@@ -697,7 +802,14 @@ impl Launcher {
 
     fn enter(&mut self, mode: Mode, cx: &mut Context<Self>) {
         (self.mode, self.cursor, self.anchor, self.marked, self.shift) = (mode, 0, 0, None, 0.0);
+        self.paste_target = if mode == Mode::Clipboard && access::look_for_keys() {
+            native::front_pid().filter(|pid| *pid != std::process::id() as i32)
+        } else {
+            None
+        };
         self.query.clear();
+        self.restart_caret(cx);
+        self.dates = None;
         self.stamps.clear();
         self.refresh(cx);
     }
@@ -710,11 +822,33 @@ impl Launcher {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
+    // Replacing the task cancels the previous timer. Give each edit a full
+    // visible interval and leave no timer running while hidden or selecting.
+    fn restart_caret(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.blink = None;
+        if self.reduce_motion || !self.selection().is_empty() || self.marked.is_some() || !visible() {
+            return;
+        }
+        self.blink = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(BLINK).await;
+                if this.update(cx, |this, cx| {
+                    this.caret_visible = !this.caret_visible;
+                    cx.notify();
+                }).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn point(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
         self.cursor = to;
         if !select {
             self.anchor = to;
         }
+        self.restart_caret(cx);
         cx.notify();
     }
 
@@ -723,6 +857,7 @@ impl Launcher {
         text.truncate(text.floor_char_boundary(room));
         self.query.replace_range(range.clone(), &text);
         (self.cursor, self.anchor, self.marked) = (range.start + text.len(), range.start + text.len(), None);
+        self.restart_caret(cx);
         self.refresh(cx);
     }
 
@@ -777,10 +912,22 @@ impl Launcher {
             self.solid = solid;
             cx.notify();
         }
-        if self.index.stale() {
-            self.load(Index::load(), cx);
+        // Never wait on filesystem metadata or an index rebuild to present the panel.
+        if self.mode == Mode::Search && self.reindex.is_none() {
+            let check = self.index.check_for_changes();
+            self.reindex = Some(cx.spawn(async move |this, cx| {
+                let fresh = cx.background_executor().spawn(async move { check() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reindex = None;
+                    // Don't move the user's selection while they are navigating results.
+                    if let Some(index) = fresh && this.sel == this.home() && this.held.is_none() {
+                        this.load(index, cx);
+                        later(cx, flush);
+                    }
+                });
+            }));
         }
-        if self.notice != self.wanting() || self.update != self.known() || self.arrived != self.renewed() {
+        if self.update != self.known() || self.arrived != self.renewed() {
             self.refresh(cx);
         }
         (self.hover, self.dragging, self.moving, self.held) = (None, false, None, None);
@@ -794,7 +941,7 @@ impl Launcher {
     }
 
     fn run_widget(&mut self, widget: Widget, cx: &mut Context<Self>) {
-        if native::UNSEEN.load(Ordering::Relaxed) || matches!(widget.action, widgets::Action::None) {
+        if config::preview() || native::UNSEEN.load(Ordering::Relaxed) || matches!(widget.action, widgets::Action::None) {
             return;
         }
         let asked = self.asked;
@@ -816,35 +963,42 @@ impl Launcher {
     }
 
     fn activate(&mut self, cx: &mut Context<Self>) {
-        let real = !native::UNSEEN.load(Ordering::Relaxed);
+        // A pending snapshot predates any usage learned by this activation.
+        self.reindex = None;
+        let real = !config::preview() && !native::UNSEEN.load(Ordering::Relaxed);
         let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
         match self.row(self.sel) {
             Some(Row::Update) if real => return self.upgrade(cx),
             Some(Row::Updated) if real => update::open_notes(update::VERSION),
-            Some(Row::Access) if real => access::open_settings(access::FULL_DISK),
             Some(Row::Link(url)) if real => cx.open_url(&url),
-            Some(Row::Update | Row::Updated | Row::Access | Row::Link(_)) => {}
-            Some(Row::Calc(result)) => clipboard::copy(&result),
-            Some(Row::Widget(widget)) => match widget.action {
-                widgets::Action::Copy => clipboard::copy(&widget.title),
+            Some(Row::Update | Row::Updated | Row::Link(_)) => {}
+            Some(Row::Widget(widget)) if real => match widget.action {
+                widgets::Action::Copy => _ = clipboard::copy(&widget.title),
                 _ => return self.run_widget((*widget).clone(), cx),
             },
-            Some(Row::Clip(at)) => {
-                clipboard::with(|clips| clips.get(at).map(|clip| clipboard::copy(&clip.text)));
-                if access::allowed(access::KEYS) {
-                    // Allow the previous app to regain focus before pasting.
+            Some(Row::Calc(result)) if real => _ = clipboard::copy(&result),
+            Some(Row::Clip(at)) if real => {
+                let Some(count) = clipboard::copy_entry(at) else { return };
+                if let Some(target) = self.paste_destination() {
+                    // Allow focus to return. If the destination or pasteboard
+                    // changed in the meantime, leave this as a copy only.
                     cx.spawn(async move |_, cx| {
                         cx.background_executor().timer(Duration::from_millis(80)).await;
-                        access::paste();
+                        if !visible() && access::look_for_keys() && native::front_pid() == Some(target) && clipboard::unchanged(count)
+                        {
+                            access::paste();
+                        }
                     })
                     .detach();
                 }
             }
+            Some(Row::Calc(_) | Row::Clip(_) | Row::Widget(_)) => {}
             Some(Row::File(at)) => {
                 let path = self.files[at].path.clone();
                 open(&path);
                 if real && self.index.opened(&path, &self.query) {
-                    self.icons.push(art::file_icon(&path, ICON as f64));
+                    self.icons.push(None);
+                    self.render_icons(cx);
                 }
             }
             Some(Row::Entry(i)) => {
@@ -884,12 +1038,12 @@ impl Launcher {
                             self.news(cx);
                             return updating(cx, &[update::look, update::follow], false);
                         }
-                        Action::Shell(_) | Action::Update => {}
-                        Action::Window(at) => {
+                        Action::Window(at) if real => {
                             let at = *at;
                             later(cx, hide);
                             return later(cx, move || windows::act(at));
                         }
+                        Action::Shell(_) | Action::Update | Action::Window(_) => {}
                     },
                 }
             }
@@ -910,9 +1064,44 @@ impl Launcher {
     }
 
     fn reveal(&mut self, cx: &mut Context<Self>) {
+        if config::preview() {
+            return;
+        }
         let Some(path) = self.path(self.sel) else { return };
         NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(path))]));
         later(cx, hide);
+    }
+
+    fn paste_destination(&self) -> Option<i32> {
+        self.paste_target.filter(|_| config::get().clipboard_paste && access::allowed(access::KEYS))
+    }
+
+    fn copy_clip(&self, cx: &mut Context<Self>) {
+        if let Some(Row::Clip(at)) = self.row(self.sel)
+            && !native::UNSEEN.load(Ordering::Relaxed) && clipboard::copy_entry(at).is_some()
+        {
+            later(cx, hide);
+        }
+    }
+
+    fn remove_clip(&mut self, cx: &mut Context<Self>) {
+        let Some(Row::Clip(at)) = self.row(self.sel) else { return };
+        clipboard::remove(at);
+        self.refresh_clips(None, cx);
+        settings::redraw(cx);
+    }
+
+    fn refresh_clips(&mut self, change: Option<clipboard::Change>, cx: &mut Context<Self>) {
+        // The selection indexes a filtered list. Follow the same copy across
+        // insertions. On removal prefer the following row, then the previous one.
+        let (row, offset) = (self.sel, self.offset);
+        let keep = change.and_then(|change| self.clips.get(row).map(|&at| change.position(at)));
+        self.refresh(cx);
+        self.sel = keep.and_then(|at| self.clips.iter().position(|&i| i == at))
+            .unwrap_or_else(|| row.min(self.clips.len().saturating_sub(1)));
+        self.offset = offset.min(self.limit());
+        self.target = self.offset;
+        self.follow();
     }
 
     // Leave unhandled keys to EntityInputHandler for composition and dead keys.
@@ -923,10 +1112,22 @@ impl Launcher {
             return cx.stop_propagation();
         }
         match (held.platform, key) {
+            (true, "p") if self.mode == Mode::Clipboard && !held.shift && !held.alt && !held.control => {
+                if !event.is_held {
+                    settings::toggle_recording(cx);
+                    cx.notify();
+                }
+            }
+            (true, "backspace") if self.mode == Mode::Clipboard && held.shift && !held.alt && !held.control => {
+                if !event.is_held && self.marked.is_none() {
+                    self.remove_clip(cx);
+                }
+            }
             (true, "a") => {
                 self.anchor = 0;
                 self.point(end, true, cx);
             }
+            (true, "c") if selected.is_empty() && self.mode == Mode::Clipboard => self.copy_clip(cx),
             (true, "c" | "x") if selected.is_empty() => {}
             (true, "c" | "x") => {
                 clipboard::copy(&self.query[selected.clone()]);
@@ -934,12 +1135,13 @@ impl Launcher {
                     self.put(selected, "", cx);
                 }
             }
+            (true, "v") if config::preview() => {}
             (true, "v") => {
                 let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
                 self.put(selected, &text, cx);
             }
             (true, "enter") => self.reveal(cx),
-            (true, ",") => Self::open_settings(cx),
+            (true, ",") => self.open_settings(cx),
             (true, "w") | (false, "escape") => later(cx, hide),
             (true, "backspace") => self.put(0..selected.end, "", cx),
             (true, "left") | (false, "home") => self.point(0, select, cx),
@@ -1012,6 +1214,7 @@ impl Launcher {
         }
         if self.dragging && event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
+            cx.notify();
         }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
@@ -1041,6 +1244,9 @@ impl Launcher {
                 2 => (self.anchor, self.cursor) = (self.word_before(self.after(at).min(self.query.len())), self.word_after(at)),
                 _ => (self.anchor, self.cursor) = (0, self.query.len()),
             }
+            if event.click_count > 1 {
+                self.restart_caret(cx);
+            }
             let x = event.position.x - self.field.left() - px(ROOM - self.shift);
             let beside = self.line.as_ref().is_none_or(|line| x < px(-8.0) || x > line.width + px(12.0));
             self.moving = if event.click_count == 1 && beside && config::get().drag { hold() } else { None };
@@ -1050,7 +1256,9 @@ impl Launcher {
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.dragging = false;
+        if std::mem::take(&mut self.dragging) {
+            cx.notify();
+        }
         self.let_go(cx);
         if let Some((path, _)) = self.held.take()
             && let Some(row) = self.row_at(event.position).filter(|row| self.path(*row) == Some(&path))
@@ -1062,6 +1270,7 @@ impl Launcher {
 
     fn let_go(&mut self, cx: &mut Context<Self>) {
         if self.moving.take().is_some() {
+            cx.notify();
             later(cx, keep);
         }
     }
@@ -1088,10 +1297,17 @@ impl Launcher {
         let (primary, quiet, accent) = (colors.primary, colors.quiet, self.accent);
         let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
             let this = entity.read(cx);
+            let caret_visible = this.caret_visible;
             let (focus, selected, cursor, marked, empty) = (this.focus.clone(), this.selection(), this.cursor, this.marked.clone(), this.query.is_empty());
             let run = |len: usize, color: Hsla, underline: Option<UnderlineStyle>| TextRun { len, font: window.text_style().font(), color, background_color: None, underline, strikethrough: None };
             let line = if empty {
-                let hint: SharedString = if this.mode == Mode::Clipboard { t("launcher.clipboard.placeholder") } else { t("launcher.search.placeholder") }.into();
+                let hint: SharedString = match this.mode {
+                    Mode::Clipboard if config::get().clipboard_paused && !this.clips.is_empty() => {
+                        format!("{} · {}", t("launcher.clipboard.placeholder"), t("state.paused")).into()
+                    }
+                    Mode::Clipboard => t("launcher.clipboard.placeholder").into(),
+                    Mode::Search => t("launcher.search.placeholder").into(),
+                };
                 window.text_system().shape_line(hint.clone(), px(TEXT_SIZE), &[run(hint.len(), quiet, None)], None)
             } else {
                 let composing = UnderlineStyle { thickness: px(1.0), color: Some(primary), wavy: false };
@@ -1106,6 +1322,12 @@ impl Launcher {
             let left = bounds.left() + px(ROOM - shift);
             let top = bounds.top() + (bounds.size.height - px(CARET_H)) / 2.0;
             let caret = Bounds::new(point(left + px(caret - 1.0), top), size(px(2.0), px(CARET_H)));
+            // Keep the drag cursor even when the pointer leaves the text bounds.
+            if this.moving.is_some() {
+                window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);
+            } else if this.dragging {
+                window.set_window_cursor_style(gpui::CursorStyle::IBeam);
+            }
             window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 if !selected.is_empty() {
@@ -1114,42 +1336,55 @@ impl Launcher {
                 }
                 let origin = if empty { left + px(3.0) } else { left };
                 let _ = line.paint(point(origin, bounds.top()), bounds.size.height, window, cx);
-                if selected.is_empty() {
+                if selected.is_empty() && caret_visible {
                     window.paint_quad(fill(caret, accent));
                 }
             });
             entity.update(cx, |this, _| (this.caret, this.field, this.shift, this.line) = (caret, bounds, shift, (!empty).then_some(line)));
         };
-        canvas(|_, _, _| (), paint).absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+        div().absolute().top_0().left(px(TEXT_X - ROOM)).right(px(TOOLS_W)).h(px(INPUT_H))
+            .cursor(gpui::CursorStyle::IBeam)
+            .child(canvas(|_, _, _| (), paint).size_full())
     }
 
-    fn open_settings(cx: &mut Context<Self>) {
+    fn open_settings(&self, cx: &mut Context<Self>) {
         later(cx, hide);
-        settings::open(cx);
+        if self.mode == Mode::Clipboard {
+            settings::open_clipboard(cx);
+        } else {
+            settings::open(cx);
+        }
     }
 
     fn tools(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (dark, hover) = (self.dark, colors.faint);
-        let gear = self.art("gear", || art::glyph("gearshape", 15.0, 20.0, dark, 0.72));
-        let settings = div().id("settings").h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
+        let sliders = self.art("sliders", || art::glyph("slider.horizontal.3", 15.0, 20.0, dark, 0.72));
+        let settings = div().id("settings").cursor_pointer().h(px(30.0)).px(px(6.0)).flex().items_center().gap(px(5.0)).rounded(px(8.0))
             .hover(move |style| style.bg(hover))
-            .children(gear.map(|icon| img(icon).size(px(20.0))))
-            .child(keycap("⌘ ,", colors))
-            .on_click(cx.listener(|_, _, _, cx| Self::open_settings(cx)));
+            .children(sliders.map(|icon| img(icon).size(px(20.0))))
+            .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)));
         let mut tools = div().absolute().top(px((INPUT_H - 30.0) / 2.0)).right(px(14.0)).flex().items_center().gap(px(6.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !self.query.is_empty() {
             let clear = self.art("clear", || art::glyph("xmark.circle.fill", 15.0, 20.0, dark, 0.56));
-            let button = div().id("clear").size(px(30.0)).flex().items_center().justify_center().rounded_full()
+            let button = div().id("clear").cursor_pointer().size(px(30.0)).flex().items_center().justify_center().rounded_full()
                 .hover(move |style| style.bg(hover))
                 .children(clear.map(|icon| img(icon).size(px(20.0))))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.put(0..this.query.len(), "", cx);
                     later(cx, flush);
                 }));
-            tools = tools.child(button).child(div().w(px(1.0)).h(px(16.0)).bg(colors.line));
+            tools = tools.child(button);
         }
         tools.child(settings)
+    }
+
+    fn search_symbol(&mut self) -> Div {
+        let (key, symbol) = if self.mode == Mode::Clipboard { ("clipboard", "doc.on.clipboard") } else { ("magnifier", "magnifyingglass") };
+        let dark = self.dark;
+        let icon = self.art(key, || art::glyph(symbol, 18.0, 26.0, dark, 0.62));
+        div().absolute().top(px((INPUT_H - 26.0) / 2.0)).left(px(ICON_X + (ICON - 26.0) / 2.0)).size(px(26.0))
+            .children(icon.map(|icon| img(icon).size(px(26.0))))
     }
 
     fn highlight(&self, offset: f32, colors: &Palette) -> Div {
@@ -1161,8 +1396,8 @@ impl Launcher {
             .left(px(PAD + inset))
             .w(px(W - 2.0 * (PAD + inset)))
             .h(px(layout.height(self.sel) - 2.0 * inset))
-            .rounded(px(11.0))
-            .bg(linear_gradient(90.0, linear_color_stop(colors.selection, 0.0), linear_color_stop(colors.selection.opacity(0.58), 1.0)))
+            .rounded(px(7.0))
+            .bg(colors.selection)
     }
 
     fn widget(&mut self, widget: &Widget, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -1195,12 +1430,12 @@ impl Launcher {
     fn result(&mut self, row: usize, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let result = self.row(row);
-        let warning = matches!(result, Some(Row::Access));
+        let mut swatch = None;
         let (title, detail, icon): (SharedString, SharedString, Option<Sprite>) = match result {
             Some(Row::Entry(i)) => {
                 let entry = &self.index.entries[i];
                 if let (Kind::Command(command), None) = (&entry.kind, &self.icons[i]) {
-                    self.icons[i] = if command.symbol.is_empty() { art::icon_sprite(ICON as f64) } else { art::tile(command.symbol, command.color, ICON as f64) };
+                    self.icons[i] = IconSource::Command(command).render();
                 }
                 let detail: SharedString = match &entry.kind {
                     Kind::App(_) => t("launcher.result.application").into(),
@@ -1213,6 +1448,7 @@ impl Launcher {
                             let shortcut = || Some(hotkey::chosen(hotkey::WINDOWS + at)).filter(|chosen| !chosen.is_empty()).map_or(t("launcher.result.command").into(), |chosen| hotkey::label(&chosen).into());
                             self.shortcuts.entry(at).or_insert_with(shortcut).clone()
                         }
+                        Action::Settings => "⌘ ,".into(),
                         Action::Update => update_status(&self.update).into(),
                         _ => t("launcher.result.command").into(),
                     },
@@ -1225,12 +1461,23 @@ impl Launcher {
                 (file.name.clone().into(), brief(&file.folder).into(), icon)
             }
             Some(Row::Clip(at)) => {
-                let (line, time) = clipboard::with(|clips| clips.get(at).map_or_else(Default::default, |clip| (clip.line(), clip.time)));
-                let stamp = self.stamps.entry(time).or_insert_with(|| clipboard::stamp(time).into()).clone();
-                let symbol = if line.starts_with("https://") || line.starts_with("http://") { "link" } else { "text.alignleft" };
-                (line.into(), stamp, self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8)))
+                let Some((line, time, kind)) = clipboard::with(|clips| {
+                    let clip = clips.get(at)?;
+                    let line = self.clip_lines.entry(at).or_insert_with(|| clip.line(&self.query).into());
+                    Some((line.clone(), clip.time, clip.kind))
+                }) else { return div() };
+                let dates = self.dates.get_or_insert_with(clipboard::DateFormat::new);
+                let stamp = self.stamps.entry(time).or_insert_with(|| dates.stamp(time).into()).clone();
+                let symbol = match kind {
+                    clipboard::Kind::Link => Some("link"),
+                    clipboard::Kind::Text => Some("text.alignleft"),
+                    clipboard::Kind::Color(color) => {
+                        swatch = Some(div().size(px(19.0)).rounded(px(5.0)).bg(rgb(color)).border_1().border_color(colors.primary.opacity(0.2)));
+                        None
+                    }
+                };
+                (line, stamp, symbol.and_then(|symbol| self.art(symbol, || art::glyph(symbol, 14.0, ICON as f64, dark, 0.8))))
             }
-            Some(Row::Access) => (t("permission.disk.request").into(), t("permission.disk.description").into(), self.art("access", || art::tile("lock.shield.fill", 0xe39226, ICON as f64))),
             Some(Row::Update) => {
                 let detail: SharedString = match &self.update {
                     State::Downloading(_) => update_status(&self.update).into(),
@@ -1247,6 +1494,7 @@ impl Launcher {
         };
         let icon = div().ml(px(ICON_X - PAD)).size(px(ICON)).flex_none().flex().items_center().justify_center()
             .when(self.mode == Mode::Clipboard, |icon| icon.rounded(px(9.0)).bg(colors.faint))
+            .children(swatch)
             .children(icon.map(|icon| img(icon).size(px(ICON))));
         let item = div()
             .absolute()
@@ -1258,20 +1506,23 @@ impl Launcher {
             .items_center()
             .child(icon);
         let label = div().ml(px(TEXT_X - ICON_X - ICON)).min_w_0().flex_1();
-        let detail = div().mr(px(14.0)).truncate().text_size(px(12.0)).text_color(if selected || warning { colors.secondary } else { colors.quiet }).child(detail);
-        if warning {
-            return item.child(label.flex().flex_col().line_height(px(17.0))
-                .child(div().truncate().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(detail));
-        }
-        item.child(label.truncate().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).child(title))
+        let detail = div().mr(px(14.0)).truncate().text_size(px(12.0)).text_color(if selected { colors.secondary } else { colors.quiet }).child(detail);
+        let style = gpui::HighlightStyle { font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
+        let title = if self.mode == Mode::Clipboard {
+            let matched = clipboard_matches(&title, &self.query).into_iter().map(|range| (range, style));
+            gpui::StyledText::new(title).with_highlights(matched)
+        } else {
+            let matched = title_match(&title, &self.query).map(|range| (range, style));
+            gpui::StyledText::new(title).with_highlights(matched)
+        };
+        item.child(label.text_ellipsis().line_clamp(1).text_size(px(15.0)).font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL }).child(title))
             .child(detail.ml(px(12.0)).flex_none().max_w(px(330.0)))
     }
 
     fn footer(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (action, finder) = match self.row(self.sel) {
-            Some(Row::Clip(_)) if access::allowed(access::KEYS) => (t("action.paste"), false),
             Some(Row::Widget(widget)) => (widget.label(), false),
+            Some(Row::Clip(_)) if self.paste_destination().is_some() => (t("action.paste"), false),
             Some(Row::Calc(_) | Row::Clip(_)) => (t("action.copy"), false),
             Some(Row::Link(_)) => (t("action.open"), false),
             Some(Row::File(_)) => (t("action.open"), true),
@@ -1280,14 +1531,12 @@ impl Launcher {
                 Kind::Pane { .. } => (t("action.open"), false),
                 Kind::Command(_) => (t("action.run"), false),
             },
-            Some(Row::Access) => (t("action.open_system_settings"), false),
             Some(Row::Update) => (if matches!(self.update, State::Ready(_)) { t("updates.action.install") } else if matches!(self.update, State::Found(_)) { t("updates.action.download") } else { "" }, false),
             Some(Row::Updated) => (t("updates.action.whats_new"), false),
             None => ("", false),
         };
-        let logo = self.art("vela", || art::icon_sprite(24.0));
         let hover = colors.faint;
-        let button = |id: &'static str| div().id(id).px(px(8.0)).h(px(30.0)).flex().items_center().gap(px(7.0)).rounded(px(8.0)).hover(move |style| style.bg(hover));
+        let button = |id: &'static str| div().id(id).cursor_pointer().px(px(8.0)).h(px(26.0)).flex().items_center().gap(px(6.0)).rounded(px(5.0)).hover(move |style| style.bg(hover));
         let mut bar = div()
             .absolute()
             .bottom(px(1.0))
@@ -1298,30 +1547,94 @@ impl Launcher {
             .items_center()
             .rounded_b(px(RADIUS - 1.0))
             .px(px(12.0))
-            .bg(black().opacity(if self.dark { 0.13 } else { 0.025 }))
             .border_t_1()
             .border_color(colors.line)
             .text_size(px(12.0))
-            .text_color(colors.secondary)
-            .child(div().ml(px(6.0)).size(px(24.0)).children(logo.map(|icon| img(icon).size(px(24.0)))))
-            .child(div().ml(px(6.0)).font_weight(FontWeight::MEDIUM).child(if self.mode == Mode::Clipboard { t("command.clipboard_history") } else { config::name() }))
-            .child(div().flex_1());
+            .text_color(colors.secondary);
+        if self.mode == Mode::Clipboard {
+            if clipboard::disk_error() || config::save_failed() {
+                let warning = if clipboard::disk_error() { settings::history_warning() } else { settings::settings_warning() };
+                return bar.child(button("clipboard warning").min_w_0().text_color(colors.warning).child(div().truncate().child(warning))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))));
+            }
+            let paused = config::get().clipboard_paused;
+            let symbol = if paused { "play.circle" } else { "pause.circle" };
+            let dark = self.dark;
+            let icon = self.art(symbol, || art::glyph(symbol, 14.0, 18.0, dark, 0.8));
+            let pause = button("pause clips")
+                .children(icon.map(|icon| img(icon).size(px(18.0))))
+                .child(settings::recording_action(paused))
+                .child(keycap("⌘ P", colors))
+                .on_click(cx.listener(|_, _, _, cx| {
+                    settings::toggle_recording(cx);
+                    cx.notify();
+                }));
+            bar = bar.child(pause).child(div().flex_1());
+            if !self.clips.is_empty() {
+                bar = bar.child(button("remove clip").child(t("action.remove")).child(keycap("⇧ ⌘ ⌫", colors))
+                    .on_click(cx.listener(|this, _, _, cx| this.remove_clip(cx))));
+                if self.paste_destination().is_some() && self.selection().is_empty() {
+                    bar = bar.child(button("copy clip").child(t("action.copy")).child(keycap("⌘ C", colors))
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_clip(cx))));
+                }
+                bar = bar.child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
+            }
+        } else {
+            bar = bar.child(div().ml(px(8.0)).text_color(colors.quiet).child(config::name())).child(div().flex_1());
+        }
         if finder {
             bar = bar.child(button("finder").child(t("action.show_in_finder")).child(keycap("⌘ ↵", colors)).on_click(cx.listener(|this, _, _, cx| this.reveal(cx))))
                 .child(div().mx(px(5.0)).h(px(14.0)).w(px(1.0)).bg(colors.line));
         }
         if !action.is_empty() {
-            bar = bar.child(button("activate").text_color(colors.primary).font_weight(FontWeight::SEMIBOLD).child(action)
-                .child(keycap("↵", colors).bg(colors.selection).text_color(colors.primary))
+            bar = bar.child(button("activate").text_color(colors.primary).font_weight(FontWeight::MEDIUM).child(action)
+                .child(keycap("↵", colors))
                 .on_click(cx.listener(|this, _, _, cx| this.activate(cx))));
         }
         bar
     }
 }
 
+// Highlight literal matches only. Lowercasing the entire title can change byte
+// offsets (e.g. İ), so compare graphemes and return offsets in the original.
+fn title_match(title: &str, query: &str) -> Option<Range<usize>> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 128 {
+        return None;
+    }
+    if title.is_ascii() && query.is_ascii() {
+        let start = title.as_bytes().windows(query.len()).position(|s| s.eq_ignore_ascii_case(query.as_bytes()))?;
+        return Some(start..start + query.len());
+    }
+    let lower: String = query.chars().flat_map(char::to_lowercase).collect();
+    let count = query.graphemes(true).count();
+    let mut ends = title.grapheme_indices(true).map(|(i, _)| i).chain([title.len()]).skip(count);
+    for ((start, _), end) in title.grapheme_indices(true).zip(&mut ends) {
+        if title[start..end].chars().flat_map(char::to_lowercase).eq(lower.chars()) {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+// Clipboard words can match in any order. GPUI requires disjoint runs in
+// display order, including for overlapping terms such as "note notebook".
+fn clipboard_matches(title: &str, query: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<_> = query.split_whitespace().take(8).filter_map(|word| title_match(title, word)).collect();
+    ranges.sort_unstable_by_key(|range| range.start);
+    ranges.dedup_by(|next, current| {
+        if next.start > current.end {
+            return false;
+        }
+        current.end = current.end.max(next.end);
+        true
+    });
+    ranges
+}
+
 fn keycap(keys: &'static str, colors: &Palette) -> Div {
-    div().h(px(20.0)).min_w(px(24.0)).px(px(5.0)).flex().flex_none().items_center().justify_center()
-        .rounded(px(6.0)).border_1().border_color(colors.line).bg(colors.faint).text_size(px(12.0)).text_color(colors.secondary).child(keys)
+    div().h(px(18.0)).min_w(px(21.0)).px(px(4.0)).flex().flex_none().items_center().justify_center()
+        .rounded(px(4.0)).bg(colors.faint).text_size(px(12.0)).text_color(colors.secondary).child(keys)
 }
 
 fn byte_range(text: &str, range: Range<usize>) -> Range<usize> {
@@ -1358,8 +1671,10 @@ impl EntityInputHandler for Launcher {
         self.marked.as_ref().map(|marked| utf16(&self.query, marked))
     }
 
-    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
+        self.restart_caret(cx);
+        cx.notify();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
@@ -1375,6 +1690,7 @@ impl EntityInputHandler for Launcher {
         self.marked = (!text.is_empty()).then(|| start..start + text.len());
         let selected = selected.map_or(text.len()..text.len(), |selected| byte_range(&text, selected));
         (self.anchor, self.cursor) = (start + selected.start, start + selected.end);
+        self.restart_caret(cx);
         self.refresh(cx);
         later(cx, flush);
     }
@@ -1394,12 +1710,8 @@ impl Render for Launcher {
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
-        let (colors, dark) = (palette(self.dark, self.accent, self.solid), self.dark);
-        let lens = if self.mode == Mode::Clipboard {
-            self.art("clipboard", || art::glyph("doc.on.clipboard", 18.0, 28.0, dark, 0.72))
-        } else {
-            self.art("magnifier", || art::glyph("magnifyingglass", 19.0, 28.0, dark, 0.72))
-        };
+        let dark = self.dark;
+        let colors = launcher_palette(dark, self.solid);
         let root = div()
             .track_focus(&self.focus)
             .size_full()
@@ -1414,7 +1726,7 @@ impl Render for Launcher {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::click))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release))
             .on_scroll_wheel(cx.listener(Self::wheel))
-            .child(div().absolute().top(px((INPUT_H - 28.0) / 2.0)).left(px(ICON_X + (ICON - 28.0) / 2.0)).size(px(28.0)).children(lens.map(|lens| img(lens).size(px(28.0)))))
+            .child(self.search_symbol())
             .child(self.input(&colors, cx))
             .child(self.tools(&colors, cx));
         if !self.expanded() {
@@ -1434,11 +1746,20 @@ impl Render for Launcher {
             list = list.child(self.result(row, y, &colors, cx));
         }
         if self.rows() == self.notices() && !self.pending {
-            let nothing = self.art("nothing", || art::glyph("magnifyingglass", 26.0, 48.0, dark, 0.46));
+            let (symbol, message) = if self.mode == Mode::Clipboard && self.query.is_empty() {
+                if config::get().clipboard_paused {
+                    ("pause.circle", t("launcher.clipboard.paused"))
+                } else {
+                    ("doc.on.clipboard", t("launcher.clipboard.empty"))
+                }
+            } else {
+                ("magnifyingglass", t("launcher.no_results"))
+            };
+            let nothing = self.art(message, || art::glyph(symbol, 26.0, 48.0, dark, 0.46));
             let center = (LIST_H + self.notices() as f32 * ROW_H) / 2.0;
             list = list
                 .child(div().absolute().top(px(center - 38.0)).left(px((W - 48.0) / 2.0)).size(px(48.0)).children(nothing.map(|nothing| img(nothing).size(px(48.0)))))
-                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(t("launcher.no_results")));
+                .child(div().absolute().top(px(center + 10.0)).w_full().h(px(24.0)).flex().items_center().justify_center().text_size(px(15.0)).font_weight(FontWeight::MEDIUM).text_color(colors.secondary).child(message));
         }
         if self.bar > 0.0 && self.limit() > 0.0 {
             let length = (LIST_H * LIST_H / layout.top(self.rows())).max(24.0);
@@ -1447,7 +1768,7 @@ impl Render for Launcher {
         }
         // Keep the entire results area and its footer opaque even when blur is unavailable.
         let body = div().absolute().top(px(INPUT_H)).bottom_0().left_0().right_0().rounded_b(px(RADIUS - 1.0)).bg(colors.window);
-        let divider = div().absolute().top(px(INPUT_H)).left(px(20.0)).right(px(20.0)).h(px(1.0)).bg(colors.line);
+        let divider = div().absolute().top(px(INPUT_H)).left(px(1.0)).right(px(1.0)).h(px(1.0)).bg(colors.line);
         root.child(body).child(divider).child(list).when(!self.player_only(), |root| root.child(self.footer(&colors, cx)))
     }
 }
@@ -1512,6 +1833,16 @@ pub fn reload(cx: &mut App) {
     });
 }
 
+pub fn reconfigure(setting: Setting, cx: &mut App) {
+    later(cx, move || {
+        update(|this, _, cx| this.reconfigure(setting, cx));
+        if matches!(setting, Setting::History | Setting::RememberQueries) {
+            with_app(settings::redraw);
+        }
+        settle();
+    });
+}
+
 pub fn redraw(cx: &mut App) {
     later(cx, || {
         update(|_, _, cx| cx.notify());
@@ -1552,10 +1883,12 @@ fn update_status(state: &State) -> &'static str {
 }
 
 pub fn updating(cx: &mut App, steps: &'static [fn()], then: bool) {
+    if config::preview() {
+        return;
+    }
     cx.spawn(async move |cx| {
         for step in steps {
             cx.background_executor().spawn(async move { step() }).await;
-            update_changed(cx);
         }
         if then {
             let _ = cx.update(install);
@@ -1571,6 +1904,9 @@ pub fn update_changed(cx: &mut AsyncApp) {
 }
 
 pub fn install(cx: &mut App) {
+    if config::preview() {
+        return;
+    }
     if matches!(update::state(), State::Ready(_)) && update::install() {
         return cx.quit();
     }
@@ -1579,14 +1915,22 @@ pub fn install(cx: &mut App) {
 }
 
 pub fn toggle() {
-    if visible() { hide() } else { show() }
+    // orderOut can lag behind resignation. A shortcut in that gap means reopen.
+    if with_stage(|stage| stage.native.window.isVisible() && stage.native.window.isKeyWindow()) == Some(true) {
+        hide();
+    } else {
+        show();
+    }
 }
 
 pub fn toggle_clipboard() {
     let showing = update(|this, _, _| this.mode == Mode::Clipboard).unwrap_or(false);
     match (visible(), showing) {
         (true, true) => hide(),
-        (true, false) => show_clipboard(),
+        (true, false) => {
+            show_clipboard();
+            flush();
+        }
         (false, _) => {
             show_clipboard();
             show();
@@ -1596,11 +1940,17 @@ pub fn toggle_clipboard() {
 
 pub fn show_clipboard() {
     update(|this, _, cx| this.enter(Mode::Clipboard, cx));
-    flush();
 }
 
-pub fn clipboard_changed() {
-    if update(|this, _, cx| this.mode == Mode::Clipboard && (this.refresh(cx), true).1).unwrap_or(false) {
+pub fn clipboard_changed(change: Option<clipboard::Change>) {
+    let active = update(|this, _, cx| {
+        if this.mode != Mode::Clipboard {
+            return false;
+        }
+        this.refresh_clips(change, cx);
+        true
+    });
+    if active == Some(true) {
         settle();
     }
 }
@@ -1608,6 +1958,7 @@ pub fn clipboard_changed() {
 pub fn show() {
     present();
     focus();
+    update(|this, _, cx| this.restart_caret(cx));
 }
 
 // Present before focus, which takes several window server round trips.
@@ -1735,14 +2086,6 @@ pub fn hide() {
     }
     update(|this, _, cx| this.reset(cx));
     settle();
-    if !native::UNSEEN.load(Ordering::Relaxed) {
-        std::thread::spawn(|| {
-            settings::refresh();
-            if access::missing() {
-                access::look_for_disk();
-            }
-        });
-    }
 }
 
 pub fn flush() {
@@ -1792,6 +2135,97 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_word_in_a_long_title_stays_above_spotlight_and_popular_substrings() {
+        use crate::index::Entry;
+
+        let title = format!("{} Art", "A".repeat(60));
+        let mut index = Index::with(vec![Entry::new(title.clone(), &[], Kind::App("/test/Art.app".into()))]);
+        index.opened("/test/Chart.pdf", "chart");
+        let mut hits = vec![];
+        let good = search_index(&index, "art", Some(&files::Query::new("art")), &mut hits);
+        assert_eq!(good, 2);
+        assert_eq!(index.entries[hits[0].entry as usize].name, title);
+        let mut files = vec![Found::sample("Chart.pdf", false, 100.0), Found::sample("Art.pdf", false, 10.0)];
+        deduplicate(&index, &mut hits, good, &mut files);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "Art.pdf");
+    }
+
+    #[test]
+    fn exact_localized_app_aliases_stay_above_hinted_images() {
+        use crate::index::Entry;
+
+        let mut learned_file = Entry::new("Image Capture".into(), &[], Kind::File("/test/Image Capture".into()));
+        learned_file.usage = 20.0;
+        let index = Index::with(vec![
+            Entry::new("Digitale Bilder".into(), &["Image Capture".into()], Kind::App("/test/Image Capture.app".into())),
+            learned_file,
+        ]);
+        let mut hits = vec![];
+        for text in ["Image Capture", "  IMAGE CAPTURE ", "Image Captur"] {
+            assert!(files::Query::new(text).hinted(), "{text}");
+            index.search(text, &mut hits);
+            assert!(matches!(index.entries[hits[0].entry as usize].kind, Kind::File(_)));
+            let good = index.prioritize_exact_nonfiles(text, &mut hits);
+            if text == "Image Captur" {
+                assert_eq!(good, 0);
+            } else {
+                assert_eq!(good, 1);
+                assert_eq!(index.entries[hits[0].entry as usize].name, "Digitale Bilder");
+            }
+        }
+    }
+
+    #[test]
+    fn learned_type_shortcuts_cannot_hide_a_literal_filename() {
+        let mut index = Index::default();
+        index.remember_queries(true);
+        for _ in 0..5 {
+            index.opened("/test/X", "x folder");
+        }
+        let mut hits = vec![];
+        let query = files::Query::new("x folde");
+        for learned in [false, true] {
+            if learned {
+                index.opened("/test/X folde.md", "x folde");
+            }
+            let good = search_index(&index, "x folde", Some(&query), &mut hits);
+            assert_eq!(good, usize::from(learned));
+            let mut files = vec![Found::sample("X", true, 500.0), Found::sample("X folde.md", false, 1.0)];
+            query.refresh(&mut files);
+            deduplicate(&index, &mut hits, good, &mut files);
+            assert_eq!(hits.len(), good);
+            assert_eq!(hits.len() + files.len(), 2);
+            if learned {
+                assert_eq!(index.entries[hits[0].entry as usize].name, "X folde.md");
+            } else {
+                assert_eq!(files[0].name, "X folde.md");
+            }
+            assert_eq!(files.last().unwrap().name, "X");
+        }
+    }
+
+    #[test]
+    fn learned_matches_appear_once_in_the_right_group() {
+        let mut index = Index::default();
+        index.remember_queries(true);
+        for path in ["/test/PalCase", "/test/PalCase.pdf"] {
+            index.opened(path, "palcase folder");
+        }
+        let mut hits = vec![];
+        let query = files::Query::new("palcase folder");
+        let good = search_index(&index, "palcase folder", Some(&query), &mut hits);
+        assert_eq!(hits.len(), 2);
+        let mut files = vec![Found::sample("PalCase.pdf", false, 200.0), Found::sample("PalCase", true, 0.0)];
+        query.refresh(&mut files);
+        deduplicate(&index, &mut hits, good, &mut files);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(index.entries[hits[0].entry as usize].name, "PalCase.pdf");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "PalCase");
+    }
+
+    #[test]
     fn highlight_reverses_from_its_current_position() {
         let start = Instant::now();
         let down = SelectionMotion::start(None, 1, 2, start);
@@ -1817,15 +2251,25 @@ mod tests {
     #[test]
     fn reduced_transparency_keeps_the_window_opaque() {
         for dark in [false, true] {
-            let accent = rgb(0x0a84ff).into();
-            let normal = palette(dark, accent, false);
-            let reduced = palette(dark, accent, true);
+            let normal = launcher_palette(dark, false);
+            let reduced = launcher_palette(dark, true);
             assert_eq!(normal.window.a, 1.0);
             assert!((0.94..1.0).contains(&normal.glass.a));
             assert_eq!(reduced.glass.a, 1.0);
             assert_eq!(reduced.glass, normal.window);
             assert_eq!(reduced.selection, normal.selection);
         }
+    }
+
+    #[test]
+    fn matching_titles() {
+        assert_eq!(title_match("System Settings", " SET "), Some(7..10));
+        assert_eq!(title_match("İ • Bücher", "BÜ"), Some(7..10));
+        assert_eq!(title_match("✈️ Travel", "✈"), None);
+        assert_eq!(title_match("Music", ""), None);
+        assert_eq!(clipboard_matches("Design notebook", "book sign note notebook"), [2..6, 7..15]);
+        assert_eq!(clipboard_matches("İ • Bücher", "BÜ İ bü"), [0..2, 7..10]);
+        assert!(clipboard_matches("✈️ Travel", "✈").is_empty());
     }
 
     #[test]

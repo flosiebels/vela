@@ -1,10 +1,10 @@
-//! Cache permission checks off the main thread. Avoid per-folder prompts for protected paths.
+//! Request Accessibility only through Privacy settings or a window action.
 
 use crate::config::home;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -18,10 +18,8 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: &NSDictionary<NSString, NSNumber>) -> bool;
 }
 
-pub const FULL_DISK: u8 = 1;
-const LOOKED: u8 = 2;
-pub const KEYS: u8 = 4;
-pub const WINDOWS: u8 = 8;
+pub const KEYS: u8 = 1;
+pub const WINDOWS: u8 = 2;
 
 static ALLOWED: AtomicU8 = AtomicU8::new(0);
 
@@ -32,7 +30,7 @@ pub fn allowed(what: u8) -> bool {
 // macOS tracks key posting and window control separately.
 pub fn wanted() -> u8 {
     let config = crate::config::get();
-    (config.clipboard as u8 * KEYS) | (config.windows as u8 * WINDOWS)
+    (config.clipboard_paste as u8 * KEYS) | (config.windows as u8 * WINDOWS)
 }
 
 fn record(permission: u8, granted: bool) -> bool {
@@ -44,10 +42,10 @@ fn record(permission: u8, granted: bool) -> bool {
     granted
 }
 
-pub fn look_for_keys() {
-    // SAFETY: plain C call without arguments.
-    record(KEYS, unsafe { CGPreflightPostEventAccess() });
-    look_for_windows();
+pub fn look_for_keys() -> bool {
+    let paste = !crate::config::preview() && crate::config::get().clipboard_paste;
+    // SAFETY: preflight takes no arguments and shows no prompt.
+    record(KEYS, paste && unsafe { CGPreflightPostEventAccess() })
 }
 
 pub fn look_for_windows() -> bool {
@@ -55,34 +53,24 @@ pub fn look_for_windows() -> bool {
     record(WINDOWS, unsafe { AXIsProcessTrusted() })
 }
 
-// Probe without reading. The TCC database location varies across macOS versions.
-pub fn look_for_disk() -> bool {
-    let list = "Library/Application Support/com.apple.TCC/TCC.db";
-    let guarded = [PathBuf::from("/").join(list), home().join(list), home().join("Library/Safari")];
-    let full = guarded.iter().any(|path| std::fs::File::open(path).is_ok());
-    ALLOWED.update(Ordering::Relaxed, Ordering::Relaxed, |was| was & !FULL_DISK | LOOKED | if full { FULL_DISK } else { 0 });
-    full
-}
-
-// Suppress the warning until the first check finishes.
-pub fn missing() -> bool {
-    ALLOWED.load(Ordering::Relaxed) & (FULL_DISK | LOOKED) == LOOKED
-}
-
+// Avoid touching protected folders just to check a learned path or draw its
+// icon. Let Spotlight and the user decide what to search and open.
 pub fn guarded(path: &str) -> bool {
-    let home = home();
-    !allowed(FULL_DISK) && ["Desktop", "Documents", "Downloads"].iter().any(|folder| std::path::Path::new(path).starts_with(home.join(folder)))
+    protected(Path::new(path), &home())
 }
 
-pub fn check() {
-    look_for_disk();
-    look_for_keys();
+fn protected(path: &Path, home: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(home) else { return false };
+    ["Desktop", "Documents", "Downloads"].iter().any(|dir| relative.starts_with(dir))
 }
 
 // Request window access first. It usually covers key posting too.
-pub fn ask_for_keys() {
+pub fn request_accessibility() {
+    if crate::config::preview() {
+        return;
+    }
     let wanted = wanted();
-    if wanted & WINDOWS != 0 {
+    if wanted & WINDOWS != 0 && !look_for_windows() {
         ask_for_windows();
     }
     // SAFETY: plain C calls without arguments.
@@ -91,6 +79,7 @@ pub fn ask_for_keys() {
             CGRequestPostEventAccess();
         }
     }
+    open_settings("Privacy_Accessibility");
 }
 
 pub fn ask_for_windows() {
@@ -99,8 +88,13 @@ pub fn ask_for_windows() {
     unsafe { AXIsProcessTrustedWithOptions(&prompt) };
 }
 
-pub fn open_settings(what: u8) {
-    let page = if what == FULL_DISK { "Privacy_AllFiles" } else { "Privacy_Accessibility" };
+pub fn disk_settings() {
+    if !crate::config::preview() {
+        open_settings("Privacy_AllFiles");
+    }
+}
+
+fn open_settings(page: &str) {
     let url = NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:com.apple.preference.security?{page}")));
     url.map(|url| NSWorkspace::sharedWorkspace().openURL(&url));
 }
@@ -116,6 +110,22 @@ pub fn paste() {
                 CGEventPost(0, event);
                 crate::CFRelease(event);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_folders_match_whole_components_under_the_home_directory() {
+        let home = Path::new("/test/home");
+        for path in ["Desktop", "Desktop/notes", "Documents/projects/work.txt", "Downloads/example.pdf"] {
+            assert!(protected(&home.join(path), home));
+        }
+        for path in ["Desktop Pictures", "Documents-old/report.txt", "Applications/Downloads", "/test/other/Desktop"] {
+            assert!(!protected(&home.join(path), home));
         }
     }
 }

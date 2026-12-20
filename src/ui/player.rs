@@ -23,7 +23,7 @@ impl Launcher {
     // Only poll while a music search is on screen. An in-flight status read
     // must not replace a more recent button press, even for the same query.
     pub(super) fn watch_player(&self, cx: &mut Context<Self>) {
-        if native::UNSEEN.load(Ordering::Relaxed) {
+        if config::preview() || native::UNSEEN.load(Ordering::Relaxed) {
             return;
         }
         let asked = self.asked;
@@ -139,7 +139,7 @@ impl Launcher {
                 .child(if track.is_some_and(|t| !t.title.is_empty()) { widget.title.clone() } else { t("action.open").to_string() })
                 .children(arrow.map(|icon| img(icon).size(px(16.0))))
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    if native::UNSEEN.load(Ordering::Relaxed) {
+                    if config::preview() || native::UNSEEN.load(Ordering::Relaxed) {
                         return;
                     }
                     if let Some(path) =

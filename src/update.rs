@@ -11,8 +11,9 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[link(name = "Security", kind = "framework")]
@@ -84,7 +85,8 @@ static PLAN: Mutex<Plan> = Mutex::new(Plan { checked: None, tried: None, misses:
 // Serialize manual and automatic checks and downloads.
 static WORK: Mutex<()> = Mutex::new(());
 static STUCK: AtomicBool = AtomicBool::new(false);
-static CHANGES: AtomicU64 = AtomicU64::new(0);
+static CHANGES: Mutex<Changes> = Mutex::new(Changes { revision: 0, listener: None });
+static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
 static UPDATED: AtomicBool = AtomicBool::new(false);
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
@@ -101,12 +103,48 @@ fn plan() -> std::sync::MutexGuard<'static, Plan> {
     crate::lock(&PLAN)
 }
 
+// There is one UI listener. Test the revision and register its waker under
+// the same lock so updates arriving between frames cannot be missed.
+struct Changes {
+    revision: u64,
+    listener: Option<Waker>,
+}
+
+impl Changes {
+    fn advance(&mut self) -> Option<Waker> {
+        self.revision = self.revision.wrapping_add(1);
+        self.listener.take()
+    }
+
+    fn listen(&mut self, seen: u64, waker: &Waker) -> Poll<()> {
+        if self.revision != seen {
+            return Poll::Ready(());
+        }
+        self.listener = Some(waker.clone());
+        Poll::Pending
+    }
+}
+
 fn changed() {
-    CHANGES.fetch_add(1, Ordering::Relaxed);
+    let listener = crate::lock(&CHANGES).advance();
+    if let Some(listener) = listener {
+        listener.wake();
+    }
 }
 
 pub fn changes() -> u64 {
-    CHANGES.load(Ordering::Relaxed)
+    crate::lock(&CHANGES).revision
+}
+
+pub async fn wait_for_change(seen: u64) {
+    std::future::poll_fn(|cx| crate::lock(&CHANGES).listen(seen, cx.waker())).await;
+}
+
+pub fn mode_changed() {
+    if let Some(watcher) = WATCHER.get() {
+        watcher.unpark();
+    }
+    changed();
 }
 
 pub fn checked() -> Option<u64> {
@@ -282,6 +320,7 @@ pub fn begin() {
     let mut state = crate::lock(&STATE);
     if state.offered().is_none() {
         *state = State::Checking;
+        drop(state);
         changed();
     }
 }
@@ -293,7 +332,7 @@ pub fn look() {
 
 fn glance() {
     let _work = crate::lock(&WORK);
-    if plan().wants(SystemTime::now()) {
+    if config::get().updates >= CHECK && plan().wants(SystemTime::now()) {
         ask();
     }
 }
@@ -341,6 +380,7 @@ pub fn claim() -> bool {
     let mut state = crate::lock(&STATE);
     let State::Found(version) = &*state else { return false };
     *state = State::Downloading(version.clone());
+    drop(state);
     changed();
     true
 }
@@ -370,7 +410,8 @@ pub fn follow() {
         return;
     }
     let _work = crate::lock(&WORK);
-    if let State::Found(version) = state() && plan().fetches(&version, SystemTime::now()) {
+    // The preference may have changed while a check held the worker lock.
+    if config::get().updates >= DOWNLOAD && let State::Found(version) = state() && plan().fetches(&version, SystemTime::now()) {
         get();
     }
 }
@@ -389,12 +430,18 @@ pub fn watch() {
     if !enabled() {
         return;
     }
+    let _ = WATCHER.set(std::thread::current());
     restore();
     loop {
         if config::get().updates >= CHECK {
             glance();
+            follow();
+        } else {
+            // Settings runs an immediate check when automatic checks resume.
+            while config::get().updates < CHECK {
+                std::thread::park();
+            }
         }
-        follow();
         std::thread::sleep(Duration::from_secs(5));
     }
 }
@@ -463,6 +510,9 @@ fn exchange(one: &Path, other: &Path) -> bool {
 }
 
 fn open(page: &str) {
+    if config::preview() {
+        return;
+    }
     let page = NSURL::URLWithString(&NSString::from_str(&format!("{REPOSITORY}/releases/{page}")));
     page.map(|page| NSWorkspace::sharedWorkspace().openURL(&page));
 }
@@ -577,6 +627,28 @@ pub fn try_out(archive: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_listener_handles_early_and_coalesced_changes() {
+        use std::sync::Arc;
+        struct Notified(AtomicBool);
+        impl std::task::Wake for Notified {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut changes = Changes { revision: 0, listener: None };
+        let notified = Arc::new(Notified(AtomicBool::new(false)));
+        let waker = &Waker::from(notified.clone());
+        assert!(changes.advance().is_none());
+        assert_eq!(changes.listen(0, waker), Poll::Ready(()));
+        assert_eq!(changes.listen(1, waker), Poll::Pending);
+        changes.advance().unwrap().wake();
+        assert!(notified.0.load(Ordering::Relaxed));
+        assert!(changes.advance().is_none());
+        assert_eq!(changes.listen(1, waker), Poll::Ready(()));
+        assert_eq!(changes.listen(3, waker), Poll::Pending);
+    }
 
     #[test]
     fn swapping() {

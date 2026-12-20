@@ -12,6 +12,7 @@ mod lang;
 mod learn;
 mod native;
 mod settings;
+mod storage;
 mod ui;
 mod update;
 mod widgets;
@@ -36,6 +37,36 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// Drop the timer entirely while recording is disabled or paused. Keep saves
+// independent so cancelling the timer doesn't interrupt an accepted copy.
+fn monitor_clipboard(cx: &mut gpui::App) {
+    thread_local! {
+        static TIMER: std::cell::RefCell<Option<gpui::Task<()>>> = const { std::cell::RefCell::new(None) };
+    }
+    let active = config::get().recording() && !config::preview();
+    let timer = active.then(|| cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            let Some(change) = clipboard::poll() else { continue };
+            let save = change.saved;
+            ui::clipboard_changed(Some(change));
+            if save {
+                cx.spawn(async move |cx| {
+                    let failed = clipboard::disk_error();
+                    cx.background_executor().spawn(async { clipboard::flush() }).await;
+                    if failed != clipboard::disk_error() {
+                        let _ = cx.update(|cx| {
+                            settings::redraw(cx);
+                            ui::redraw(cx);
+                        });
+                    }
+                }).detach();
+            }
+        }
+    }));
+    TIMER.with_borrow_mut(|current| *current = timer);
+}
+
 fn main() {
     let start = Instant::now();
     // SAFETY: plain C call. 0x21 is QOS_CLASS_USER_INTERACTIVE: after an idle gap
@@ -56,14 +87,22 @@ fn main() {
     if updated {
         update::arrive();
     }
-    let test_instance = mode == "--test-instance" || (cfg!(debug_assertions) && mode.is_empty());
-    config::load(test_instance);
-    let first_run = !test_instance && !config::dir().join("settings").exists();
-
-    let _ = std::fs::create_dir_all(config::dir());
-    let lock = std::fs::File::create(config::dir().join("lock")).ok();
+    config::load(match mode.as_str() {
+        "--shot" => config::Profile::Preview,
+        "--test-instance" => config::Profile::Test,
+        "" if cfg!(debug_assertions) => config::Profile::Test,
+        _ => config::Profile::Standard,
+    });
+    let test_instance = config::test_instance();
+    let first_run = exclusive && !test_instance && !config::dir().join("settings").exists();
+    let lock = if exclusive {
+        let _ = std::fs::create_dir_all(config::dir());
+        std::fs::File::create(config::dir().join("lock")).ok()
+    } else {
+        None
+    };
     // SAFETY: We own the fd. Only a replacement process waits for the previous instance to exit.
-    if exclusive && lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
+    if lock.as_ref().is_some_and(|file| unsafe { flock(file.as_raw_fd(), if updated { 2 } else { 2 | 4 }) } != 0) {
         return eprintln!("{} is already running", config::name());
     }
     if mode == "--shot" {
@@ -71,7 +110,6 @@ fn main() {
             config.language = arguments.get(2).cloned().unwrap_or_default();
             config.theme = arguments.get(3).and_then(|theme| theme.parse().ok()).unwrap_or(0);
         });
-        update::restore();
         update::pose();
     }
     if mode == "--apps" && let Some(language) = arguments.get(1) {
@@ -92,25 +130,25 @@ fn main() {
             println!("{:>7.2} uses  {:>5}  {:<36} {kind}", hit.usage, hit.score, entry.name);
         }
         println!("{} of {} entries in {took:.1?}; languages {:?}; calculator: {:?}", hits.len(), index.entries.len(), lang::spoken(), calc::eval(text, lang::code() == "en"));
-        println!("Full Disk Access: {}", if access::missing() { "missing" } else { "allowed" });
         return;
     }
     if mode == "--files" {
         use files::Pass;
         files::warm();
+        let query = files::Query::new(text);
         let taste = std::collections::HashMap::new();
         let began = Instant::now();
         let (quick, more, took) = std::thread::scope(|scope| {
-            let quick = scope.spawn(|| (files::search(text, Pass::Quick, &taste), began.elapsed()));
-            let used = files::search(text, Pass::Used, &taste).0;
-            println!("opened lately   {:>2} files after {:>8.1?}", used.len(), began.elapsed());
+            let quick = scope.spawn(|| (files::search(&query, Pass::Quick, &taste), began.elapsed()));
+            let first = files::search(&query, Pass::First, &taste).0;
+            println!("first pass      {:>2} files after {:>8.1?}", first.len(), began.elapsed());
             let ((quick, more), took) = quick.join().unwrap();
-            (files::merge(used, quick), more, took)
+            (files::merge(first, quick), more, took)
         });
         println!("starting so     {:>2} files after {took:>8.1?}{}", quick.len(), if more { ", of more than Spotlight looked at" } else { "" });
-        let (began, again) = (Instant::now(), files::search(text, Pass::Quick, &taste).0.len());
+        let (began, again) = (Instant::now(), files::search(&query, Pass::Quick, &taste).0.len());
         println!("  asked again   {again:>2} files in    {:>8.1?}", began.elapsed());
-        let (began, rest) = (Instant::now(), files::search(text, if more { Pass::Recent } else { Pass::Full }, &taste).0);
+        let (began, rest) = (Instant::now(), files::search(&query, if more { Pass::Recent } else { Pass::Full }, &taste).0);
         println!("{} {:>2} files in    {:>8.1?}", if more { "changed lately " } else { "anywhere in it " }, rest.len(), began.elapsed());
         if arguments.len() > 1 {
             files::merge(quick, rest).iter().for_each(|file| println!("    {:<40} {:<50} {}", file.name, file.folder, file.kind));
@@ -123,7 +161,7 @@ fn main() {
     if mode == "--window" {
         return windows::try_out(arg, arguments.get(1).and_then(|pid| pid.parse().ok()));
     }
-    if config::get().clipboard {
+    if config::get().clipboard && mode != "--bench" {
         clipboard::load();
     }
 
@@ -133,6 +171,10 @@ fn main() {
     let app = gpui::Application::new();
     app.on_reopen(|cx| native::later(cx, ui::show));
     app.run(move |cx| {
+        cx.on_app_quit(|_| {
+            clipboard::flush();
+            std::future::ready(())
+        }).detach();
         ui::theme();
         let Some(launcher) = ui::init(cx, index) else { return cx.quit() };
         // Wait for the run loop before making reentrant AppKit calls.
@@ -168,22 +210,15 @@ fn main() {
             ui::warm();
             settings::status_item();
             std::thread::spawn(|| {
-                access::ask_for_keys();
-                settings::refresh();
+                settings::refresh_login();
                 if config::get().files {
                     files::warm();
                 }
-                access::check();
             });
-            std::thread::spawn(update::watch);
             let _ = cx.update(|cx| {
-                let ask = !config::get().asked && !access::look_for_disk();
-                if first_run || !config::get().asked {
-                    config::update(|config| config.asked = true);
-                }
-                if ask {
-                    settings::ask(cx);
-                } else if first_run {
+                monitor_clipboard(cx);
+                if first_run {
+                    config::save();
                     settings::open(cx);
                 }
                 if !listening {
@@ -191,18 +226,26 @@ fn main() {
                     settings::note(cx, t("hotkey.unavailable"));
                 }
             });
+            if !update::enabled() {
+                return;
+            }
             let mut told = update::changes();
+            std::thread::spawn(update::watch);
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                if config::get().clipboard && clipboard::poll() {
-                    ui::clipboard_changed();
+                if update::due() {
+                    // Only a pending automatic restart needs to wait for windows to close.
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    if update::due() && !ui::visible() && !cx.update(settings::showing).unwrap_or(true) && update::install() {
+                        let _ = cx.update(|cx| cx.quit());
+                        return;
+                    }
+                } else {
+                    update::wait_for_change(told).await;
                 }
-                if told != update::changes() {
-                    told = update::changes();
+                let revision = update::changes();
+                if told != revision {
+                    told = revision;
                     ui::update_changed(cx);
-                }
-                if update::due() && !ui::visible() && !cx.update(settings::showing).unwrap_or(true) && update::install() {
-                    let _ = cx.update(|cx| cx.quit());
                 }
             }
         })

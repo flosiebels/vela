@@ -49,6 +49,16 @@ fn bake(width: f64, height: f64, draw: impl FnOnce()) -> Option<Image> {
     CGBitmapContextCreateImage(Some(&*context))
 }
 
+// Window captures inherit the display's ICC profile. Convert the pixels to
+// standard sRGB so a shared preview doesn't include local display metadata.
+pub fn preview(image: &CGImage) -> Option<Image> {
+    let width = CGImage::width(Some(image)) as f64 / SCALE;
+    let height = CGImage::height(Some(image)) as f64 / SCALE;
+    let (context, _pixels, ..) = paint(width, height, || {})?;
+    CGContext::draw_image(Some(&context), NSRect::new(NSPoint::ZERO, NSSize::new(width, height)), Some(image));
+    CGBitmapContextCreateImage(Some(&context))
+}
+
 // GPUI expects straight alpha.
 fn sprite(width: f64, height: f64, draw: impl FnOnce()) -> Option<Sprite> {
     let (context, mut pixels, columns, rows) = paint(width, height, draw)?;
@@ -202,10 +212,20 @@ pub fn icon_sprite(side: f64) -> Option<Sprite> {
     sprite(side, side, || draw_icon(side))
 }
 
-pub fn mark_image(side: f64) -> Option<Retained<NSImage>> {
+pub fn mark_image(side: f64, test: bool) -> Option<Retained<NSImage>> {
     let image = bake(side, side, || {
         NSColor::blackColor().setStroke();
-        mark(NSPoint::ZERO, side);
+        if test {
+            // A ring around the same V stays identifiable at menu bar scale.
+            let inset = side / 12.0;
+            let bounds = NSRect::new(NSPoint::new(inset, inset), NSSize::new(side - 2.0 * inset, side - 2.0 * inset));
+            let ring = NSBezierPath::bezierPathWithOvalInRect(bounds);
+            ring.setLineWidth(inset);
+            ring.stroke();
+            mark(NSPoint::new(side * 0.19, side * 0.18), side * 0.62);
+        } else {
+            mark(NSPoint::ZERO, side);
+        }
     })?;
     let image = NSImage::initWithCGImage_size(NSImage::alloc(), &image, NSSize::new(side, side));
     image.setTemplate(true);

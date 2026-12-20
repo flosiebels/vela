@@ -38,10 +38,13 @@ pub enum Setting {
     Compact,
     Files,
     Clipboard,
+    ClipboardSave,
+    ClipboardPaste,
     MenuIcon,
     Login,
     Commands,
     History,
+    RememberQueries,
     Drag,
     Windows,
 }
@@ -67,7 +70,7 @@ const fn window(at: usize) -> Command {
 }
 
 pub static COMMANDS: &[Command] = &[
-    command("command.settings", "gearshape.fill", GRAY, Action::Settings),
+    command("command.settings", "", 0, Action::Settings),
     command("command.quit", "", 0, Action::Quit),
     command("command.clipboard_history", "doc.on.clipboard.fill", ORANGE, Action::Clipboard),
     command("command.toggle.compact", "rectangle.compress.vertical", INDIGO, Action::Toggle(Setting::Compact)),
@@ -121,6 +124,43 @@ struct Key {
     text: Box<[u8]>,
     mask: u64,
     bounds: u64,
+    separators: u64,
+    complete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    Fuzzy,
+    Substring,
+    Prefix,
+    Word,
+    Name,
+}
+
+impl Key {
+    fn literal(&self, needle: &[u8]) -> Match {
+        if self.complete && self.text.as_ref() == needle {
+            return Match::Name;
+        }
+        let mut best = Match::Fuzzy;
+        // An earlier occurrence can be inside a word, as in "Decode - Code Editor".
+        for (start, part) in self.text.windows(needle.len()).enumerate() {
+            if part != needle {
+                continue;
+            }
+            if start != 0 && self.bounds >> start & 1 == 0 {
+                best = best.max(Match::Substring);
+                continue;
+            }
+            let end = start + needle.len();
+            let word_end = if end == self.text.len() { self.complete } else { self.separators >> end & 1 != 0 };
+            if word_end {
+                return Match::Word;
+            }
+            best = Match::Prefix;
+        }
+        best
+    }
 }
 
 pub struct Entry {
@@ -134,10 +174,31 @@ pub struct Entry {
 impl Entry {
     pub fn new(name: String, aliases: &[String], kind: Kind) -> Entry {
         let mut keys: Vec<Key> = Vec::new();
-        for (text, bounds) in std::iter::once(&name).chain(aliases).map(|name| key(name)) {
-            if !text.is_empty() && keys.iter().all(|known| known.text != text) {
-                keys.push(Key { mask: fuzzy::mask(&text), text, bounds });
+        for alias in std::iter::once(&name).chain(aliases) {
+            let (text, bounds, separators) = key(alias);
+            if text.is_empty() {
+                continue;
             }
+            // Fuzzy matching caps its keys. A clipped alias must not count as exact.
+            let complete = text.len() < MAX_KEY || normalized(alias).as_slice() == text.as_ref();
+            if let Some(known) = keys.iter_mut().find(|known| known.text == text) {
+                known.complete |= complete;
+                known.bounds |= bounds;
+            } else {
+                keys.push(Key { mask: fuzzy::mask(&text), text, bounds, separators, complete });
+            }
+        }
+        // A shared first word can be joined in another language, e.g.
+        // "System Settings" and "Systemeinstellungen".
+        for i in 0..keys.len() {
+            let mut starts = 0;
+            for alias in &keys {
+                let end = alias.separators.trailing_zeros() as usize;
+                if end < keys[i].text.len() && keys[i].text.starts_with(&alias.text[..end]) {
+                    starts |= 1 << end;
+                }
+            }
+            keys[i].bounds |= starts & !keys[i].separators;
         }
         Entry { mask: keys.iter().fold(0, |all, key| all | key.mask), keys, name, kind, usage: 0.0 }
     }
@@ -151,23 +212,26 @@ impl Entry {
     }
 
     #[inline]
-    fn score(&self, needle: &[u8], want: u64, typo: bool) -> Option<(i32, bool)> {
+    fn score(&self, needle: &[u8], want: u64, typo: bool) -> Option<(Match, i32)> {
         if want & !self.mask != 0 {
             return None;
         }
         // Any close alias qualifies a typo. All aliases compete for the best score.
-        let (mut eligible, mut direct) = (!typo, false);
+        let mut eligible = !typo;
         let best = self.keys.iter().filter(|key| want & !key.mask == 0).filter_map(|key| {
+            if !typo && let [letter] = needle {
+                let (score, boundary) = fuzzy::single(*letter, &key.text, key.bounds)?;
+                // One letter is still ambiguous. Let learned shortcuts compete
+                // with initials, but don't reward unrelated uses of an interior letter.
+                return Some((if boundary { Match::Substring } else { Match::Fuzzy }, score + 8));
+            }
             let score = fuzzy::score(needle, &key.text, key.bounds)?;
             eligible |= score + key.text.len() as i32 >= 32 * needle.len() as i32 - 15;
-            let whole = key.text.windows(needle.len()).any(|part| part == needle);
-            // A single letter inside a word is usually incidental.
-            if whole && !direct && !typo {
-                direct = needle.len() > 1 || key.text.iter().enumerate().any(|(i, &c)| c == needle[0] && key.bounds >> i & 1 != 0);
-            }
-            Some(if whole { score + 8 * needle.len() as i32 } else { score })
+            let quality = key.literal(needle);
+            let bonus = if quality == Match::Fuzzy { 0 } else { 8 * needle.len() as i32 };
+            Some((if typo { Match::Fuzzy } else { quality }, score + bonus))
         }).max()?;
-        eligible.then_some((best, direct))
+        eligible.then_some(best)
     }
 }
 
@@ -200,29 +264,33 @@ fn fold(c: char, out: &mut Vec<u8>) {
     }
 }
 
-fn normalized(query: &str) -> Vec<u8> {
+pub(crate) fn normalized(query: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(query.len());
     query.trim().chars().for_each(|c| fold(c, &mut bytes));
     bytes
 }
 
-// Normalized bytes and a bitmask of word starts.
-pub fn key(name: &str) -> (Box<[u8]>, u64) {
-    let (mut key, mut bounds, mut prev) = (Vec::with_capacity(name.len()), 0u64, ' ');
+// Word starts and separators are bit positions in the normalized bytes.
+pub fn key(name: &str) -> (Box<[u8]>, u64, u64) {
+    let (mut key, mut bounds, mut separators, mut prev) = (Vec::with_capacity(name.len()), 0u64, 0u64, ' ');
     for c in name.chars() {
-        if key.len() >= MAX_KEY {
+        let at = key.len();
+        if at >= MAX_KEY {
             break;
         }
-        if c.is_alphanumeric() && !prev.is_alphanumeric() || c.is_uppercase() && prev.is_lowercase() {
-            bounds |= 1 << key.len();
-        }
         fold(c, &mut key);
-        if !('\u{300}'..='\u{36f}').contains(&c) {
-            prev = c;
+        if key.len() == at {
+            continue;
         }
+        if !c.is_alphanumeric() {
+            separators |= 1 << at;
+        } else if !prev.is_alphanumeric() || c.is_uppercase() && (prev.is_lowercase() || prev.is_numeric()) {
+            bounds |= 1 << at;
+        }
+        prev = c;
     }
     key.truncate(MAX_KEY);
-    (key.into(), bounds)
+    (key.into(), bounds, separators)
 }
 
 fn clean(name: &str) -> String {
@@ -319,6 +387,24 @@ pub struct Hit {
     pub entry: u32,
     pub score: i32,
     pub usage: f64,
+    quality: Match,
+}
+
+impl Hit {
+    fn best_first(a: &Self, b: &Self) -> std::cmp::Ordering {
+        // Keep substrings, initials and shortcuts below word starts. At the
+        // top, a full name gets a one-launch lead over another complete word.
+        let tier = |hit: &Hit| hit.quality.clamp(Match::Substring, Match::Word);
+        let preference = |hit: &Hit| hit.usage + f64::from(hit.quality == Match::Name);
+        tier(b).cmp(&tier(a))
+            .then_with(|| preference(b).total_cmp(&preference(a)))
+            .then(b.score.cmp(&a.score))
+            .then(a.entry.cmp(&b.entry))
+    }
+
+    pub fn above_files(&self, length: usize) -> bool {
+        self.quality >= Match::Prefix || self.usage > 0.0 || self.score >= 24 * length as i32
+    }
 }
 
 #[derive(Default)]
@@ -333,29 +419,19 @@ pub struct Index {
 
 impl Index {
     pub fn with(mut entries: Vec<Entry>) -> Index {
-        entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
+        Self::sort(&mut entries);
         Index { entries, ..Default::default() }
+    }
+
+    fn sort(entries: &mut [Entry]) {
+        entries.sort_by(|a, b| a.keys.first().map(|key| &key.text).cmp(&b.keys.first().map(|key| &key.text)));
     }
 
     pub fn load() -> Index {
         objc2::rc::autoreleasepool(|_| Index::read())
     }
 
-    fn read() -> Index {
-        let config = config::get().clone();
-        let spoken = lang::spoken();
-        let pages = {
-            let spoken = spoken.clone();
-            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
-        };
-        let home = config::home();
-        let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
-        for root in ["/Applications", "/System/Applications", "/System/Library/CoreServices/Applications"] {
-            scan(root.into(), 2, &mut apps, &mut dirs);
-        }
-        scan(home.join("Applications"), 2, &mut apps, &mut dirs);
-
-        let files = NSFileManager::defaultManager();
+    fn commands(config: &config::Config, spoken: &[String]) -> Vec<Entry> {
         let offered = |command: &&Command| match command.action {
             Action::Shell(_) => config.commands,
             Action::Clipboard => config.clipboard,
@@ -382,6 +458,30 @@ impl Index {
             }
             entries.push(Entry::new(names[0].clone(), &names[1..], Kind::Command(command)));
         }
+        entries
+    }
+
+    fn read() -> Index {
+        let config = config::get().clone();
+        let spoken = lang::spoken();
+        let pages = {
+            let spoken = spoken.clone();
+            std::thread::spawn(move || objc2::rc::autoreleasepool(|_| panes(&spoken)))
+        };
+        let (mut apps, mut dirs) = (vec![PathBuf::from("/System/Library/CoreServices/Finder.app")], Vec::new());
+        // Shareable screenshots should only list apps shipped with macOS.
+        if !config::preview() {
+            scan("/Applications".into(), 2, &mut apps, &mut dirs);
+        }
+        for root in ["/System/Applications", "/System/Library/CoreServices/Applications"] {
+            scan(root.into(), 2, &mut apps, &mut dirs);
+        }
+        if !config::preview() {
+            scan(config::home().join("Applications"), 2, &mut apps, &mut dirs);
+        }
+
+        let files = NSFileManager::defaultManager();
+        let mut entries = Self::commands(&config, &spoken);
         for app in apps {
             let (Some(path), Some(stem)) = (app.to_str(), app.file_stem().and_then(|s| s.to_str())) else { continue };
             let bundle = Bundle::open(path);
@@ -398,15 +498,44 @@ impl Index {
             entries.push(Entry::new(name, &aliases, Kind::Pane { id, path }));
         }
         let learned = Learned::load();
-        crate::access::look_for_disk();
+        Self::add_files(&mut entries, &learned, config.files);
+        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
+        index.tune();
+        index
+    }
+
+    // Keep scanned apps, localized aliases and panes intact when preferences change.
+    pub fn reconfigure(&mut self, setting: Setting) {
+        match setting {
+            Setting::Commands | Setting::Clipboard | Setting::Windows => {
+                let mut commands = Self::commands(&config::get(), &lang::spoken());
+                commands.extend(self.entries.drain(..).filter(|entry| !matches!(entry.kind, Kind::Command(_))));
+                self.entries = commands;
+            }
+            Setting::History | Setting::Files => {
+                if setting == Setting::History {
+                    self.learned = Learned::load();
+                }
+                self.entries.retain(|entry| !matches!(entry.kind, Kind::File(_)));
+                Self::add_files(&mut self.entries, &self.learned, config::get().files);
+            }
+            _ => return,
+        }
+        Self::sort(&mut self.entries);
+        self.tune();
+    }
+
+    // The local index can surface a learned file even without a Spotlight query.
+    // Leave the ranking data intact, but don't even stat those paths when disabled.
+    fn add_files(entries: &mut Vec<Entry>, learned: &Learned, enabled: bool) {
+        if !enabled || config::preview() {
+            return;
+        }
         for path in learned.files.keys().filter(|path| crate::access::guarded(path) || Path::new(path).exists()) {
             if let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) {
                 entries.push(Entry::new(name.to_string(), &[], Kind::File(path.clone())));
             }
         }
-        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
-        index.tune();
-        index
     }
 
     fn tune(&mut self) {
@@ -416,6 +545,10 @@ impl Index {
             entry.usage = heats.get(entry.id()).map_or(0.0, |&heat| learn::worth(heat, now));
         }
         self.taste = Arc::new(self.learned.kinds.iter().map(|(kind, heat)| (kind.clone(), (12.0 * (1.0 + learn::worth(*heat, now)).log2()).min(40.0) as f32)).collect());
+        if self.learned.picks.is_empty() {
+            self.picks.clear();
+            return;
+        }
         let at: HashMap<&str, u32> = self.entries.iter().enumerate().map(|(i, entry)| (entry.id(), i as u32)).collect();
         self.picks = self.learned.picks.iter().filter_map(|(query, id, heat)| Some((query.as_bytes().into(), *at.get(id.as_str())?, learn::worth(*heat, now)))).collect();
     }
@@ -424,8 +557,17 @@ impl Index {
         &self.learned.queries
     }
 
-    pub fn stale(&self) -> bool {
-        self.dirs.iter().any(|(dir, seen)| mtime(dir) != *seen)
+    pub fn remember_queries(&mut self, on: bool) {
+        self.learned.remember(on);
+        if !on {
+            self.picks.clear();
+        }
+    }
+
+    // Only the directory snapshot crosses threads. Search can keep using this index.
+    pub fn check_for_changes(&self) -> impl FnOnce() -> Option<Index> + Send + use<> {
+        let dirs = self.dirs.clone();
+        move || dirs.iter().any(|(dir, seen)| mtime(dir) != *seen).then(Index::load)
     }
 
     // Return the normalized key length for the launcher's file insertion threshold.
@@ -433,12 +575,12 @@ impl Index {
         out.clear();
         let needle = normalized(query);
         if needle.is_empty() {
-            out.extend(self.entries.iter().enumerate().map(|(i, e)| Hit { entry: i as u32, score: 0, usage: e.usage }));
+            out.extend(self.entries.iter().enumerate().map(|(i, e)| Hit { entry: i as u32, score: 0, usage: e.usage, quality: Match::Fuzzy }));
         } else {
             let want = fuzzy::mask(&needle);
             out.extend(self.entries.iter().enumerate().filter_map(|(i, e)| {
-                let (score, direct) = e.score(&needle, want, false)?;
-                Some(Hit { entry: i as u32, score, usage: if direct { e.usage } else { 0.0 } })
+                let (quality, score) = e.score(&needle, want, false)?;
+                Some(Hit { entry: i as u32, score, usage: if quality == Match::Fuzzy { 0.0 } else { e.usage }, quality })
             }));
         }
         if out.is_empty() && (4..=MAX_KEY + 1).contains(&needle.len()) {
@@ -448,8 +590,8 @@ impl Index {
                 (fuzzy::mask(&part), part)
             }).collect();
             for (i, e) in self.entries.iter().enumerate() {
-                if let Some((score, _)) = without.iter().filter_map(|(want, needle)| e.score(needle, *want, true)).max() {
-                    out.push(Hit { entry: i as u32, score: score - 30, usage: 0.0 });
+                if let Some((quality, score)) = without.iter().filter_map(|(want, needle)| e.score(needle, *want, true)).max() {
+                    out.push(Hit { entry: i as u32, score: score - 30, usage: 0.0, quality });
                 }
             }
         }
@@ -462,23 +604,44 @@ impl Index {
                     let total = self.entries[*entry as usize].usage;
                     match out.iter_mut().find(|hit| hit.entry == *entry) {
                         Some(hit) => hit.usage = (hit.usage + usage).min(total),
-                        None => out.push(Hit { entry: *entry, score: 0, usage: usage.min(total) }),
+                        None => out.push(Hit { entry: *entry, score: 0, usage: usage.min(total), quality: Match::Fuzzy }),
                     }
                 }
             }
         }
-        let best_first = |a: &Hit, b: &Hit| b.usage.total_cmp(&a.usage).then(b.score.cmp(&a.score)).then(a.entry.cmp(&b.entry));
         if out.len() > LIMIT {
-            out.select_nth_unstable_by(LIMIT, best_first);
+            out.select_nth_unstable_by(LIMIT, Hit::best_first);
             out.truncate(LIMIT);
         }
-        out.sort_unstable_by(best_first);
+        out.sort_unstable_by(Hit::best_first);
         needle.len().min(MAX_KEY)
     }
 
+    // Put exact app names and aliases ahead of hinted files. Preserve the rank
+    // within each group so learned matches still break ties.
+    pub fn prioritize_exact_nonfiles(&self, query: &str, hits: &mut [Hit]) -> usize {
+        let query = query.trim();
+        let needle = normalized(query);
+        if needle.is_empty() {
+            return 0;
+        }
+        let indirect = |hit: &Hit| {
+            let entry = &self.entries[hit.entry as usize];
+            matches!(entry.kind, Kind::File(_)) || !(entry.name.eq_ignore_ascii_case(query)
+                || entry.keys.iter().any(|key| key.complete && key.text.as_ref() == needle.as_slice()))
+        };
+        hits.sort_by_key(&indirect);
+        hits.iter().take_while(|hit| !indirect(hit)).count()
+    }
+
     pub fn used(&mut self, i: usize, query: &str) {
-        let (entry, needle) = (&self.entries[i], normalized(query));
-        self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), query, &String::from_utf8_lossy(&needle));
+        if self.learned.off {
+            return;
+        }
+        let entry = &self.entries[i];
+        let typed = if self.learned.remember_queries { query } else { "" };
+        let needle = normalized(typed);
+        self.learned.note(entry.id(), matches!(entry.kind, Kind::File(_)), typed, &String::from_utf8_lossy(&needle));
         self.tune();
     }
 
@@ -504,7 +667,9 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index::with(["Safari", "Slack", "Spotify", "System Settings", "Mail", "Notes"].map(app).into())
+        let mut index = Index::with(["Safari", "Slack", "Spotify", "System Settings", "Mail", "Notes"].map(app).into());
+        index.learned.remember(true);
+        index
     }
 
     fn first<'a>(index: &'a Index, query: &str) -> Option<&'a str> {
@@ -518,6 +683,82 @@ mod tests {
     }
 
     #[test]
+    fn ranking_and_recall_are_separate() {
+        let mut index = Index::with(vec![app("Mail"), app("Notes")]);
+        let notes = named(&index, "Notes");
+        index.used(notes, "journal");
+        assert_eq!(first(&index, ""), Some("Notes"));
+        assert!(index.searched().is_empty());
+        assert_eq!(first(&index, "journal"), None);
+
+        index.remember_queries(true);
+        index.used(notes, "journal");
+        assert_eq!(first(&index, "journal"), Some("Notes"));
+        assert_eq!(index.searched(), ["journal"]);
+        index.remember_queries(false);
+        index.remember_queries(true);
+        assert_eq!(first(&index, "journal"), None);
+        assert!(index.searched().is_empty());
+        assert_eq!(first(&index, ""), Some("Notes"));
+    }
+
+    #[test]
+    fn changing_commands_keeps_apps_and_rebinds_shortcuts() {
+        let mut index = index();
+        let before = named(&index, "Spotify");
+        let name = index.entries[before].name.as_ptr();
+        index.used(before, "playlists");
+        index.reconfigure(Setting::Commands);
+        let after = named(&index, "Spotify");
+        assert_ne!(before, after);
+        assert_eq!(name, index.entries[after].name.as_ptr());
+        assert_eq!(first(&index, "playlists"), Some("Spotify"));
+        let count = index.entries.len();
+        index.reconfigure(Setting::Windows);
+        assert_eq!(index.entries.len(), count);
+        assert_eq!(first(&index, "playlists"), Some("Spotify"));
+
+        index.learned.picks.clear();
+        index.reconfigure(Setting::Clipboard);
+        assert_eq!(first(&index, "playlists"), None);
+        assert_eq!(first(&index, ""), Some("Spotify"));
+    }
+
+    #[test]
+    fn command_visibility_respects_preferences() {
+        let mut config = config::get().clone();
+        for enabled in [false, true] {
+            (config.commands, config.clipboard, config.windows) = (enabled, enabled, enabled);
+            let commands = Index::commands(&config, &["en".to_string()]);
+            let actions: Vec<_> = commands.iter().filter_map(|entry| match entry.kind {
+                Kind::Command(command) => Some(&command.action),
+                _ => None,
+            }).collect();
+            assert!(actions.iter().any(|action| matches!(action, Action::Settings)));
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Clipboard)), enabled);
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Shell(_))), enabled);
+            assert_eq!(actions.iter().any(|action| matches!(action, Action::Window(_))), enabled);
+        }
+    }
+
+    #[test]
+    fn disabled_file_search_excludes_learned_files_and_shortcuts() {
+        let mut learned = Learned::default();
+        learned.remember(true);
+        learned.note("Cargo.toml", true, "shortcut", "shortcut");
+        let mut entries = vec![app("Mail")];
+        Index::add_files(&mut entries, &learned, false);
+        let mut index = Index { learned, ..Index::with(entries) };
+        index.tune();
+        assert_eq!(first(&index, ""), Some("Mail"));
+        assert_eq!(first(&index, "cargo"), None);
+        assert_eq!(first(&index, "shortcut"), None);
+        Index::add_files(&mut index.entries, &index.learned, true);
+        index.tune();
+        assert_eq!(first(&index, "shortcut"), Some("Cargo.toml"));
+    }
+
+    #[test]
     fn accents() {
         let index = Index::with(["Cafe\u{301} Latte", "Über", "Notes"].map(app).into());
         for query in ["cafe", "café", "cafe\u{301}", "CAFÉ L"] {
@@ -525,7 +766,7 @@ mod tests {
         }
         assert_eq!(first(&index, "uber"), Some("Über"));
         assert_eq!(first(&index, "u\u{308}ber"), Some("Über"));
-        assert_eq!(key("Cafe\u{301}s"), (b"cafes"[..].into(), 1));
+        assert_eq!(key("Cafe\u{301}s"), (b"cafes"[..].into(), 1, 0));
     }
 
     #[test]
@@ -558,12 +799,98 @@ mod tests {
     }
 
     #[test]
+    fn a_capped_alias_is_not_exact_until_a_full_alias_matches() {
+        let prefix = format!("Image {}", "a".repeat(MAX_KEY - "Image ".len()));
+        let longer = format!("{prefix} Studio");
+        let entry = |aliases: &[String]| Entry::new("Digitale Bilder".into(), aliases, Kind::App("/test/Image Capture.app".into()));
+        let mut hits = vec![];
+        let index = Index::with(vec![entry(std::slice::from_ref(&longer))]);
+        index.search(&prefix, &mut hits);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].quality == Match::Prefix);
+        assert_eq!(index.prioritize_exact_nonfiles(&prefix, &mut hits), 0);
+
+        let index = Index::with(vec![entry(&[longer, prefix.clone()])]);
+        index.search(&prefix, &mut hits);
+        assert!(hits[0].quality == Match::Name);
+        assert_eq!(index.prioritize_exact_nonfiles(&prefix, &mut hits), 1);
+    }
+
+    #[test]
     fn incidental_matches_do_not_displace_direct_matches() {
         let mut index = Index::with(["Settings", "Sunset Terrace"].map(app).into());
         for _ in 0..50 {
             index.used(named(&index, "Sunset Terrace"), "s");
         }
         assert_eq!(first(&index, "sett"), Some("Settings"));
+    }
+
+    #[test]
+    fn word_matches_beat_popular_substrings_in_names_and_aliases() {
+        let mut index = Index::with(vec![
+            app("Microsoft Word"),
+            app("1Password"),
+            app("1Password for Safari"),
+            Entry::new("Passwörter".into(), &["Passwords".into()], Kind::App("Passwords.app".into())),
+        ]);
+        for (name, query, count) in [("1Password for Safari", "1p", 1), ("Passwörter", "pass", 9), ("1Password", "1", 25)] {
+            for _ in 0..count {
+                index.used(named(&index, name), query);
+            }
+        }
+        for query in ["wo", "wor", "word", " WORD "] {
+            assert_eq!(first(&index, query), Some("Microsoft Word"), "{query:?}");
+        }
+        assert_eq!(first(&index, ""), Some("1Password"));
+        assert_eq!(first(&index, "1p"), Some("1Password"));
+        assert_eq!(first(&index, "pass"), Some("1Password"));
+        assert_eq!(first(&index, "wörter"), Some("Passwörter"));
+    }
+
+    #[test]
+    fn one_open_does_not_override_an_exact_name_or_localized_alias() {
+        let mut index = Index::with(vec![
+            app("Safari"), app("1Password for Safari"),
+            Entry::new("Notizen".into(), &["Notes".into()], Kind::App("Notes.app".into())),
+            app("Study Notes"),
+        ]);
+        for (query, expected, other) in [("safari", "Safari", "1Password for Safari"), ("notes", "Notizen", "Study Notes")] {
+            index.used(named(&index, other), "");
+            assert_eq!(first(&index, query), Some(expected));
+            index.used(named(&index, other), "");
+            assert_eq!(first(&index, query), Some(other));
+        }
+    }
+
+    #[test]
+    fn complete_words_beat_prefixes_even_when_a_substring_comes_first() {
+        let mut index = Index::with(["Codebase", "Xcode", "Decode - Code Editor"].map(app).into());
+        index.remember_queries(true);
+        index.used(named(&index, "Xcode"), "code");
+        index.used(named(&index, "Codebase"), "codebase");
+        assert_eq!(first(&index, "code"), Some("Decode - Code Editor"));
+        assert_eq!(first(&index, "cod"), Some("Codebase"));
+    }
+
+    #[test]
+    fn word_matches_survive_the_limit_and_use_folded_alias_boundaries() {
+        let mut entries: Vec<_> = (0..=LIMIT).map(|i| {
+            let mut popular = app(&format!("Cafeteria {i}"));
+            popular.usage = 10.0;
+            popular
+        }).collect();
+        entries.push(Entry::new("Kaffee".into(), &["Le Cafe\u{301}–Bar".into()], Kind::App("Coffee.app".into())));
+        let index = Index::with(entries);
+        assert_eq!(first(&index, "CAFE"), Some("Kaffee"));
+        assert_eq!(first(&index, "café"), Some("Kaffee"));
+    }
+
+    #[test]
+    fn single_letter_shortcuts_still_compete_with_initials() {
+        let mut index = index();
+        index.used(named(&index, "Notes"), "s");
+        assert_eq!(first(&index, "s"), Some("Notes"));
+        assert_eq!(first(&index, "sa"), Some("Safari"));
     }
 
     #[test]

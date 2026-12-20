@@ -6,7 +6,7 @@ use crate::index::Setting;
 use crate::{access, clipboard, config, hotkey, learn, update, windows};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, Corner, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, PromptButton, PromptLevel, ScrollHandle, SharedString, Stateful,
+    App, Bounds, ClickEvent, Context, Corner, Div, ElementId, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, ScrollHandle, SharedString, Stateful,
     TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions, anchored, canvas, deferred, div, fill, img, point, px, rgb, size, transparent_black, white,
 };
 use objc2::rc::{Allocated, Retained};
@@ -16,7 +16,7 @@ use objc2_app_kit::{NSApplication, NSEventType, NSWorkspace};
 use objc2_foundation::{NSObject, NSString};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 #[link(name = "ServiceManagement", kind = "framework")]
 unsafe extern "C" {}
@@ -34,6 +34,7 @@ struct State {
     window: Option<WindowHandle<Settings>>,
     native: Option<Native>,
     status: Option<Retained<AnyObject>>,
+    first_tab: Option<Tab>,
 }
 
 thread_local! {
@@ -56,6 +57,11 @@ define_class!(
         #[unsafe(method(clipboard:))]
         fn clipboard(&self, _sender: Option<&AnyObject>) {
             ui::toggle_clipboard();
+        }
+
+        #[unsafe(method(pauseClipboard:))]
+        fn pause_clipboard(&self, _sender: Option<&AnyObject>) {
+            ui::with_app(toggle_recording);
         }
 
         #[unsafe(method(settings:))]
@@ -96,9 +102,6 @@ impl Tab {
     }
 }
 
-static PRIVACY_FIRST: AtomicBool = AtomicBool::new(false);
-static ASK: AtomicBool = AtomicBool::new(false);
-
 pub struct Settings {
     focus: FocusHandle,
     tab: Tab,
@@ -117,7 +120,7 @@ pub struct Settings {
 
 // SMAppService requires a bundle and macOS 13 or later.
 fn login_item() -> Option<Retained<AnyObject>> {
-    if config::test_instance() {
+    if config::test_instance() || config::preview() {
         return None;
     }
     // SAFETY: class and instance property getters returning objects.
@@ -145,9 +148,12 @@ pub fn state(setting: Setting) -> bool {
         Setting::Compact => config.compact,
         Setting::Files => config.files,
         Setting::Clipboard => config.clipboard,
+        Setting::ClipboardSave => config.clipboard_save,
+        Setting::ClipboardPaste => config.clipboard_paste,
         Setting::MenuIcon => config.menu_icon,
         Setting::Commands => config.commands,
         Setting::History => config.history,
+        Setting::RememberQueries => config.remember_queries,
         Setting::Drag => config.drag,
         Setting::Windows => config.windows,
         Setting::Login => LOGIN.load(Ordering::Relaxed) == 2,
@@ -157,51 +163,100 @@ pub fn state(setting: Setting) -> bool {
 // 0 unavailable, 1 disabled, 2 enabled.
 static LOGIN: AtomicU8 = AtomicU8::new(0);
 
-pub fn refresh() {
+pub fn refresh_login() {
     LOGIN.store(login_item().map_or(0, |item| 1 + opens_at_login(&item) as u8), Ordering::Relaxed);
-    access::look_for_keys();
 }
 
 pub fn set(setting: Setting, on: bool, cx: &mut App) {
     match setting {
         Setting::Compact => config::update(|config| config.compact = on),
-        Setting::Files => config::update(|config| config.files = on),
+        Setting::Files => {
+            config::update(|config| config.files = on);
+            if on && !config::preview() {
+                cx.background_executor().spawn(async {
+                    if config::get().files {
+                        crate::files::warm();
+                    }
+                }).detach();
+            }
+        }
         Setting::MenuIcon => config::update(|config| config.menu_icon = on),
         Setting::Commands => config::update(|config| config.commands = on),
         Setting::History => config::update(|config| config.history = on),
+        Setting::RememberQueries => config::update(|config| config.remember_queries = on),
         Setting::Drag => config::update(|config| config.drag = on),
         Setting::Clipboard => {
-            config::update(|config| config.clipboard = on);
+            config::update(|config| {
+                config.clipboard = on;
+                config.clipboard_save = false;
+                config.clipboard_paste = false;
+                config.clipboard_paused = false;
+            });
             if on {
                 clipboard::load();
                 hotkey::listen(hotkey::CLIPBOARD);
-                access::ask_for_keys();
             } else {
                 clipboard::clear();
                 hotkey::clear(hotkey::CLIPBOARD);
             }
+            crate::monitor_clipboard(cx);
         }
+        Setting::ClipboardSave => {
+            config::update(|config| config.clipboard_save = on && config.clipboard);
+            if !on {
+                clipboard::forget_saved();
+            }
+            // Copies made before this setting changed keep their previous scope.
+            clipboard::skip_current();
+        }
+        Setting::ClipboardPaste => config::update(|config| config.clipboard_paste = on && config.clipboard),
         Setting::Windows => {
             config::update(|config| config.windows = on);
             hotkey::windows(on);
-            if on {
-                access::ask_for_keys();
-            }
         }
         Setting::Login => {
             // SAFETY: both take an optional error out-pointer and return a BOOL.
             let _: Option<bool> = login_item().map(|item| unsafe {
                 if on { msg_send![&item, registerAndReturnError: std::ptr::null_mut::<*mut AnyObject>()] } else { msg_send![&item, unregisterAndReturnError: std::ptr::null_mut::<*mut AnyObject>()] }
             });
-            refresh();
+            refresh_login();
         }
     }
+    if setting == Setting::ClipboardPaste && on {
+        cx.spawn(async move |cx| {
+            cx.background_executor().spawn(async { access::look_for_keys() }).await;
+            let _ = cx.update(redraw);
+        }).detach();
+    }
     match setting {
-        Setting::Compact => ui::redraw(cx),
+        Setting::Compact | Setting::ClipboardSave | Setting::ClipboardPaste | Setting::Drag => ui::redraw(cx),
         Setting::MenuIcon | Setting::Login => {}
-        _ => ui::reload(cx),
+        _ => ui::reconfigure(setting, cx),
     }
     changed(cx);
+}
+
+pub fn toggle_recording(cx: &mut App) {
+    if !config::get().clipboard {
+        return;
+    }
+    config::update(|config| config.clipboard_paused = !config.clipboard_paused);
+    clipboard::skip_current();
+    crate::monitor_clipboard(cx);
+    ui::redraw(cx);
+    changed(cx);
+}
+
+pub fn recording_action(paused: bool) -> &'static str {
+    if paused { t("action.resume") } else { t("action.pause") }
+}
+
+pub fn settings_warning() -> &'static str {
+    if config::read_failed() { t("settings.read_failed") } else { t("settings.save_failed") }
+}
+
+pub fn history_warning() -> &'static str {
+    if clipboard::read_failed() { t("settings.clipboard.read_failed") } else { t("settings.history.disk_error") }
 }
 
 pub fn set_theme(theme: u8, cx: &mut App) {
@@ -266,7 +321,7 @@ impl Settings {
         .detach();
         Settings {
             focus,
-            tab: if PRIVACY_FIRST.swap(false, Ordering::Relaxed) { Tab::Privacy } else { Tab::General },
+            tab: STATE.with_borrow_mut(|state| state.first_tab.take()).unwrap_or(Tab::General),
             scroll: ScrollHandle::new(),
             recording: None,
             note: "",
@@ -279,19 +334,6 @@ impl Settings {
             dark: is_dark(window),
             accent: native::accent(),
         }
-    }
-
-    fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let detail = t("permission.disk.prompt.message");
-        let answers = [PromptButton::ok(t("action.open_system_settings")), PromptButton::cancel(t("action.not_now"))];
-        let answer = window.prompt(PromptLevel::Info, t("permission.disk.prompt.title"), Some(detail), &answers, cx);
-        cx.spawn(async move |this, cx| {
-            if answer.await == Ok(0) {
-                access::open_settings(access::FULL_DISK);
-                let _ = this.update(cx, |this, cx| this.show(Tab::Privacy, cx));
-            }
-        })
-        .detach();
     }
 
     fn show(&mut self, tab: Tab, cx: &mut Context<Self>) {
@@ -356,6 +398,7 @@ impl Settings {
         let mode = update::INSTALL.saturating_sub(choice as u8);
         if config::get().updates != mode {
             config::update(|config| config.updates = mode);
+            update::mode_changed();
             if mode >= update::CHECK {
                 self.check(cx);
             }
@@ -393,7 +436,7 @@ impl Settings {
             State::Downloading(version) => named(t("updates.version.downloading"), version),
             State::Ready(version) => named(t("updates.version.ready"), version),
         };
-        let checked = || update::checked().map(|at| named(t("updates.last_checked"), &clipboard::stamp(at)));
+        let checked = || update::checked().map(|at| named(t("updates.last_checked"), &clipboard::DateFormat::new().stamp(at)));
         let again = |from: u8| (config.updates >= from).then(|| SharedString::from(t("updates.retry")));
         let (note, news) = match &state {
             State::Current => (checked(), update::updated().then_some(update::VERSION.to_string())),
@@ -430,8 +473,21 @@ impl Settings {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) {
+        let tab = self.tab;
+        if config::preview() || !matches!(tab, Tab::General | Tab::Clipboard | Tab::Privacy) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async { (refresh(), access::check()) }).await;
+            cx.background_executor().spawn(async move {
+                if tab == Tab::General {
+                    refresh_login();
+                } else {
+                    access::look_for_keys();
+                    if tab == Tab::Privacy && config::get().windows {
+                        access::look_for_windows();
+                    }
+                }
+            }).await;
             let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
@@ -592,27 +648,70 @@ impl Settings {
             }))
     }
 
-    fn search(&mut self, colors: &Palette, cx: &mut Context<Self>) -> Div {
+    fn search(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let forget = self.button("forget", t("settings.search.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
             learn::forget();
-            ui::reload(cx);
+            ui::reconfigure(Setting::History, cx);
+            cx.notify();
         }));
         let commands = format!("{}, {}, {} …", t("command.system.sleep"), t("command.system.restart"), t("command.system.empty_trash"));
-        let results = vec![row(t("settings.search.files"), self.switch("files", Setting::Files, cx)), detailed(t("settings.search.system_commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];
-        let learn = t("settings.search.learn.description");
-        page().child(card(results, colors)).child(card(vec![detailed(t("settings.search.learn.title"), learn, self.switch("history", Setting::History, cx), colors)], colors)).child(forget)
+        let files = self.switch("files", Setting::Files, cx);
+        let files = if config.files {
+            detailed(t("settings.search.files"), t("settings.search.files.description"), files, colors)
+        } else {
+            row(t("settings.search.files"), files)
+        };
+        let results = vec![files, detailed(t("settings.search.system_commands"), commands, self.switch("commands", Setting::Commands, cx), colors)];
+        let detail = if config.history { t("settings.search.learn.description") } else { t("settings.search.learn.paused") };
+        let mut history = vec![detailed(t("settings.search.learn.title"), detail, self.switch("history", Setting::History, cx), colors)];
+        if config.history {
+            history.push(detailed(t("settings.search.queries.title"), t("settings.search.queries.description"), self.switch("remember queries", Setting::RememberQueries, cx), colors));
+        }
+        page().child(card(results, colors)).child(card(history, colors)).child(forget)
+            .when(learn::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(t("settings.history.disk_error"))))
     }
 
     fn clipboard(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let mut rows = vec![detailed(t("settings.clipboard.history.title"), t("settings.clipboard.history.description"), self.switch("clipboard", Setting::Clipboard, cx), colors)];
         if config.clipboard {
             rows.push(row(t("hotkey.title"), self.recorder(hotkey::CLIPBOARD, colors, cx)));
+            let detail = if clipboard::read_failed() {
+                history_warning()
+            } else if config.clipboard_save {
+                t("settings.clipboard.save.description")
+            } else {
+                t("settings.clipboard.memory.description")
+            };
+            rows.push(detailed(t("settings.clipboard.save.title"), detail, self.switch("save clips", Setting::ClipboardSave, cx), colors));
+            let needs_access = config.clipboard_paste && !access::allowed(access::KEYS);
+            let detail = if needs_access { t("settings.clipboard.paste.description") } else { t("settings.clipboard.paste.behavior") };
+            let paste = div().flex().gap(px(10.0)).items_center()
+                .when(needs_access, |row| row.child(self.button("paste access", t("settings.tab.privacy.title"), colors)
+                    .on_click(cx.listener(|this, _, _, cx| this.show(Tab::Privacy, cx)))))
+                .child(self.switch("paste", Setting::ClipboardPaste, cx));
+            rows.push(detailed(t("settings.clipboard.paste.title"), detail, paste, colors));
         }
-        let forget = self.button("forget clips", t("settings.clipboard.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-            clipboard::clear();
-            ui::redraw(cx);
-        }));
-        page().child(self.noted(card(rows, colors), self.about == hotkey::CLIPBOARD, colors)).child(forget)
+        let mut page = page().child(self.noted(card(rows, colors), self.about == hotkey::CLIPBOARD, colors));
+        if config.clipboard || clipboard::disk_error() {
+            let mut actions = div().flex().flex_wrap().gap(px(10.0));
+            if config.clipboard {
+                let pause = self.button("pause", recording_action(config.clipboard_paused), colors)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        toggle_recording(cx);
+                        cx.notify();
+                    }));
+                actions = actions.child(pause);
+            }
+            let forget = self.button("forget clips", t("settings.clipboard.clear_history"), colors).on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                clipboard::clear();
+                later(cx, || ui::clipboard_changed(None));
+                cx.notify();
+            }));
+            page = page.child(actions.child(forget));
+        }
+        page
+            .when(config.clipboard_paused, |page| page.child(div().text_size(px(13.0)).text_color(colors.secondary).child(t("launcher.clipboard.paused"))))
+            .when(clipboard::disk_error() && !(config.clipboard && clipboard::read_failed()), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(history_warning())))
     }
 
     fn windows(&mut self, config: &config::Config, colors: &Palette, cx: &mut Context<Self>) -> Div {
@@ -632,16 +731,26 @@ impl Settings {
 
     fn privacy(&mut self, config: &config::Config, colors: &Palette) -> Div {
         let quiet = |text: &'static str| div().flex_none().text_size(px(12.0)).text_color(colors.secondary).child(text);
-        let on = |on: bool| quiet(if on { t("state.on") } else { t("state.off") });
-        let access = |title: &'static str, id: &'static str, what: u8, why: String| match access::allowed(what) {
-            true => row(title, quiet(t("permission.allowed"))),
-            false => detailed(title, why, self.button(id, t("permission.allow"), colors).on_click(move |_, _, _| access::open_settings(what)), colors),
-        };
-        let (mut allowed, wanted) = (vec![access(t("permission.disk.title"), "ask disk", access::FULL_DISK, format!("{}. {}", t("permission.disk.description"), t("permission.disk.reopen")))], access::wanted());
+        let status = |title: &'static str, detail: &'static str| row(title, quiet(detail)).h(px(32.0));
+        let learning_state = |enabled: bool| if !enabled { t("state.off") } else if config.history { t("state.on") } else { t("state.paused") };
+        let (mut allowed, wanted) = (Vec::new(), access::wanted());
+        if config.files {
+            let disk = self.button("disk settings", t("action.open_system_settings"), colors)
+                .on_click(|_, _, _| access::disk_settings());
+            allowed.push(detailed(t("permission.disk.title"), t("permission.disk.description"), disk, colors));
+        }
         if wanted != 0 {
-            let pasting = config.clipboard.then(|| t("permission.accessibility.paste"));
-            let moving = config.windows.then(|| t("permission.accessibility.windows"));
-            allowed.push(access(t("permission.accessibility.title"), "ask keys", wanted, [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ")));
+            let title = t("permission.accessibility.title");
+            if access::allowed(wanted) {
+                allowed.push(row(title, quiet(t("permission.allowed"))));
+            } else {
+                let pasting = config.clipboard_paste.then(|| t("permission.accessibility.paste"));
+                let moving = config.windows.then(|| t("permission.accessibility.windows"));
+                let detail = [pasting, moving].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                let request = self.button("ask keys", t("permission.allow"), colors)
+                    .on_click(|_, _, _| access::request_accessibility());
+                allowed.push(detailed(title, detail, request, colors));
+            }
         }
         let nothing = t("settings.privacy.sent.no_analytics");
         let mut sent = match update::enabled() {
@@ -658,24 +767,38 @@ impl Settings {
         sent.push(detailed(t("widget.title"), t("widget.privacy"), div(), colors));
         sent.push(detailed(t("settings.privacy.sent.nothing_else"), nothing, div(), colors));
         let folder = self.button("folder", t("action.show_in_finder"), colors).on_click(|_, _, _| {
+            if config::preview() {
+                return;
+            }
             let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
             objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);
         });
+        let storage = if !config.clipboard {
+            t("state.off")
+        } else if config.clipboard_save && !clipboard::read_failed() {
+            t("settings.privacy.clipboard.disk")
+        } else {
+            t("settings.privacy.clipboard.memory")
+        };
+        let recording = if !config.clipboard { t("state.off") } else if config.clipboard_paused { t("state.paused") } else { t("settings.privacy.read.clipboard.description") };
+        let learning = if config.history { t("settings.privacy.search_history.description") } else { t("settings.search.learn.paused") };
         let stored = vec![
-            detailed(t("settings.privacy.search_history.title"), t("settings.privacy.search_history.description"), on(config.history), colors),
-            detailed(t("settings.clipboard.history.title"), t("settings.clipboard.history.description"), on(config.clipboard), colors),
+            detailed(t("settings.privacy.search_history.title"), learning, quiet(learning_state(true)), colors),
+            status(t("settings.search.queries.title"), learning_state(config.remember_queries)),
+            status(t("settings.clipboard.history.title"), storage),
             row(quiet(if config::test_instance() { "~/Library/Application Support/Vela Test" } else { "~/Library/Application Support/Vela" }), folder),
         ];
         let read = vec![
-            row(t("settings.privacy.read.apps.title"), quiet(t("settings.privacy.read.apps.description"))),
-            row(t("settings.privacy.read.files.title"), quiet(t("settings.privacy.read.files.description"))),
-            row(t("settings.privacy.read.clipboard.title"), quiet(t("settings.privacy.read.clipboard.description"))),
-            row(t("windows.title"), quiet(t("settings.privacy.read.windows.description"))),
+            status(t("settings.privacy.read.apps.title"), t("settings.privacy.read.apps.description")),
+            status(t("settings.privacy.read.files.title"), if config.files { t("settings.privacy.read.files.description") } else { t("state.off") }),
+            status(t("settings.privacy.read.clipboard.title"), recording),
+            status(t("windows.title"), if config.windows { t("settings.privacy.read.windows.description") } else { t("state.off") }),
         ];
         page()
-            .child(section(t("settings.privacy.permissions.title"), card(allowed, colors), colors))
+            .children((!allowed.is_empty()).then(|| section(t("settings.privacy.permissions.title"), card(allowed, colors), colors)))
             .child(section(t("settings.privacy.sent.title"), card(sent, colors), colors))
             .child(section(t("settings.privacy.stored.title"), card(stored, colors), colors))
+            .when(learn::disk_error() || clipboard::disk_error(), |page| page.child(div().text_size(px(13.0)).text_color(colors.warning).child(history_warning())))
             .child(section(t("settings.privacy.read.title"), card(read, colors), colors))
     }
 }
@@ -734,7 +857,7 @@ fn small(expanded: bool, colors: &Palette) -> Div {
             .flex()
             .items_center()
             .rounded(px(3.0))
-            .when(at == 0, |result| result.bg(colors.selection))
+            .when(at == 0, |result| result.bg(colors.primary.opacity(0.1)))
             .child(div().size(px(8.0)).flex_none().rounded(px(2.0)).bg(rgb(tint)))
             .child(bar(name, 4.0, colors.primary.opacity(0.5)).ml(px(5.0)))
             .child(div().flex_1())
@@ -752,7 +875,7 @@ impl Render for Settings {
         let page = match self.tab {
             Tab::General => self.general(&config, &colors, cx),
             Tab::Appearance => self.appearance(&config, &colors, cx),
-            Tab::Search => self.search(&colors, cx),
+            Tab::Search => self.search(&config, &colors, cx),
             Tab::Clipboard => self.clipboard(&config, &colors, cx),
             Tab::Windows => self.windows(&config, &colors, cx),
             Tab::Privacy => self.privacy(&config, &colors),
@@ -776,7 +899,10 @@ impl Render for Settings {
         let side = side.child(div().flex_1()).child(div().mb(px(14.0)).ml(px(8.0)).text_size(px(11.0)).text_color(colors.quiet).child(update::LABEL));
 
         let title = div().h(px(TOP)).flex_none().pl(px(MARGIN)).pt(px(12.0)).flex().items_center().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(self.tab.look().0);
-        let scrolling = div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(div().pb(px(MARGIN)).px(px(MARGIN)).child(page));
+        let content = div().pb(px(MARGIN)).px(px(MARGIN))
+            .when(config::save_failed(), |body| body.child(div().mb(px(12.0)).text_size(px(13.0)).text_color(colors.warning).child(settings_warning())))
+            .child(page);
+        let scrolling = div().id("page").size_full().overflow_y_scroll().track_scroll(&self.scroll).child(content);
         let (scroll, thumb) = (self.scroll.clone(), colors.primary.opacity(0.22));
         let bar = canvas(
             |_, _, _| (),
@@ -814,17 +940,19 @@ impl Render for Settings {
     }
 }
 
-pub fn ask(cx: &mut App) {
-    ASK.store(!with_window(cx, Settings::ask), Ordering::Relaxed);
+fn open_tab(tab: Tab, cx: &mut App) {
+    if !with_window(cx, |this, _, cx| this.show(tab, cx)) {
+        STATE.with_borrow_mut(|state| state.first_tab = Some(tab));
+    }
     open(cx);
 }
 
 pub fn open_privacy(cx: &mut App) {
-    PRIVACY_FIRST.store(true, Ordering::Relaxed);
-    if with_window(cx, |this, _, cx| this.show(Tab::Privacy, cx)) {
-        PRIVACY_FIRST.store(false, Ordering::Relaxed);
-    }
-    open(cx);
+    open_tab(Tab::Privacy, cx);
+}
+
+pub fn open_clipboard(cx: &mut App) {
+    open_tab(Tab::Clipboard, cx);
 }
 
 pub fn open(cx: &mut App) {
@@ -854,9 +982,6 @@ pub fn open(cx: &mut App) {
         }
         native.window.center();
         raise();
-        if ASK.swap(false, Ordering::Relaxed) {
-            let _ = window.update(cx, Settings::ask);
-        }
     })
     .detach();
 }
@@ -893,6 +1018,9 @@ pub fn window() -> isize {
 }
 
 pub fn status_item() {
+    if config::preview() {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else { return };
     let target = STATE.with_borrow_mut(|state| state.target.get_or_insert_with(|| unsafe { msg_send![Target::alloc(mtm), init] }).clone());
     let text = NSString::from_str;
@@ -908,12 +1036,13 @@ pub fn status_item() {
         let item: Retained<AnyObject> = msg_send![&bar, statusItemWithLength: -2.0f64];
         let button: Option<Retained<AnyObject>> = msg_send![&item, button];
         if let Some(button) = button {
-            if config::test_instance() {
-                let _: () = msg_send![&button, setTitle: &*text(config::name())];
-            } else if let Some(sail) = art::mark_image(18.0) {
+            let name = text(config::name());
+            let _: () = msg_send![&button, setToolTip: &*name];
+            let _: () = msg_send![&button, setAccessibilityLabel: &*name];
+            if let Some(sail) = art::mark_image(18.0, config::test_instance()) {
                 let _: () = msg_send![&button, setImage: &*sail];
             } else {
-                let _: () = msg_send![&button, setTitle: &*text("V")];
+                let _: () = msg_send![&button, setTitle: &*text(if config::test_instance() { "Ⓥ" } else { "V" })];
             }
         }
         let allocated: Allocated<AnyObject> = msg_send![class!(NSMenu), alloc];
@@ -925,6 +1054,8 @@ pub fn status_item() {
         add(t("action.open"), sel!(launcher:), "", &target);
         if config::get().clipboard {
             add(t("command.clipboard_history"), sel!(clipboard:), "", &target);
+            let action = if config::get().clipboard_paused { t("menu.resume_clipboard") } else { t("menu.pause_clipboard") };
+            add(action, sel!(pauseClipboard:), "", &target);
         }
         add(t("menu.settings"), sel!(settings:), ",", &target);
         let separator: Retained<AnyObject> = msg_send![class!(NSMenuItem), separatorItem];

@@ -1,0 +1,41 @@
+name: macOS checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - 'dot/ci/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Build, test and lint
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install Rust
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy
+      - name: Run tests (default features)
+        run: cargo +1.100.1 test --locked
+      - name: Run tests (all features)
+        run: cargo +1.100.1 test --locked --all-features
+      - name: Run Clippy
+        run: cargo +1.100.1 clippy --locked --all-targets --all-features -- -D warnings
+      - name: Build the launcher
+        run: cargo +1.100.1 build --locked
+      - name: Smoke-test the file search entry point
+        shell: bash
+        run: |
+          export HOME="$(mktemp -d "${RUNNER_TEMP}/vela-search.XXXXXX")"
+          perl -e 'alarm 45; exec @ARGV or die $!' target/debug/vela --files '"vela test pdf archive"' | tee "$RUNNER_TEMP/vela-search.log"
+          grep -q '^first pass' "$RUNNER_TEMP/vela-search.log"

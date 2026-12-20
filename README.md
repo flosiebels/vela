@@ -11,10 +11,10 @@
 | | |
 | --- | --- |
 | Apps | Search by name in any of your system languages, even with typos. Vela closes immediately and brings the selected app to the front, whether it's already running or just starting up. |
-| Recommendations | With “Learn from what I open” enabled, Vela ranks direct matches by how often you select them in the launcher. Apps, commands, settings panes and files follow the same rules. Older choices carry less weight as you make new ones. |
-| Files | Searches everything Spotlight has indexed. |
+| Recommendations | Vela favors whole words, then the beginnings of words. Searching for `word` puts Microsoft Word ahead of 1Password. With “Learn from what I open” enabled, your selections rank similar matches across apps, commands, settings panes and files. Older choices carry less weight as you make new ones. |
+| Files | Searches everything Spotlight has indexed. Type `project folder`, `dossier projet` or `carpeta proyecto` to see matching folders first. While you’re typing `project folde`, matching filenames appear above suggested folders. Keywords in all 13 supported locales work for folders, files, PDFs, documents, images, videos, audio, spreadsheets and presentations. Quote a keyword or use it alone to search for it literally. |
 | Web links | Type `youtube.com` or paste an HTTP or HTTPS link and press Return to open it in your default browser. Vela uses HTTPS when you leave out the scheme. |
-| Clipboard history | Your last 200 copied texts, searchable and pasted straight into the app you are using. |
+| Clipboard history | Search up to 200 copied texts. Pause capture, remove individual entries, and choose whether to save new copies between launches. |
 | Window management | Move the active window to the previous (⌃⌥⇧←) or next (⌃⌥⇧→) display, snap it to half the screen, maximize or center it, or undo the last move. |
 | Hotkeys | Global shortcuts for the launcher, the clipboard and each window action, all configurable. |
 | System | Opens System Settings panes directly; sleep, restart, shut down, empty trash, toggle dark mode. |
@@ -37,9 +37,9 @@ Weather and exchange rates require choosing **Look up** with Return or a click. 
 
 ## Network
 
-For updates, Vela asks GitHub whether there is a newer version of it, when it starts and every 15 minutes, and downloads the one it finds. If GitHub does not answer or the download fails, it tries again, sooner at first and then less often. No telemetry, no crash reports.
+Official builds contact GitHub for updates. By default, Vela checks at launch and every 15 minutes and downloads newer versions. It backs off after failed attempts. GitHub sees your IP address when you connect. Update checks send no search terms, clipboard contents, file names, analytics or crash reports. Opening a web link hands it to your default browser.
 
-How much of that happens on its own is yours to say, in Settings under Updates:
+Choose how updates work in Settings under Updates.
 
 | | |
 | --- | --- |
@@ -48,7 +48,7 @@ How much of that happens on its own is yours to say, in Settings under Updates:
 | Check automatically | Only looks. Return on the row downloads and installs. |
 | Check manually | Checks for updates only when you run "Check for Updates". |
 
-An update is installed only if it is newer and signed by the same developer as the Vela you have. A copy you build yourself has no updater. Weather and currency lookups remain available on request.
+An update is installed only if it is newer and signed by the same developer as the Vela you have. Source builds omit the updater by default. Weather and currency lookups remain available on request.
 
 macOS's own `curl` does the asking and the downloading, so the binary still links no networking code:
 
@@ -56,7 +56,42 @@ macOS's own `curl` does the asking and the downloading, so the binary still link
 nm -u target/release/vela | grep -E '_socket$|_connect$|_getaddrinfo|CFNetwork|NSURLSession'   # prints nothing
 ```
 
-Settings, history and the clipboard are stored as plain text in `~/Library/Application Support/Vela`. A downloaded update waits there too.
+## Permissions
+
+Vela starts without asking for Full Disk Access or Accessibility. File search uses Spotlight. If protected folders are missing from your results, Settings → Privacy links to the Full Disk Access pane in System Settings. Vela uses generic icons for learned files in Desktop, Documents and Downloads to avoid accessing those folders while building the index.
+
+Window controls request Accessibility when you first use them. You can also review access in Settings → Privacy. Clipboard history works without this permission.
+
+## Local data
+
+Vela keeps its settings, learned selections and any saved clipboard history in `~/Library/Application Support/Vela`. These files are plain text. New writes use owner-only permissions. A downloaded update waits in the same folder. Settings → Privacy shows which features are active and opens the folder in Finder. [See an example of the Privacy page in a source build](docs/privacy.png).
+
+If Vela can’t read the settings file, it leaves the file alone and starts with learning, file search, clipboard history, window controls and automatic updates off. Preference changes last until you quit. If saved clipboard history can’t be read, new copies stay in memory. Back up or repair the affected file and restart Vela before clearing history or turning off saving.
+
+### Search history
+
+On a new installation, **Learn from what I open** ranks results using your selections. Vela stores identifiers for apps, commands and settings panes, along with file paths and extensions. **Remember search text** starts off. Existing installations keep their previous search behavior.
+
+In Settings → Search, turn on **Remember search text** to learn shortcuts from your searches and recall up to 30 previous searches with ↑ in the empty launcher. Vela records a search only when you open a result that contributes to ranking. Turning this option off removes both the saved searches and the shortcuts learned from them. Your rankings stay intact.
+
+Turning off learning pauses it and hides earlier choices. Turning off file search hides learned files and their shortcuts. Use **Clear history** in Settings → Search to delete all saved selections and search text.
+
+### Clipboard history
+
+On a new installation, turn on **Clipboard history** in Settings → Clipboard to start recording. Copies stay in memory until Vela quits. **Save between launches** writes only new copies to disk. Turning that option off removes the saved file and keeps the current list in memory. **Paste on Return** is a separate choice and needs Accessibility access. Upgrading preserves the previous behavior for anyone already using saved history.
+
+Press **⌃⌥V** to open [clipboard history](docs/clipboard.png). Search words can appear in any order in the first 2,000 characters of each entry. A preview highlights matching words and shows a color swatch for a hex code like `#278AC5` or `#39C`. Vela never fetches a preview of a copied link.
+
+Vela skips blank text, copies larger than 100,000 UTF-8 bytes and items marked concealed, transient or auto-generated. Some apps leave sensitive text unmarked. Pause before copying anything you want to keep out of history.
+
+| Shortcut in clipboard history | Action |
+| --- | --- |
+| ⌘P | Pause or resume capture. The choice survives a restart. Copies made while paused stay out of history. |
+| ⇧⌘⌫ | Remove the selected entry from Vela, leaving the system clipboard alone. |
+| ⌘C | Copy the entry without pasting. Selected search text takes precedence. |
+| Return | Copy the entry. With **Paste on Return** enabled and Accessibility allowed, also paste it if the previous app is still active and the clipboard is unchanged. |
+
+Turning history off or choosing **Clear clipboard history** clears Vela’s list and its saved file. Neither action clears the macOS clipboard.
 
 ## Build
 
@@ -75,11 +110,25 @@ open /Applications/Vela.app
 
 `./release.sh` publishes the version in `Cargo.toml` as a release: signed with a Developer ID certificate, notarized, and uploaded to GitHub.
 
+### Previewing the interface
+
+The `--shot` command uses `~/Library/Application Support/Vela Preview` for settings and sample history. It only lists system apps and skips Spotlight, live clipboard access and global shortcut registration. It exports sRGB images without the display’s own color profile. Use fictional data in this profile. Anything visible in the window, including your search text, can appear in the image.
+
+To generate sample images and check the history controls in a disposable profile, run this from a logged-in macOS session with a Latin keyboard layout.
+
+```sh
+VELA_KEEP_PREVIEWS=1 cargo test --locked --test preview -- --ignored --nocapture
+```
+
+The test prints the directory containing the PNGs. Omit `VELA_KEEP_PREVIEWS` to discard them after the checks.
+
 ## Translations
 
 Edit English wording in `lang/en.txt`. For example, in `settings.tab.general.title = General`, change only the value after ` = `. All languages use the same stable keys. Missing translations fall back to English.
 
 For new text, add the key to each file in `lang/` and use `t("settings.tab.general.title")` with the appropriate key in Rust. Keep any `{}` placeholders in each translation. Run `cargo test lang::` to check the catalogs.
+
+For file searches, each `files.hint.*` value lists comma-separated keywords. A keyword can contain spaces, as in `hoja de cálculo`. All locales are active together. Case and accents are ignored when matching keywords. Run `cargo test files::` to check them.
 
 ## Credits
 
