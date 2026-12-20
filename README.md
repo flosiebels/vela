@@ -11,7 +11,7 @@
 | | |
 | --- | --- |
 | Apps | Search by name in any of your system languages, even with typos. Vela closes immediately and brings the selected app to the front, whether it's already running or just starting up. |
-| Recommendations | With “Learn from what I open” enabled, Vela ranks direct matches by how often you select them in the launcher. Apps, commands, settings panes and files follow the same rules. Older choices carry less weight as you make new ones. |
+| Recommendations | Vela favors whole words, then the beginnings of words. Searching for `word` puts Microsoft Word ahead of 1Password. With “Learn from what I open” enabled, your selections rank similar matches across apps, commands, settings panes and files. Older choices carry less weight as you make new ones. |
 | Files | Searches everything Spotlight has indexed. Type `project folder`, `dossier projet` or `carpeta proyecto` to see matching folders first. While you’re typing `project folde`, matching filenames appear above suggested folders. Keywords in all 13 supported locales work for folders, files, PDFs, documents, images, videos, audio, spreadsheets and presentations. Quote a keyword or use it alone to search for it literally. |
 | Web links | Type `youtube.com` or paste an HTTP or HTTPS link and press Return to open it in your default browser. Vela uses HTTPS when you leave out the scheme. |
 | Clipboard history | Search up to 200 copied texts. Pause capture, remove individual entries, and choose whether to save new copies between launches. |

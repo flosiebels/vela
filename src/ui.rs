@@ -217,11 +217,11 @@ impl IconSource {
 
 // Return the number of index hits to display above Spotlight.
 fn search_index(index: &Index, text: &str, query: Option<&files::Query>, hits: &mut Vec<Hit>) -> usize {
-    let enough = 24 * index.search(text, hits) as i32;
+    let length = index.search(text, hits);
     if query.is_some_and(files::Query::hinted) {
         return index.prioritize_exact_nonfiles(text, hits);
     }
-    let strong = |hit: &Hit| hit.usage > 0.0 || hit.score >= enough;
+    let strong = |hit: &Hit| hit.above_files(length);
     if let Some(query) = query.filter(|q| q.predicting()) {
         // A shortcut learned for "x folder" also fires for "x folde".
         // Keep real matches ahead of guesses, even without a Spotlight copy.
@@ -1951,6 +1951,23 @@ pub fn theme() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_in_a_long_title_stays_above_spotlight_and_popular_substrings() {
+        use crate::index::Entry;
+
+        let title = format!("{} Art", "A".repeat(60));
+        let mut index = Index::with(vec![Entry::new(title.clone(), &[], Kind::App("/test/Art.app".into()))]);
+        index.opened("/test/Chart.pdf", "chart");
+        let mut hits = vec![];
+        let good = search_index(&index, "art", Some(&files::Query::new("art")), &mut hits);
+        assert_eq!(good, 2);
+        assert_eq!(index.entries[hits[0].entry as usize].name, title);
+        let mut files = vec![Found::sample("Chart.pdf", false, 100.0), Found::sample("Art.pdf", false, 10.0)];
+        deduplicate(&index, &mut hits, good, &mut files);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "Art.pdf");
+    }
 
     #[test]
     fn exact_localized_app_aliases_stay_above_hinted_images() {

@@ -124,7 +124,43 @@ struct Key {
     text: Box<[u8]>,
     mask: u64,
     bounds: u64,
+    separators: u64,
     complete: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Match {
+    Fuzzy,
+    Substring,
+    Prefix,
+    Word,
+    Name,
+}
+
+impl Key {
+    fn literal(&self, needle: &[u8]) -> Match {
+        if self.complete && self.text.as_ref() == needle {
+            return Match::Name;
+        }
+        let mut best = Match::Fuzzy;
+        // An earlier occurrence can be inside a word, as in "Decode - Code Editor".
+        for (start, part) in self.text.windows(needle.len()).enumerate() {
+            if part != needle {
+                continue;
+            }
+            if start != 0 && self.bounds >> start & 1 == 0 {
+                best = best.max(Match::Substring);
+                continue;
+            }
+            let end = start + needle.len();
+            let word_end = if end == self.text.len() { self.complete } else { self.separators >> end & 1 != 0 };
+            if word_end {
+                return Match::Word;
+            }
+            best = Match::Prefix;
+        }
+        best
+    }
 }
 
 pub struct Entry {
@@ -139,7 +175,7 @@ impl Entry {
     pub fn new(name: String, aliases: &[String], kind: Kind) -> Entry {
         let mut keys: Vec<Key> = Vec::new();
         for alias in std::iter::once(&name).chain(aliases) {
-            let (text, bounds) = key(alias);
+            let (text, bounds, separators) = key(alias);
             if text.is_empty() {
                 continue;
             }
@@ -147,9 +183,22 @@ impl Entry {
             let complete = text.len() < MAX_KEY || normalized(alias).as_slice() == text.as_ref();
             if let Some(known) = keys.iter_mut().find(|known| known.text == text) {
                 known.complete |= complete;
+                known.bounds |= bounds;
             } else {
-                keys.push(Key { mask: fuzzy::mask(&text), text, bounds, complete });
+                keys.push(Key { mask: fuzzy::mask(&text), text, bounds, separators, complete });
             }
+        }
+        // A shared first word can be joined in another language, e.g.
+        // "System Settings" and "Systemeinstellungen".
+        for i in 0..keys.len() {
+            let mut starts = 0;
+            for alias in &keys {
+                let end = alias.separators.trailing_zeros() as usize;
+                if end < keys[i].text.len() && keys[i].text.starts_with(&alias.text[..end]) {
+                    starts |= 1 << end;
+                }
+            }
+            keys[i].bounds |= starts & !keys[i].separators;
         }
         Entry { mask: keys.iter().fold(0, |all, key| all | key.mask), keys, name, kind, usage: 0.0 }
     }
@@ -163,25 +212,26 @@ impl Entry {
     }
 
     #[inline]
-    fn score(&self, needle: &[u8], want: u64, typo: bool) -> Option<(i32, bool)> {
+    fn score(&self, needle: &[u8], want: u64, typo: bool) -> Option<(Match, i32)> {
         if want & !self.mask != 0 {
             return None;
         }
         // Any close alias qualifies a typo. All aliases compete for the best score.
-        let (mut eligible, mut direct) = (!typo, false);
+        let mut eligible = !typo;
         let best = self.keys.iter().filter(|key| want & !key.mask == 0).filter_map(|key| {
             if !typo && let [letter] = needle {
                 let (score, boundary) = fuzzy::single(*letter, &key.text, key.bounds)?;
-                direct |= boundary;
-                return Some(score + 8);
+                // One letter is still ambiguous. Let learned shortcuts compete
+                // with initials, but don't reward unrelated uses of an interior letter.
+                return Some((if boundary { Match::Substring } else { Match::Fuzzy }, score + 8));
             }
             let score = fuzzy::score(needle, &key.text, key.bounds)?;
             eligible |= score + key.text.len() as i32 >= 32 * needle.len() as i32 - 15;
-            let whole = key.text.windows(needle.len()).any(|part| part == needle);
-            direct |= whole && !typo;
-            Some(if whole { score + 8 * needle.len() as i32 } else { score })
+            let quality = key.literal(needle);
+            let bonus = if quality == Match::Fuzzy { 0 } else { 8 * needle.len() as i32 };
+            Some((if typo { Match::Fuzzy } else { quality }, score + bonus))
         }).max()?;
-        eligible.then_some((best, direct))
+        eligible.then_some(best)
     }
 }
 
@@ -220,23 +270,27 @@ pub(crate) fn normalized(query: &str) -> Vec<u8> {
     bytes
 }
 
-// Normalized bytes and a bitmask of word starts.
-pub fn key(name: &str) -> (Box<[u8]>, u64) {
-    let (mut key, mut bounds, mut prev) = (Vec::with_capacity(name.len()), 0u64, ' ');
+// Word starts and separators are bit positions in the normalized bytes.
+pub fn key(name: &str) -> (Box<[u8]>, u64, u64) {
+    let (mut key, mut bounds, mut separators, mut prev) = (Vec::with_capacity(name.len()), 0u64, 0u64, ' ');
     for c in name.chars() {
-        if key.len() >= MAX_KEY {
+        let at = key.len();
+        if at >= MAX_KEY {
             break;
         }
-        if c.is_alphanumeric() && !prev.is_alphanumeric() || c.is_uppercase() && prev.is_lowercase() {
-            bounds |= 1 << key.len();
-        }
         fold(c, &mut key);
-        if !('\u{300}'..='\u{36f}').contains(&c) {
-            prev = c;
+        if key.len() == at {
+            continue;
         }
+        if !c.is_alphanumeric() {
+            separators |= 1 << at;
+        } else if !prev.is_alphanumeric() || c.is_uppercase() && (prev.is_lowercase() || prev.is_numeric()) {
+            bounds |= 1 << at;
+        }
+        prev = c;
     }
     key.truncate(MAX_KEY);
-    (key.into(), bounds)
+    (key.into(), bounds, separators)
 }
 
 fn clean(name: &str) -> String {
@@ -333,6 +387,24 @@ pub struct Hit {
     pub entry: u32,
     pub score: i32,
     pub usage: f64,
+    quality: Match,
+}
+
+impl Hit {
+    fn best_first(a: &Self, b: &Self) -> std::cmp::Ordering {
+        // Keep substrings, initials and shortcuts below word starts. At the
+        // top, a full name gets a one-launch lead over another complete word.
+        let tier = |hit: &Hit| hit.quality.clamp(Match::Substring, Match::Word);
+        let preference = |hit: &Hit| hit.usage + f64::from(hit.quality == Match::Name);
+        tier(b).cmp(&tier(a))
+            .then_with(|| preference(b).total_cmp(&preference(a)))
+            .then(b.score.cmp(&a.score))
+            .then(a.entry.cmp(&b.entry))
+    }
+
+    pub fn above_files(&self, length: usize) -> bool {
+        self.quality >= Match::Prefix || self.usage > 0.0 || self.score >= 24 * length as i32
+    }
 }
 
 #[derive(Default)]
@@ -503,12 +575,12 @@ impl Index {
         out.clear();
         let needle = normalized(query);
         if needle.is_empty() {
-            out.extend(self.entries.iter().enumerate().map(|(i, e)| Hit { entry: i as u32, score: 0, usage: e.usage }));
+            out.extend(self.entries.iter().enumerate().map(|(i, e)| Hit { entry: i as u32, score: 0, usage: e.usage, quality: Match::Fuzzy }));
         } else {
             let want = fuzzy::mask(&needle);
             out.extend(self.entries.iter().enumerate().filter_map(|(i, e)| {
-                let (score, direct) = e.score(&needle, want, false)?;
-                Some(Hit { entry: i as u32, score, usage: if direct { e.usage } else { 0.0 } })
+                let (quality, score) = e.score(&needle, want, false)?;
+                Some(Hit { entry: i as u32, score, usage: if quality == Match::Fuzzy { 0.0 } else { e.usage }, quality })
             }));
         }
         if out.is_empty() && (4..=MAX_KEY + 1).contains(&needle.len()) {
@@ -518,8 +590,8 @@ impl Index {
                 (fuzzy::mask(&part), part)
             }).collect();
             for (i, e) in self.entries.iter().enumerate() {
-                if let Some((score, _)) = without.iter().filter_map(|(want, needle)| e.score(needle, *want, true)).max() {
-                    out.push(Hit { entry: i as u32, score: score - 30, usage: 0.0 });
+                if let Some((quality, score)) = without.iter().filter_map(|(want, needle)| e.score(needle, *want, true)).max() {
+                    out.push(Hit { entry: i as u32, score: score - 30, usage: 0.0, quality });
                 }
             }
         }
@@ -532,17 +604,16 @@ impl Index {
                     let total = self.entries[*entry as usize].usage;
                     match out.iter_mut().find(|hit| hit.entry == *entry) {
                         Some(hit) => hit.usage = (hit.usage + usage).min(total),
-                        None => out.push(Hit { entry: *entry, score: 0, usage: usage.min(total) }),
+                        None => out.push(Hit { entry: *entry, score: 0, usage: usage.min(total), quality: Match::Fuzzy }),
                     }
                 }
             }
         }
-        let best_first = |a: &Hit, b: &Hit| b.usage.total_cmp(&a.usage).then(b.score.cmp(&a.score)).then(a.entry.cmp(&b.entry));
         if out.len() > LIMIT {
-            out.select_nth_unstable_by(LIMIT, best_first);
+            out.select_nth_unstable_by(LIMIT, Hit::best_first);
             out.truncate(LIMIT);
         }
-        out.sort_unstable_by(best_first);
+        out.sort_unstable_by(Hit::best_first);
         needle.len().min(MAX_KEY)
     }
 
@@ -695,7 +766,7 @@ mod tests {
         }
         assert_eq!(first(&index, "uber"), Some("Über"));
         assert_eq!(first(&index, "u\u{308}ber"), Some("Über"));
-        assert_eq!(key("Cafe\u{301}s"), (b"cafes"[..].into(), 1));
+        assert_eq!(key("Cafe\u{301}s"), (b"cafes"[..].into(), 1, 0));
     }
 
     #[test]
@@ -736,10 +807,12 @@ mod tests {
         let index = Index::with(vec![entry(std::slice::from_ref(&longer))]);
         index.search(&prefix, &mut hits);
         assert_eq!(hits.len(), 1);
+        assert!(hits[0].quality == Match::Prefix);
         assert_eq!(index.prioritize_exact_nonfiles(&prefix, &mut hits), 0);
 
         let index = Index::with(vec![entry(&[longer, prefix.clone()])]);
         index.search(&prefix, &mut hits);
+        assert!(hits[0].quality == Match::Name);
         assert_eq!(index.prioritize_exact_nonfiles(&prefix, &mut hits), 1);
     }
 
@@ -750,6 +823,74 @@ mod tests {
             index.used(named(&index, "Sunset Terrace"), "s");
         }
         assert_eq!(first(&index, "sett"), Some("Settings"));
+    }
+
+    #[test]
+    fn word_matches_beat_popular_substrings_in_names_and_aliases() {
+        let mut index = Index::with(vec![
+            app("Microsoft Word"),
+            app("1Password"),
+            app("1Password for Safari"),
+            Entry::new("Passwörter".into(), &["Passwords".into()], Kind::App("Passwords.app".into())),
+        ]);
+        for (name, query, count) in [("1Password for Safari", "1p", 1), ("Passwörter", "pass", 9), ("1Password", "1", 25)] {
+            for _ in 0..count {
+                index.used(named(&index, name), query);
+            }
+        }
+        for query in ["wo", "wor", "word", " WORD "] {
+            assert_eq!(first(&index, query), Some("Microsoft Word"), "{query:?}");
+        }
+        assert_eq!(first(&index, ""), Some("1Password"));
+        assert_eq!(first(&index, "1p"), Some("1Password"));
+        assert_eq!(first(&index, "pass"), Some("1Password"));
+        assert_eq!(first(&index, "wörter"), Some("Passwörter"));
+    }
+
+    #[test]
+    fn one_open_does_not_override_an_exact_name_or_localized_alias() {
+        let mut index = Index::with(vec![
+            app("Safari"), app("1Password for Safari"),
+            Entry::new("Notizen".into(), &["Notes".into()], Kind::App("Notes.app".into())),
+            app("Study Notes"),
+        ]);
+        for (query, expected, other) in [("safari", "Safari", "1Password for Safari"), ("notes", "Notizen", "Study Notes")] {
+            index.used(named(&index, other), "");
+            assert_eq!(first(&index, query), Some(expected));
+            index.used(named(&index, other), "");
+            assert_eq!(first(&index, query), Some(other));
+        }
+    }
+
+    #[test]
+    fn complete_words_beat_prefixes_even_when_a_substring_comes_first() {
+        let mut index = Index::with(["Codebase", "Xcode", "Decode - Code Editor"].map(app).into());
+        index.remember_queries(true);
+        index.used(named(&index, "Xcode"), "code");
+        index.used(named(&index, "Codebase"), "codebase");
+        assert_eq!(first(&index, "code"), Some("Decode - Code Editor"));
+        assert_eq!(first(&index, "cod"), Some("Codebase"));
+    }
+
+    #[test]
+    fn word_matches_survive_the_limit_and_use_folded_alias_boundaries() {
+        let mut entries: Vec<_> = (0..=LIMIT).map(|i| {
+            let mut popular = app(&format!("Cafeteria {i}"));
+            popular.usage = 10.0;
+            popular
+        }).collect();
+        entries.push(Entry::new("Kaffee".into(), &["Le Cafe\u{301}–Bar".into()], Kind::App("Coffee.app".into())));
+        let index = Index::with(entries);
+        assert_eq!(first(&index, "CAFE"), Some("Kaffee"));
+        assert_eq!(first(&index, "café"), Some("Kaffee"));
+    }
+
+    #[test]
+    fn single_letter_shortcuts_still_compete_with_initials() {
+        let mut index = index();
+        index.used(named(&index, "Notes"), "s");
+        assert_eq!(first(&index, "s"), Some("Notes"));
+        assert_eq!(first(&index, "sa"), Some("Safari"));
     }
 
     #[test]

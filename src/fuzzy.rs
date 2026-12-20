@@ -94,7 +94,7 @@ mod tests {
     use super::*;
 
     fn s(needle: &str, hay: &str) -> Option<i32> {
-        let (key, bounds) = crate::index::key(hay);
+        let (key, bounds, _) = crate::index::key(hay);
         score(needle.as_bytes(), &key, bounds)
     }
 
