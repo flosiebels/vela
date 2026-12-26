@@ -16,12 +16,12 @@ use gpui::{
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPopUpMenuWindowLevel, NSScreen, NSWindowAnimationBehavior, NSWindowOcclusionState, NSWindowStyleMask, NSWorkspace};
-use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSPopUpMenuWindowLevel, NSScreen, NSWindowAnimationBehavior, NSWindowStyleMask, NSWorkspace};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -41,6 +41,9 @@ const TOOLS_W: f32 = 88.0;
 const TEXT_SIZE: f32 = 17.0; // System font layout slows down at 18 pt.
 const CARET_H: f32 = 22.0;
 const BLINK: Duration = Duration::from_millis(530);
+const LINGER: Duration = Duration::from_millis(800); // How long the scroll bar stays, and
+const FADE: Duration = Duration::from_millis(250); // how long it takes to go.
+const LOOK: Duration = Duration::from_millis(80); // Between two searches with Spotlight.
 const ROOM: f32 = 4.0;
 const RADIUS: f32 = 15.0;
 const LIFT: f32 = 4.0;
@@ -132,6 +135,7 @@ pub struct Launcher {
     focus: FocusHandle,
     index: Index,
     reindex: Option<gpui::Task<()>>,
+    finding: Option<gpui::Task<()>>,
     mode: Mode,
     query: String,
     cursor: usize,
@@ -141,6 +145,7 @@ pub struct Launcher {
     field: Bounds<Pixels>,
     caret: Bounds<Pixels>,
     caret_visible: bool,
+    edited: Instant,
     blink: Option<gpui::Task<()>>,
     shift: f32,
     dragging: bool,
@@ -155,6 +160,10 @@ pub struct Launcher {
     files: Vec<Found>,
     asked: u64,
     pending: bool,
+    wanted: Option<files::Query>,
+    looked: Option<Instant>,
+    waiting: Option<gpui::Task<()>>,
+    looking: Option<gpui::Task<()>>,
     clips: Vec<usize>,
     paste_target: Option<i32>,
     sel: usize,
@@ -165,6 +174,7 @@ pub struct Launcher {
     bar: f32,
     scrolled: Option<Instant>,
     ticked: Option<Instant>,
+    lingering: Option<gpui::Task<()>>,
     hover: Option<Option<usize>>,
     icons: Vec<Option<Sprite>>,
     stale: Vec<Sprite>,
@@ -178,6 +188,7 @@ pub struct Launcher {
     dark: bool,
     accent: Hsla,
     solid: bool,
+    scale: f32,
 }
 
 #[derive(Clone)]
@@ -263,8 +274,16 @@ fn brief(folder: &str) -> String {
 
 const LONGEST: usize = 1000;
 
-fn typed(text: &str) -> String {
-    text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()).collect()
+// Look no further than `room` bytes: someone may paste a whole book.
+fn typed(text: &str, room: usize) -> String {
+    let mut line = String::new();
+    for c in text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|c| !c.is_control()) {
+        if line.len() + c.len_utf8() > room {
+            break;
+        }
+        line.push(c);
+    }
+    line
 }
 
 fn web_link(query: &str) -> Option<url::Url> {
@@ -313,7 +332,7 @@ impl Launcher {
     fn new(index: Index, window: &mut Window, cx: &mut Context<Self>) -> Launcher {
         let focus = cx.focus_handle();
         window.focus(&focus);
-        cx.observe_window_appearance(window, |this, window, cx| {
+        cx.observe_window_appearance(window, |this, window, _| {
             for (icon, entry) in this.icons.iter_mut().zip(&this.index.entries) {
                 if matches!(entry.kind, Kind::Command(_)) {
                     this.stale.extend(icon.take());
@@ -321,11 +340,21 @@ impl Launcher {
             }
             this.stale.extend(this.art.drain().filter_map(|(_, image)| image));
             (this.dark, this.accent) = (is_dark(window), native::accent());
-            cx.notify();
-            later(cx, settle);
+            redraw();
+        })
+        .detach();
+        // GPUI redraws what it changes itself, such as a button under the pointer.
+        cx.observe_self(|_, _| redraw()).detach();
+        cx.observe_window_bounds(window, |this, window, _| {
+            if this.scale != window.scale_factor() {
+                this.scale = window.scale_factor();
+                redraw();
+            }
         })
         .detach();
         cx.observe_window_activation(window, |_, window, cx| {
+            // GPUI lays out the window again after this. Do it now rather than for the first key.
+            redraw();
             if !window.is_window_active() {
                 // A second hotkey press may have reopened the panel before this runs.
                 later(cx, || {
@@ -349,6 +378,7 @@ impl Launcher {
             rendering: None,
             index: Index::default(),
             reindex: None,
+            finding: None,
             mode: Mode::Search,
             query: String::new(),
             cursor: 0,
@@ -358,6 +388,7 @@ impl Launcher {
             field: Bounds::default(),
             caret: Bounds::default(),
             caret_visible: true,
+            edited: Instant::now(),
             blink: None,
             shift: 0.0,
             dragging: false,
@@ -372,6 +403,10 @@ impl Launcher {
             files: Vec::new(),
             asked: 0,
             pending: false,
+            wanted: None,
+            looked: None,
+            waiting: None,
+            looking: None,
             clips: Vec::new(),
             paste_target: None,
             sel: 0,
@@ -382,10 +417,12 @@ impl Launcher {
             bar: 0.0,
             scrolled: None,
             ticked: None,
+            lingering: None,
             hover: None,
             dark: is_dark(window),
             accent: native::accent(),
             solid: NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency(),
+            scale: window.scale_factor(),
         };
         launcher.load(index, cx);
         launcher
@@ -401,6 +438,54 @@ impl Launcher {
         self.index = index;
         self.render_icons(cx);
         self.refresh(cx);
+        self.find_files(cx);
+    }
+
+    // Read the index again if apps came or went, or if the language is another. The panel never waits for this.
+    fn check_index(&mut self, cx: &mut Context<Self>) {
+        let check = self.index.check_for_changes();
+        self.reindex = Some(cx.spawn(async move |this, cx| {
+            let fresh = cx.background_executor().spawn(async move { check() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.reindex = None;
+                if let Some(index) = fresh && !this.navigating() {
+                    this.load(index, cx);
+                }
+            });
+        }));
+    }
+
+    // Add the files Vela learned about, once it knows that they still exist.
+    fn find_files(&mut self, cx: &mut Context<Self>) {
+        let find = self.index.learned_files();
+        self.finding = Some(cx.spawn(async move |this, cx| {
+            let files = cx.background_executor().spawn(async move { find() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.navigating() {
+                    // Try again the next time the panel opens.
+                    this.finding = None;
+                } else if !files.is_empty() {
+                    this.change_index(|index| index.add(files), cx);
+                    this.refresh(cx);
+                }
+            });
+        }));
+    }
+
+    // Don't move the selection while someone goes through the results.
+    fn navigating(&self) -> bool {
+        self.sel != self.home() || self.held.is_some()
+    }
+
+    // Entries can come and go. Match icons by stable ID instead of reusing
+    // their old positions or rasterizing them again.
+    fn change_index(&mut self, change: impl FnOnce(&mut Index), cx: &mut Context<Self>) {
+        let mut cached: HashMap<_, _> = self.index.entries.iter().zip(self.icons.drain(..))
+            .filter_map(|(entry, icon)| Some((entry.id().to_owned(), icon?))).collect();
+        change(&mut self.index);
+        self.icons.extend(self.index.entries.iter().map(|entry| cached.remove(entry.id())));
+        self.stale.extend(cached.into_values());
+        self.render_icons(cx);
     }
 
     fn reconfigure(&mut self, setting: Setting, cx: &mut Context<Self>) {
@@ -411,14 +496,10 @@ impl Launcher {
             self.index.remember_queries(remember);
             return self.refresh(cx);
         }
-        // A preference can insert or remove entries. Match icons by stable ID
-        // instead of reusing their old positions or rasterizing them again.
-        let mut cached: HashMap<_, _> = self.index.entries.iter().zip(self.icons.drain(..))
-            .filter_map(|(entry, icon)| Some((entry.id().to_owned(), icon?))).collect();
-        self.index.reconfigure(setting);
-        self.icons.extend(self.index.entries.iter().map(|entry| cached.remove(entry.id())));
-        self.stale.extend(cached.into_values());
-        self.render_icons(cx);
+        self.change_index(|index| index.reconfigure(setting), cx);
+        if matches!(setting, Setting::History | Setting::Files) {
+            self.find_files(cx);
+        }
         if self.mode == Mode::Clipboard && !config::get().clipboard {
             self.reset(cx);
         } else {
@@ -452,18 +533,17 @@ impl Launcher {
                         objc2::rc::autoreleasepool(|_| Some((i, source.render()?)))
                     }).collect()
                 }).await;
-                if this.update(cx, |this, cx| {
+                if this.update(cx, |this, _| {
                     // A batch outside the visible range needs no redraw.
                     let first = (this.offset / ROW_H) as usize;
-                    let redraw = this.mode == Mode::Search && this.expanded() && (first..first + ROWS + 1).any(|row| {
+                    let shown = this.mode == Mode::Search && this.expanded() && (first..first + ROWS + 1).any(|row| {
                         matches!(this.row(row), Some(Row::Entry(i)) if this.icons[i].is_none() && ready.iter().any(|(at, _)| *at == i))
                     });
                     for (i, icon) in ready {
                         this.icons[i].get_or_insert(icon);
                     }
-                    if redraw {
-                        cx.notify();
-                        later(cx, settle);
+                    if shown {
+                        redraw();
                     }
                 }).is_err() {
                     break;
@@ -526,7 +606,7 @@ impl Launcher {
     }
 
     // Preserve selection and scroll position when an update row appears or disappears.
-    fn news(&mut self, cx: &mut Context<Self>) {
+    fn news(&mut self) {
         let before = self.notices();
         (self.update, self.arrived) = (self.known(), self.renewed());
         let after = self.notices();
@@ -538,14 +618,14 @@ impl Launcher {
                 (self.target, self.offset) = ((self.target + moved).clamp(0.0, self.limit()), (self.offset + moved).max(0.0));
             }
         }
-        cx.notify();
+        redraw();
     }
 
     fn upgrade(&mut self, cx: &mut Context<Self>) {
         match update::state() {
             State::Ready(_) => install(cx),
             State::Found(_) if update::claim() => {
-                self.news(cx);
+                self.news();
                 updating(cx, &[update::download], true);
             }
             _ => {}
@@ -556,24 +636,36 @@ impl Launcher {
         self.rows().saturating_sub(ROWS) as f32 * ROW_H
     }
 
-    fn step(&mut self, dt: f32) -> bool {
+    // Move the list and its scroll bar on by one frame. Return how long nothing changes after that, if anything still will.
+    fn step(&mut self, dt: f32) -> Option<Duration> {
         let gap = self.target - self.offset;
         self.offset = if self.reduce_motion || gap.abs() < 0.3 { self.target } else { self.offset + gap * (1.0 - (-dt / 0.055).exp()) };
-        let resting = self.offset == self.target && self.scrolled.is_none_or(|at| at.elapsed().as_secs_f32() > 0.8);
-        self.bar = if resting { (self.bar - dt / 0.25).max(0.0) } else { 1.0 };
-        resting && self.bar == 0.0
+        let idle = self.scrolled.map_or(LINGER + FADE, |at| at.elapsed());
+        if self.offset != self.target {
+            self.bar = 1.0;
+            return Some(Duration::ZERO);
+        }
+        self.bar = 1.0 - (idle.saturating_sub(LINGER).as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+        (self.bar > 0.0).then(|| LINGER.saturating_sub(idle))
     }
 
-    fn glide(&mut self, window: &mut Window) {
-        if let Some(last) = self.ticked {
-            let done = self.step(last.elapsed().as_secs_f32().min(0.05));
-            self.ticked = (!done).then(Instant::now);
-        }
+    fn glide(&mut self, cx: &mut Context<Self>) {
+        let rest = self.ticked.and_then(|last| self.step(last.elapsed().as_secs_f32().min(0.05)));
+        self.ticked = rest.map(|_| Instant::now());
         if self.motion.as_ref().is_some_and(|motion| motion.started.elapsed() >= SelectionMotion::DURATION) {
             self.motion = None;
         }
-        if self.ticked.is_some() || self.motion.is_some() {
-            window.request_animation_frame();
+        if self.motion.is_some() || rest == Some(Duration::ZERO) {
+            redraw();
+        } else if let Some(rest) = rest && self.lingering.is_none() {
+            // Sleep until the scroll bar starts to fade. Scrolling on needs no new timer.
+            self.lingering = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(rest).await;
+                let _ = this.update(cx, |this, _| {
+                    this.lingering = None;
+                    redraw();
+                });
+            }));
         }
     }
 
@@ -581,10 +673,31 @@ impl Launcher {
         self.art.entry(name).or_insert_with(make).clone()
     }
 
+    // An icon takes a few milliseconds, and new results can bring eight. Show the row without one until then.
+    fn kind_icon(&mut self, file: usize, cx: &mut Context<Self>) -> Option<Sprite> {
+        let kind = &self.files[file].kind;
+        if let Some(icon) = self.kinds.get(kind) {
+            return icon.clone();
+        }
+        let kind = kind.clone();
+        self.kinds.insert(kind.clone(), None);
+        cx.spawn(async move |this, cx| {
+            let drawing = cx.background_executor().spawn(async move { (objc2::rc::autoreleasepool(|_| art::type_icon(&kind, ICON as f64)), kind) });
+            let (icon, kind) = drawing.await;
+            let _ = this.update(cx, |this, _| {
+                this.kinds.insert(kind, icon);
+                redraw();
+            });
+        })
+        .detach();
+        None
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.clip_lines.clear();
         self.asked += 1;
-        files::ASKED.store(self.asked, Ordering::Relaxed);
+        files::supersede(self.asked);
+        (self.wanted, self.looking) = (None, None);
         (self.update, self.arrived) = (self.known(), self.renewed());
         match self.mode {
             Mode::Search => {
@@ -611,7 +724,7 @@ impl Launcher {
         }
         self.motion = None;
         (self.sel, self.offset, self.target, self.bar, self.scrolled, self.ticked) = (self.home(), 0.0, 0.0, 0.0, None, None);
-        cx.notify();
+        redraw();
     }
 
     fn recall(&mut self, cx: &mut Context<Self>) -> bool {
@@ -629,31 +742,47 @@ impl Launcher {
         back > 1 || !self.query.is_empty()
     }
 
+    // Ask at once after a pause. While keys keep coming, only the newest text is worth a search now and then.
     fn look(&mut self, query: files::Query, cx: &mut Context<Self>) {
+        self.wanted = Some(query);
+        let wait = self.looked.map_or(Duration::ZERO, |at| LOOK.saturating_sub(at.elapsed()));
+        if wait.is_zero() {
+            self.search_files(cx);
+        } else if self.waiting.is_none() {
+            self.waiting = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.waiting = None;
+                    this.search_files(cx);
+                });
+            }));
+        }
+    }
+
+    fn search_files(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.wanted.take() else { return };
+        self.looked = Some(Instant::now());
         let (asked, query, taste) = (self.asked, std::sync::Arc::new(query), self.index.taste.clone());
-        cx.spawn(async move |this, cx| {
+        self.looking = Some(cx.spawn(async move |this, cx| {
             let threads = cx.background_executor().clone();
             let ask = |pass| files::ask(query.clone(), pass, taste.clone(), asked);
             let (first, quick) = (ask(Pass::First), ask(Pass::Quick));
             let (found, _) = first.await;
-            if !this.update(cx, |this, cx| this.found(asked, found, 0, cx)).unwrap_or(false) {
+            if !this.update(cx, |this, _| this.found(asked, found, 0)).unwrap_or(false) {
                 return;
             }
             let (found, more) = quick.await;
-            if !this.update(cx, |this, cx| this.found(asked, found, 1, cx)).unwrap_or(false) {
-                return;
-            }
-            threads.timer(Duration::from_millis(60)).await;
+            let Ok(Some(any)) = this.update(cx, |this, _| this.found(asked, found, 1).then_some(!this.files.is_empty())) else { return };
+            threads.timer(query.patience(any)).await;
             if this.update(cx, |this, _| this.asked != asked).unwrap_or(true) {
                 return;
             }
             let (found, _) = ask(if more { Pass::Recent } else { Pass::Full }).await;
-            let _ = this.update(cx, |this, cx| this.found(asked, found, 2, cx));
-        })
-        .detach();
+            let _ = this.update(cx, |this, _| this.found(asked, found, 2));
+        }));
     }
 
-    fn found(&mut self, asked: u64, found: Vec<Found>, round: u8, cx: &mut Context<Self>) -> bool {
+    fn found(&mut self, asked: u64, found: Vec<Found>, round: u8) -> bool {
         if self.asked != asked {
             return false;
         }
@@ -683,8 +812,7 @@ impl Launcher {
             self.motion = None;
             self.follow();
         }
-        cx.notify();
-        later(cx, settle);
+        redraw();
         true
     }
 
@@ -710,25 +838,31 @@ impl Launcher {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
-    // Replacing the task cancels the previous timer. Give each edit a full
-    // visible interval and leave no timer running while hidden or selecting.
+    // Give each edit a full visible interval and leave no timer running while
+    // hidden or selecting. One timer serves all edits, however fast they come.
     fn restart_caret(&mut self, cx: &mut Context<Self>) {
-        self.caret_visible = true;
-        self.blink = None;
+        (self.caret_visible, self.edited) = (true, Instant::now());
         if self.reduce_motion || !self.selection().is_empty() || self.marked.is_some() || !visible() {
-            return;
-        }
-        self.blink = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(BLINK).await;
-                if this.update(cx, |this, cx| {
-                    this.caret_visible = !this.caret_visible;
-                    cx.notify();
-                }).is_err() {
-                    break;
+            self.blink = None;
+        } else if self.blink.is_none() {
+            self.blink = Some(cx.spawn(async move |this, cx| {
+                let mut wait = BLINK;
+                loop {
+                    cx.background_executor().timer(wait).await;
+                    let next = this.update(cx, |this, _| {
+                        let rest = BLINK.saturating_sub(this.edited.elapsed());
+                        if !rest.is_zero() {
+                            return rest;
+                        }
+                        this.caret_visible = !this.caret_visible;
+                        redraw();
+                        BLINK
+                    });
+                    let Ok(next) = next else { break };
+                    wait = next;
                 }
-            }
-        }));
+            }));
+        }
     }
 
     fn point(&mut self, to: usize, select: bool, cx: &mut Context<Self>) {
@@ -737,12 +871,15 @@ impl Launcher {
             self.anchor = to;
         }
         self.restart_caret(cx);
-        cx.notify();
+        redraw();
+    }
+
+    fn room(&self, range: &Range<usize>) -> usize {
+        LONGEST.saturating_sub(self.query.len() - range.len())
     }
 
     fn put(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let (mut text, room) = (typed(text), LONGEST.saturating_sub(self.query.len() - range.len()));
-        text.truncate(text.floor_char_boundary(room));
+        let text = typed(text, self.room(&range));
         self.query.replace_range(range.clone(), &text);
         (self.cursor, self.anchor, self.marked) = (range.start + text.len(), range.start + text.len(), None);
         self.restart_caret(cx);
@@ -775,18 +912,25 @@ impl Launcher {
         }
     }
 
-    fn move_selection(&mut self, by: isize, cx: &mut Context<Self>) {
+    fn move_selection(&mut self, by: isize) {
         self.select(self.sel.saturating_add_signed(by).min(self.rows().saturating_sub(1)));
         self.follow();
-        cx.notify();
+        redraw();
     }
 
     fn follow(&mut self) {
         let (top, before) = (self.sel as f32 * ROW_H, self.target);
         self.target = self.target.clamp(top + ROW_H - LIST_H, top).clamp(0.0, self.limit());
         if self.target != before {
-            self.scrolled = Some(Instant::now());
-            self.ticked.get_or_insert_with(Instant::now);
+            self.scroll(before);
+        }
+    }
+
+    // A list at rest draws no frames. Count time from now, or it would jump as if it had missed them.
+    fn scroll(&mut self, before: f32) {
+        self.scrolled = Some(Instant::now());
+        if self.ticked.is_none() || self.offset == before {
+            self.ticked = self.scrolled;
         }
     }
 
@@ -795,22 +939,13 @@ impl Launcher {
         let solid = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceTransparency();
         if self.solid != solid {
             self.solid = solid;
-            cx.notify();
+            redraw();
         }
-        // Never wait on filesystem metadata or an index rebuild to present the panel.
         if self.mode == Mode::Search && self.reindex.is_none() {
-            let check = self.index.check_for_changes();
-            self.reindex = Some(cx.spawn(async move |this, cx| {
-                let fresh = cx.background_executor().spawn(async move { check() }).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.reindex = None;
-                    // Don't move the user's selection while they are navigating results.
-                    if let Some(index) = fresh && this.sel == this.home() && this.held.is_none() {
-                        this.load(index, cx);
-                        later(cx, flush);
-                    }
-                });
-            }));
+            self.check_index(cx);
+        }
+        if self.finding.is_none() {
+            self.find_files(cx);
         }
         if self.update != self.known() || self.arrived != self.renewed() {
             self.refresh(cx);
@@ -829,12 +964,17 @@ impl Launcher {
         // A pending snapshot predates any usage learned by this activation.
         self.reindex = None;
         let real = !config::preview() && !native::UNSEEN.load(Ordering::Relaxed);
-        let open = |path: &str| _ = real && NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(path)));
+        let open = |address: String, cx: &App| later(cx, move || {
+            hide();
+            if real {
+                native::open(address);
+            }
+        });
         match self.row(self.sel) {
             Some(Row::Update) if real => return self.upgrade(cx),
             Some(Row::Updated) if real => update::open_notes(update::VERSION),
-            Some(Row::Link(url)) if real => cx.open_url(&url),
-            Some(Row::Update | Row::Updated | Row::Link(_)) => {}
+            Some(Row::Link(url)) => return open(url.into(), cx),
+            Some(Row::Update | Row::Updated) => {}
             Some(Row::Calc(result)) if real => _ = clipboard::copy(&result),
             Some(Row::Clip(at)) if real => {
                 let Some(count) = clipboard::copy_entry(at) else { return };
@@ -854,11 +994,11 @@ impl Launcher {
             Some(Row::Calc(_) | Row::Clip(_)) => {}
             Some(Row::File(at)) => {
                 let path = self.files[at].path.clone();
-                open(&path);
                 if real && self.index.opened(&path, &self.query) {
                     self.icons.push(None);
                     self.render_icons(cx);
                 }
+                return open(path, cx);
             }
             Some(Row::Entry(i)) => {
                 if real {
@@ -873,19 +1013,16 @@ impl Launcher {
                         });
                     }
                     Kind::App(_) => {}
-                    Kind::File(path) => open(path),
-                    Kind::Pane { id, .. } => {
-                        let page = NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:{id}")));
-                        page.filter(|_| real).map(|page| NSWorkspace::sharedWorkspace().openURL(&page));
-                    }
+                    Kind::File(path) => return open(path.clone(), cx),
+                    Kind::Pane { id, .. } => return open(format!("x-apple.systempreferences:{id}"), cx),
                     Kind::Command(command) => match &command.action {
                         Action::Toggle(setting) => {
                             settings::set(*setting, !settings::state(*setting), cx);
-                            return cx.notify();
+                            return redraw();
                         }
                         Action::Theme(theme) => {
                             settings::set_theme(*theme, cx);
-                            return cx.notify();
+                            return redraw();
                         }
                         Action::Shell(argv) if real => drop(std::process::Command::new(argv[0]).args(&argv[1..]).spawn()),
                         Action::Settings => settings::open(cx),
@@ -894,7 +1031,7 @@ impl Launcher {
                         Action::Center => return center(cx),
                         Action::Update if real => {
                             update::begin();
-                            self.news(cx);
+                            self.news();
                             return updating(cx, &[update::look, update::follow], false);
                         }
                         Action::Window(at) if real => {
@@ -926,9 +1063,11 @@ impl Launcher {
         if config::preview() {
             return;
         }
-        let Some(path) = self.path(self.sel) else { return };
-        NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[NSURL::fileURLWithPath(&NSString::from_str(path))]));
-        later(cx, hide);
+        let Some(path) = self.path(self.sel).map(str::to_owned) else { return };
+        later(cx, move || {
+            hide();
+            native::reveal(path);
+        });
     }
 
     fn paste_destination(&self) -> Option<i32> {
@@ -974,7 +1113,7 @@ impl Launcher {
             (true, "p") if self.mode == Mode::Clipboard && !held.shift && !held.alt && !held.control => {
                 if !event.is_held {
                     settings::toggle_recording(cx);
-                    cx.notify();
+                    redraw();
                 }
             }
             (true, "backspace") if self.mode == Mode::Clipboard && held.shift && !held.alt && !held.control => {
@@ -996,9 +1135,10 @@ impl Launcher {
             }
             (true, "v") if config::preview() => {}
             (true, "v") => {
-                let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
-                self.put(selected, &text, cx);
+                self.put(selected, &clipboard::paste().unwrap_or_default(), cx);
             }
+            // Holding Return down must not open something again and again.
+            (_, "enter") if event.is_held => {}
             (true, "enter") => self.reveal(cx),
             (true, ",") => self.open_settings(cx),
             (true, "w") | (false, "escape") => later(cx, hide),
@@ -1006,13 +1146,13 @@ impl Launcher {
             (true, "left") | (false, "home") => self.point(0, select, cx),
             (true, "right") | (false, "end") => self.point(end, select, cx),
             (true, _) => return,
-            (false, "down") => self.move_selection(1, cx),
+            (false, "down") => self.move_selection(1),
             (false, "up") if self.recall(cx) => {}
-            (false, "up") => self.move_selection(-1, cx),
-            (false, "tab") => self.move_selection(if held.shift { -1 } else { 1 }, cx),
-            (false, "n" | "p") if held.control => self.move_selection(if key == "n" { 1 } else { -1 }, cx),
-            (false, "pagedown") => self.move_selection(page, cx),
-            (false, "pageup") => self.move_selection(-page, cx),
+            (false, "up") => self.move_selection(-1),
+            (false, "tab") => self.move_selection(if held.shift { -1 } else { 1 }),
+            (false, "n" | "p") if held.control => self.move_selection(if key == "n" { 1 } else { -1 }),
+            (false, "pagedown") => self.move_selection(page),
+            (false, "pageup") => self.move_selection(-page),
             (false, "left") if held.alt => self.point(self.word_before(self.cursor), select, cx),
             (false, "right") if held.alt => self.point(self.word_after(self.cursor), select, cx),
             (false, "left") => self.point(if select || selected.is_empty() { self.before(self.cursor) } else { selected.start }, select, cx),
@@ -1026,8 +1166,7 @@ impl Launcher {
             _ => return,
         }
         cx.stop_propagation();
-        // Flush now to avoid an extra frame of input latency.
-        later(cx, flush);
+        redraw();
     }
 
     fn row_at(&self, position: Point<Pixels>) -> Option<usize> {
@@ -1064,7 +1203,7 @@ impl Launcher {
         }
         if self.dragging && event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
-            cx.notify();
+            redraw();
         }
         if self.dragging {
             return self.point(self.place_at(event.position), true, cx);
@@ -1074,7 +1213,7 @@ impl Launcher {
         self.hover = Some(row);
         if let Some(row) = row.filter(|row| entered && self.sel != *row) {
             self.select(row);
-            cx.notify();
+            redraw();
         }
     }
 
@@ -1085,7 +1224,7 @@ impl Launcher {
                 Some(path) => self.held = Some((path, event.position)),
                 None => return self.activate(cx),
             }
-            cx.notify();
+            redraw();
         } else if f32::from(event.position.y) < INPUT_H {
             let at = self.place_at(event.position);
             match event.click_count {
@@ -1100,13 +1239,13 @@ impl Launcher {
             let beside = self.line.as_ref().is_none_or(|line| x < px(-8.0) || x > line.width + px(12.0));
             self.moving = if event.click_count == 1 && beside && config::get().drag { hold() } else { None };
             self.dragging = event.click_count == 1 && self.moving.is_none();
-            cx.notify();
+            redraw();
         }
     }
 
     fn release(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.dragging) {
-            cx.notify();
+            redraw();
         }
         self.let_go(cx);
         if let Some((path, _)) = self.held.take()
@@ -1119,13 +1258,14 @@ impl Launcher {
 
     fn let_go(&mut self, cx: &mut Context<Self>) {
         if self.moving.take().is_some() {
-            cx.notify();
+            redraw();
             later(cx, keep);
         }
     }
 
-    fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, _: &mut Context<Self>) {
         self.motion = None;
+        let before = self.target;
         match event.delta {
             // Trackpads supply their own momentum.
             ScrollDelta::Pixels(delta) => {
@@ -1136,9 +1276,8 @@ impl Launcher {
         }
         let (first, end) = ((self.target / ROW_H).ceil() as usize, ((self.target + LIST_H) / ROW_H) as usize);
         self.sel = self.sel.clamp(first, end.saturating_sub(1).max(first)).min(self.rows().saturating_sub(1));
-        self.scrolled = Some(Instant::now());
-        self.ticked.get_or_insert_with(Instant::now);
-        cx.notify();
+        self.scroll(before);
+        redraw();
     }
 
     fn input(&self, colors: &Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1221,7 +1360,6 @@ impl Launcher {
                 .children(clear.map(|icon| img(icon).size(px(20.0))))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.put(0..this.query.len(), "", cx);
-                    later(cx, flush);
                 }));
             tools = tools.child(button);
         }
@@ -1248,7 +1386,7 @@ impl Launcher {
             .bg(colors.selection)
     }
 
-    fn result(&mut self, row: usize, y: f32, colors: &Palette) -> Div {
+    fn result(&mut self, row: usize, y: f32, colors: &Palette, cx: &mut Context<Self>) -> Div {
         let (selected, dark) = (row == self.sel, self.dark);
         let result = self.row(row);
         let mut swatch = None;
@@ -1277,8 +1415,8 @@ impl Launcher {
                 (entry.name.clone().into(), detail, self.icons[i].clone())
             }
             Some(Row::File(at)) => {
+                let icon = self.kind_icon(at, cx);
                 let file = &self.files[at];
-                let icon = self.kinds.entry(file.kind.clone()).or_insert_with(|| art::type_icon(&file.kind, ICON as f64)).clone();
                 (file.name.clone().into(), brief(&file.folder).into(), icon)
             }
             Some(Row::Clip(at)) => {
@@ -1386,7 +1524,7 @@ impl Launcher {
                 .child(keycap("⌘ P", colors))
                 .on_click(cx.listener(|_, _, _, cx| {
                     settings::toggle_recording(cx);
-                    cx.notify();
+                    redraw();
                 }));
             bar = bar.child(pause).child(div().flex_1());
             if !self.clips.is_empty() {
@@ -1493,25 +1631,23 @@ impl EntityInputHandler for Launcher {
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
         self.restart_caret(cx);
-        cx.notify();
+        redraw();
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         let range = self.replacement(range);
         self.put(range, text, cx);
-        later(cx, flush);
     }
 
     fn replace_and_mark_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
         let range = self.replacement(range);
-        let (text, start) = (typed(text), range.start);
+        let (text, start) = (typed(text, self.room(&range)), range.start);
         self.query.replace_range(range, &text);
         self.marked = (!text.is_empty()).then(|| start..start + text.len());
         let selected = selected.map_or(text.len()..text.len(), |selected| byte_range(&text, selected));
         (self.anchor, self.cursor) = (start + selected.start, start + selected.end);
         self.restart_caret(cx);
         self.refresh(cx);
-        later(cx, flush);
     }
 
     fn bounds_for_range(&mut self, _: Range<usize>, _: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
@@ -1525,7 +1661,8 @@ impl EntityInputHandler for Launcher {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.glide(window);
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        self.glide(cx);
         for image in self.stale.drain(..) {
             let _ = window.drop_image(image);
         }
@@ -1561,7 +1698,7 @@ impl Render for Launcher {
             if y >= LIST_H {
                 break;
             }
-            list = list.child(self.result(row, y, &colors));
+            list = list.child(self.result(row, y, &colors, cx));
         }
         if self.rows() == self.notices() && !self.pending {
             let (symbol, message) = if self.mode == Mode::Clipboard && self.query.is_empty() {
@@ -1610,6 +1747,11 @@ fn update<R>(f: impl FnOnce(&mut Launcher, &mut Window, &mut Context<Launcher>) 
     with_stage(|stage| stage.cx.update(|cx| stage.launcher.update(cx, f).ok()).ok().flatten()).flatten()
 }
 
+/// Whether GPUI is in the middle of something and can't draw.
+pub fn busy() -> bool {
+    with_stage(|stage| stage.launcher.update(&mut stage.cx.clone(), |_, _, _| ()).is_err()) == Some(true)
+}
+
 pub fn with_app(f: impl FnOnce(&mut App)) {
     with_stage(|stage| stage.cx.update(f).ok());
 }
@@ -1640,15 +1782,12 @@ pub fn adopt(cx: &mut AsyncApp, launcher: WindowHandle<Launcher>) -> Option<()> 
     window.setAcceptsMouseMovedEvents(true);
     window.makeFirstResponder(Some(&view));
     window.unregisterDraggedTypes();
-    let native = native::adopt(view, RADIUS as f64)?;
+    let native = native::adopt(view, RADIUS as f64, flush)?;
     STAGE.with(|stage| stage.set(Stage { cx: cx.clone(), launcher, native }).ok())
 }
 
 pub fn reload(cx: &mut App) {
-    later(cx, || {
-        update(|this, _, cx| this.load(Index::load(), cx));
-        settle();
-    });
+    later(cx, || _ = update(|this, _, cx| this.check_index(cx)));
 }
 
 pub fn reconfigure(setting: Setting, cx: &mut App) {
@@ -1657,22 +1796,13 @@ pub fn reconfigure(setting: Setting, cx: &mut App) {
         if matches!(setting, Setting::History | Setting::RememberQueries) {
             with_app(settings::redraw);
         }
-        settle();
     });
 }
 
-pub fn redraw(cx: &mut App) {
-    later(cx, || {
-        update(|_, _, cx| cx.notify());
-        settle();
-    });
-}
-
-// GPUI skips hidden windows. Draw now to keep showing the panel cheap.
-fn settle() {
-    if with_stage(|stage| !stage.native.window.occlusionState().contains(NSWindowOcclusionState::Visible)).unwrap_or(false) {
-        flush();
-    }
+/// Something in the panel changed. It gets a frame even while hidden, which keeps showing it cheap.
+/// Don't notify GPUI instead: it would lay out the panel again for every key that comes before that frame.
+pub fn redraw() {
+    with_stage(|stage| stage.native.frames.ask());
 }
 
 pub fn warm() {
@@ -1716,8 +1846,7 @@ pub fn updating(cx: &mut App, steps: &'static [fn()], then: bool) {
 }
 
 pub fn update_changed(cx: &mut AsyncApp) {
-    update(|this, _, cx| this.news(cx));
-    flush();
+    update(|this, _, _| this.news());
     let _ = cx.update(settings::redraw);
 }
 
@@ -1745,11 +1874,10 @@ pub fn toggle_clipboard() {
     let showing = update(|this, _, _| this.mode == Mode::Clipboard).unwrap_or(false);
     match (visible(), showing) {
         (true, true) => hide(),
-        (true, false) => {
-            show_clipboard();
-            flush();
-        }
+        (true, false) => show_clipboard(),
         (false, _) => {
+            // Don't wait for the timer to notice the latest copy.
+            with_stage(|stage| crate::take_copy(&stage.cx));
             show_clipboard();
             show();
         }
@@ -1761,16 +1889,11 @@ pub fn show_clipboard() {
 }
 
 pub fn clipboard_changed(change: Option<clipboard::Change>) {
-    let active = update(|this, _, cx| {
-        if this.mode != Mode::Clipboard {
-            return false;
+    update(|this, _, cx| {
+        if this.mode == Mode::Clipboard {
+            this.refresh_clips(change, cx);
         }
-        this.refresh_clips(change, cx);
-        true
     });
-    if active == Some(true) {
-        settle();
-    }
 }
 
 pub fn show() {
@@ -1782,7 +1905,9 @@ pub fn show() {
 // Present before focus, which takes several window server round trips.
 pub fn present() {
     update(|this, _, cx| this.prepare(cx));
-    flush();
+    if with_stage(|stage| stage.native.frames.stale()) == Some(true) {
+        flush();
+    }
     place();
     with_stage(|stage| {
         stage.native.window.orderFrontRegardless();
@@ -1903,26 +2028,31 @@ pub fn hide() {
         update::seen();
     }
     update(|this, _, cx| this.reset(cx));
-    settle();
 }
 
+/// Draw now. Changes that can wait for the screen use redraw().
 pub fn flush() {
-    let expanded = update(|this, _, _| this.expanded()).unwrap_or(true);
     with_stage(|stage| {
+        let expanded = stage.launcher.update(&mut stage.cx.clone(), |this, window, _| {
+            window.refresh();
+            this.expanded()
+        });
+        // Fails if GPUI is in the middle of something, such as a menu with an event loop of its own.
+        let Ok(expanded) = expanded else { return stage.native.frames.retry() };
         native::resize(&stage.native, if expanded { H } else { INPUT_H } as f64);
         native::flush(&stage.native);
     });
 }
 
-fn key_event(characters: &str, code: u16, flags: NSEventModifierFlags, stage: &Stage) -> Option<Retained<NSEvent>> {
+pub fn key_event(characters: &str, code: u16, flags: NSEventModifierFlags, window: isize) -> Option<Retained<NSEvent>> {
     let characters = NSString::from_str(characters);
     NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, stage.native.window.windowNumber(), None, &characters, &characters, false, code,
+        NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, window, None, &characters, &characters, false, code,
     )
 }
 
 pub fn press(characters: &str, code: u16, flags: NSEventModifierFlags) {
-    with_stage(|stage| match key_event(characters, code, flags, stage) {
+    with_stage(|stage| match key_event(characters, code, flags, stage.native.window.windowNumber()) {
         Some(event) if flags.contains(NSEventModifierFlags::Command) => drop(stage.native.window.performKeyEquivalent(&event)),
         Some(event) => stage.native.window.sendEvent(&event),
         None => {}
@@ -1931,8 +2061,15 @@ pub fn press(characters: &str, code: u16, flags: NSEventModifierFlags) {
 
 pub const FAR: NSPoint = NSPoint::new(-20000.0, -20000.0);
 
+// Frames drawn since launch, for --stress.
+pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+
 pub fn window() -> isize {
     with_stage(|stage| stage.native.window.windowNumber()).unwrap_or(0)
+}
+
+pub fn text() -> String {
+    update(|this, _, _| this.query.clone()).unwrap_or_default()
 }
 
 pub fn clear() -> String {

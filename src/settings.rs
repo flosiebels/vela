@@ -34,6 +34,7 @@ struct State {
     window: Option<WindowHandle<Settings>>,
     native: Option<Native>,
     status: Option<Retained<AnyObject>>,
+    listed: Option<(bool, bool, bool, String)>,
     first_tab: Option<Tab>,
 }
 
@@ -229,7 +230,7 @@ pub fn set(setting: Setting, on: bool, cx: &mut App) {
         }).detach();
     }
     match setting {
-        Setting::Compact | Setting::ClipboardSave | Setting::ClipboardPaste | Setting::Drag => ui::redraw(cx),
+        Setting::Compact | Setting::ClipboardSave | Setting::ClipboardPaste | Setting::Drag => ui::redraw(),
         Setting::MenuIcon | Setting::Login => {}
         _ => ui::reconfigure(setting, cx),
     }
@@ -243,7 +244,7 @@ pub fn toggle_recording(cx: &mut App) {
     config::update(|config| config.clipboard_paused = !config.clipboard_paused);
     clipboard::skip_current();
     crate::monitor_clipboard(cx);
-    ui::redraw(cx);
+    ui::redraw();
     changed(cx);
 }
 
@@ -286,6 +287,8 @@ impl Settings {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Settings {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        cx.observe_self(|_, _| frame()).detach();
+        cx.observe_window_bounds(window, |_, _, _| frame()).detach();
         cx.observe_window_appearance(window, |this, window, cx| {
             (this.dark, this.accent, this.chevron) = (is_dark(window), native::accent(), None);
             this.symbols.clear();
@@ -765,11 +768,9 @@ impl Settings {
             false => vec![detailed(t("settings.privacy.sent.nothing"), format!("{} {nothing}", t("settings.privacy.sent.offline")), div(), colors)],
         };
         let folder = self.button("folder", t("action.show_in_finder"), colors).on_click(|_, _, _| {
-            if config::preview() {
-                return;
+            if !config::preview() {
+                native::open(config::dir().to_string_lossy());
             }
-            let folder = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&config::dir().to_string_lossy()));
-            objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&folder);
         });
         let storage = if !config.clipboard {
             t("state.off")
@@ -970,7 +971,7 @@ pub fn open(cx: &mut App) {
     let Ok(window) = cx.open_window(options, |window, cx| cx.new(|cx| Settings::new(window, cx))) else { return };
     STATE.with_borrow_mut(|state| (state.window, state.native) = (Some(window), None));
     cx.spawn(async move |cx| {
-        let Some(native) = window.update(cx, |_, window, _| native::view(window)).ok().flatten().and_then(|view| native::adopt(view, 0.0)) else { return };
+        let Some(native) = window.update(cx, |_, window, _| native::view(window)).ok().flatten().and_then(|view| native::adopt(view, 0.0, flush)) else { return };
         native.window.setMovableByWindowBackground(true);
         native::flush(&native);
         STATE.with_borrow_mut(|state| state.native = Some(native.clone()));
@@ -998,9 +999,19 @@ pub fn note(cx: &mut App, message: &'static str) {
     });
 }
 
+fn frame() {
+    STATE.with_borrow(|state| {
+        if let Some(native) = &state.native {
+            native.frames.ask();
+        }
+    });
+}
+
 pub fn flush() {
-    if let Some(native) = STATE.with_borrow(|state| state.native.clone()) {
-        native::flush(&native);
+    match STATE.with_borrow(|state| state.native.clone()) {
+        Some(native) if ui::busy() => native.frames.retry(),
+        Some(native) => native::flush(&native),
+        None => {}
     }
 }
 
@@ -1020,6 +1031,14 @@ pub fn status_item() {
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else { return };
+    // Most settings don't concern the menu bar. Taking the icon out and putting it back makes it flicker.
+    let listed = {
+        let config = config::get();
+        (config.menu_icon, config.clipboard, config.clipboard_paused, config.language.clone())
+    };
+    if STATE.with_borrow_mut(|state| state.listed.replace(listed.clone())) == Some(listed) {
+        return;
+    }
     let target = STATE.with_borrow_mut(|state| state.target.get_or_insert_with(|| unsafe { msg_send![Target::alloc(mtm), init] }).clone());
     let text = NSString::from_str;
     // SAFETY: NSStatusBar, NSStatusItem, NSMenu and NSMenuItem messages with the argument types of their declarations.

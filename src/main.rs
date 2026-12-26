@@ -13,6 +13,7 @@ mod learn;
 mod native;
 mod settings;
 mod storage;
+mod stress;
 mod ui;
 mod update;
 mod windows;
@@ -45,25 +46,30 @@ fn monitor_clipboard(cx: &mut gpui::App) {
     let active = config::get().recording() && !config::preview();
     let timer = active.then(|| cx.spawn(async move |cx| {
         loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-            let Some(change) = clipboard::poll() else { continue };
-            let save = change.saved;
-            ui::clipboard_changed(Some(change));
-            if save {
-                cx.spawn(async move |cx| {
-                    let failed = clipboard::disk_error();
-                    cx.background_executor().spawn(async { clipboard::flush() }).await;
-                    if failed != clipboard::disk_error() {
-                        let _ = cx.update(|cx| {
-                            settings::redraw(cx);
-                            ui::redraw(cx);
-                        });
-                    }
-                }).detach();
-            }
+            cx.background_executor().timer(clipboard::pause()).await;
+            take_copy(cx);
         }
     }));
     TIMER.with_borrow_mut(|current| *current = timer);
+}
+
+/// Add what was copied since the last look. Call from outside GPUI, like all of ui.
+fn take_copy(cx: &gpui::AsyncApp) {
+    let Some(change) = clipboard::poll() else { return };
+    let save = change.saved;
+    ui::clipboard_changed(Some(change));
+    if save {
+        cx.spawn(async move |cx| {
+            let failed = clipboard::disk_error();
+            cx.background_executor().spawn(async { clipboard::flush() }).await;
+            if failed != clipboard::disk_error() {
+                let _ = cx.update(|cx| {
+                    settings::redraw(cx);
+                    ui::redraw();
+                });
+            }
+        }).detach();
+    }
 }
 
 fn main() {
@@ -80,7 +86,7 @@ fn main() {
         "--icon" => return bench::icon(arg.unwrap_or("icon.png")),
         "--backdrop" => return bench::backdrop(&arguments),
         "--update" => arg == Some("watch"),
-        "--shot" | "--apps" | "--files" | "--window" | "--bench" | "--startup" => false,
+        "--shot" | "--apps" | "--files" | "--window" | "--bench" | "--stress" | "--startup" => false,
         _ => true,
     };
     if updated {
@@ -118,7 +124,8 @@ fn main() {
     let text = arg.unwrap_or_default();
     if mode == "--apps" {
         let began = Instant::now();
-        let (index, mut hits) = (index::Index::load(), Vec::new());
+        let (mut index, mut hits) = (index::Index::load(), Vec::new());
+        index.add(index.learned_files()());
         println!("index read in {:.1?}", began.elapsed());
         let asked = Instant::now();
         index.search(text, &mut hits);
@@ -160,7 +167,7 @@ fn main() {
     if mode == "--window" {
         return windows::try_out(arg, arguments.get(1).and_then(|pid| pid.parse().ok()));
     }
-    if config::get().clipboard && mode != "--bench" {
+    if config::get().clipboard && !matches!(mode.as_str(), "--bench" | "--stress") {
         clipboard::load();
     }
 
@@ -184,10 +191,14 @@ fn main() {
             }
             match mode.as_str() {
                 "--bench" => bench::run(cx, start, arguments.first().and_then(|gap| gap.parse().ok())).await,
+                "--stress" => {
+                    let number = |at: usize| arguments.get(at).and_then(|number| number.parse().ok());
+                    stress::run(cx, number(0).unwrap_or(200).max(1), number(1).unwrap_or(1) as usize, number(2).unwrap_or(4) as u64).await;
+                }
                 "--shot" => bench::shot(cx, &arguments).await,
                 _ => {}
             }
-            if mode == "--bench" || mode == "--shot" {
+            if matches!(mode.as_str(), "--bench" | "--stress" | "--shot") {
                 std::process::exit(0);
             }
             let listening = hotkey::set(hotkey::LAUNCHER, &config::get().hotkeys[hotkey::LAUNCHER]);

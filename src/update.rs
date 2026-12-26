@@ -4,7 +4,6 @@ use crate::config;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 use std::ffi::{CString, c_char, c_void};
 use std::io::Read;
@@ -12,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +25,9 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+    fn dispatch_walltime(when: *const c_void, delta: i64) -> u64;
+    fn dispatch_get_global_queue(quality: isize, flags: usize) -> *const c_void;
+    fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
 }
 
 pub fn enabled() -> bool {
@@ -87,6 +89,7 @@ static WORK: Mutex<()> = Mutex::new(());
 static STUCK: AtomicBool = AtomicBool::new(false);
 static CHANGES: Mutex<Changes> = Mutex::new(Changes { revision: 0, listener: None });
 static WATCHER: OnceLock<std::thread::Thread> = OnceLock::new();
+static ALARM: AtomicUsize = AtomicUsize::new(0);
 static UPDATED: AtomicBool = AtomicBool::new(false);
 static UNSEEN: AtomicBool = AtomicBool::new(false);
 
@@ -140,10 +143,14 @@ pub async fn wait_for_change(seen: u64) {
     std::future::poll_fn(|cx| crate::lock(&CHANGES).listen(seen, cx.waker())).await;
 }
 
-pub fn mode_changed() {
+fn wake() {
     if let Some(watcher) = WATCHER.get() {
         watcher.unpark();
     }
+}
+
+pub fn mode_changed() {
+    wake();
     changed();
 }
 
@@ -168,9 +175,20 @@ fn over(then: SystemTime, wait: Duration, now: SystemTime) -> bool {
 }
 
 impl Plan {
+    fn interval(&self) -> Duration {
+        if self.misses == 0 { Duration::from_secs(EVERY) } else { pause(&AGAIN, self.misses) }
+    }
+
     fn wants(&self, now: SystemTime) -> bool {
-        let wait = if self.misses == 0 { Duration::from_secs(EVERY) } else { pause(&AGAIN, self.misses) };
-        self.tried.is_none_or(|tried| over(tried, wait, now))
+        self.tried.is_none_or(|tried| over(tried, self.interval(), now))
+    }
+
+    // Until the next check, or until a download that failed may try again.
+    fn rest(&self, found: Option<&str>, now: SystemTime) -> Duration {
+        let left = |then: SystemTime, wait: Duration| now.duration_since(then).map_or(Duration::ZERO, |passed| wait.saturating_sub(passed));
+        let check = self.tried.map_or(Duration::ZERO, |tried| left(tried, self.interval()));
+        let held = self.held.as_ref().filter(|held| found == Some(&held.version) && !held.refused);
+        held.map_or(check, |held| check.min(left(held.since, pause(&LATER, held.times))))
     }
 
     fn fetches(&self, version: &str, now: SystemTime) -> bool {
@@ -328,6 +346,7 @@ pub fn begin() {
 pub fn look() {
     let _work = crate::lock(&WORK);
     ask();
+    wake();
 }
 
 fn glance() {
@@ -388,6 +407,7 @@ pub fn claim() -> bool {
 pub fn download() {
     let _work = crate::lock(&WORK);
     get();
+    wake();
 }
 
 fn get() {
@@ -425,7 +445,22 @@ pub fn restore() {
     }
 }
 
-// Use wall time so checks overdue after sleep run on wake.
+// Sleep until something is due or wake() is called. Use wall time so checks overdue after sleep run on wake.
+fn rest(time: Duration) {
+    extern "C" fn ring(alarm: *mut c_void) {
+        // A later alarm replaces this one.
+        if ALARM.load(Ordering::Relaxed) == alarm as usize {
+            wake();
+        }
+    }
+    let (alarm, grace) = (ALARM.fetch_add(1, Ordering::Relaxed) + 1, Duration::from_secs(5));
+    // SAFETY: libdispatch calls `ring` once with a number that is not a pointer to anything. 0x11 is QOS_CLASS_UTILITY.
+    unsafe { dispatch_after_f(dispatch_walltime(std::ptr::null(), time.saturating_sub(grace).as_nanos() as i64), dispatch_get_global_queue(0x11, 0), alarm as *mut c_void, ring) };
+    std::thread::park();
+    // Whoever called wake() may be about to check, too.
+    std::thread::sleep(grace);
+}
+
 pub fn watch() {
     if !enabled() {
         return;
@@ -442,7 +477,9 @@ pub fn watch() {
                 std::thread::park();
             }
         }
-        std::thread::sleep(Duration::from_secs(5));
+        let found = if let State::Found(version) = state() && config::get().updates >= DOWNLOAD { Some(version) } else { None };
+        let time = plan().rest(found.as_deref(), SystemTime::now());
+        rest(time);
     }
 }
 
@@ -513,8 +550,7 @@ fn open(page: &str) {
     if config::preview() {
         return;
     }
-    let page = NSURL::URLWithString(&NSString::from_str(&format!("{REPOSITORY}/releases/{page}")));
-    page.map(|page| NSWorkspace::sharedWorkspace().openURL(&page));
+    crate::native::open(format!("{REPOSITORY}/releases/{page}"));
 }
 
 pub fn open_page() {
@@ -755,6 +791,31 @@ mod tests {
         assert!(!plan.fetches("0.3.0", after(59)) && plan.fetches("0.3.0", after(60)));
         plan.fetched("0.3.0", Fetched::Here, then);
         assert!(plan.held.is_none() && plan.fetches("0.3.0", then));
+    }
+
+    #[test]
+    fn sleeps_until_something_is_due() {
+        let (then, after) = (UNIX_EPOCH + Duration::from_secs(1_000_000), |seconds: u64| UNIX_EPOCH + Duration::from_secs(1_000_000 + seconds));
+        let mut plan = Plan { checked: None, tried: None, misses: 0, held: None };
+        assert_eq!(plan.rest(None, then), Duration::ZERO);
+        plan.tried = Some(then);
+        assert_eq!(plan.rest(None, after(100)), Duration::from_secs(800));
+        plan.misses = 1;
+        assert_eq!(plan.rest(None, after(4)), Duration::from_secs(6));
+        assert_eq!(plan.rest(None, after(5000)), Duration::ZERO);
+        // Someone set the clock back.
+        assert_eq!(plan.rest(None, then - Duration::from_secs(5000)), Duration::ZERO);
+        plan.misses = 0;
+        plan.fetched("0.2.0", Fetched::Lost, then);
+        assert_eq!(plan.rest(Some("0.2.0"), after(10)), Duration::from_secs(50));
+        assert_eq!(plan.rest(Some("0.3.0"), after(10)), Duration::from_secs(890));
+        plan.fetched("0.2.0", Fetched::Refused, then);
+        assert_eq!(plan.rest(Some("0.2.0"), after(10)), Duration::from_secs(890));
+        // Nothing can be due without a check or a download that would go ahead.
+        for seconds in [0, 59, 60, 899, 900, 5000] {
+            let now = after(seconds);
+            assert_eq!(plan.rest(None, now).is_zero(), plan.wants(now));
+        }
     }
 
     #[test]
