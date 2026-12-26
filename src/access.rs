@@ -1,8 +1,7 @@
 //! Request Accessibility only through Privacy settings or a window action.
 
 use crate::config::home;
-use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -95,8 +94,7 @@ pub fn disk_settings() {
 }
 
 fn open_settings(page: &str) {
-    let url = NSURL::URLWithString(&NSString::from_str(&format!("x-apple.systempreferences:com.apple.preference.security?{page}")));
-    url.map(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+    crate::native::open(format!("x-apple.systempreferences:com.apple.preference.security?{page}"));
 }
 
 pub fn paste() {

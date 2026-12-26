@@ -5,12 +5,17 @@ use crate::learn::{self, Learned};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, sel};
-use objc2_foundation::{NSArray, NSDictionary, NSFileManager, NSString};
-use std::collections::HashMap;
+use objc2_foundation::{NSArray, NSDictionary, NSFileManager, NSString, NSURL};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFBundleCopyInfoDictionaryForURL(bundle: &NSURL) -> *mut NSDictionary;
+}
 
 const LIMIT: usize = 50;
 
@@ -318,21 +323,20 @@ impl Bundle {
         }
     }
 
-    fn info(&self, inside: Option<&str>, key: &str) -> Option<String> {
-        // SAFETY: both calls return an object or nil; what is no dictionary or no string is not used.
-        unsafe {
-            let key = NSString::from_str(key);
-            let value: Option<Retained<AnyObject>> = match inside {
-                None => msg_send![&self.0, objectForInfoDictionaryKey: &*key],
-                Some(inside) => {
-                    let inside: Option<Retained<AnyObject>> = msg_send![&self.0, objectForInfoDictionaryKey: &*NSString::from_str(inside)];
-                    let inside = inside?.downcast::<NSDictionary>().ok()?;
-                    msg_send![&inside, objectForKey: &*key]
-                }
-            };
-            Some(value?.downcast::<NSString>().ok()?.to_string())
-        }
+    fn info(&self, key: &str) -> Option<String> {
+        // SAFETY: the call returns an object or nil; what is no string is not used.
+        let value: Option<Retained<AnyObject>> = unsafe { msg_send![&self.0, objectForInfoDictionaryKey: &*NSString::from_str(key)] };
+        Some(value?.downcast::<NSString>().ok()?.to_string())
     }
+}
+
+// macOS keeps every bundle in memory that was ever opened. Most extensions are no settings panes, so find that out without opening them.
+fn is_pane(path: &str) -> bool {
+    let folder = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
+    // SAFETY: an NSURL is a CFURL. The function returns null or a dictionary to release.
+    let facts: Option<Retained<NSDictionary>> = unsafe { Retained::from_raw(CFBundleCopyInfoDictionaryForURL(&folder)) };
+    let point = facts.and_then(|facts| facts.objectForKey(&NSString::from_str("EXAppExtensionAttributes"))?.downcast::<NSDictionary>().ok()?.objectForKey(&NSString::from_str("EXExtensionPointIdentifier"))?.downcast::<NSString>().ok());
+    point.is_some_and(|point| point.to_string() == "com.apple.Settings.extension.ui")
 }
 
 // Exclude settings panes hidden on this hardware or reserved for the system.
@@ -349,15 +353,14 @@ fn panes(spoken: &[String]) -> Vec<Pane> {
     let mut panes = Vec::new();
     for file in fs::read_dir("/System/Library/ExtensionKit/Extensions").into_iter().flatten().flatten() {
         let path = file.path();
-        let Some(bundle) = path.to_str().filter(|path| path.ends_with(".appex")).and_then(Bundle::open) else { continue };
-        let page = bundle.info(Some("EXAppExtensionAttributes"), "EXExtensionPointIdentifier").is_some_and(|point| point == "com.apple.Settings.extension.ui");
-        let Some(id) = bundle.info(None, "CFBundleIdentifier").filter(|id| page && !NO_PANES.iter().any(|no| id.contains(no))) else { continue };
+        let Some(bundle) = path.to_str().filter(|path| path.ends_with(".appex") && is_pane(path)).and_then(Bundle::open) else { continue };
+        let Some(id) = bundle.info("CFBundleIdentifier").filter(|id| !NO_PANES.iter().any(|no| id.contains(no))) else { continue };
         let mut names: Vec<String> = if id.contains("Battery") {
             vec![t("system_settings.battery").to_string(), lang::english("system_settings.battery").to_string()]
         } else {
             spoken.iter().filter_map(|language| bundle.name(language)).collect()
         };
-        let plain = bundle.info(None, "CFBundleDisplayName").filter(|name| !["Extension", "Settings", "Preferences", "_"].iter().any(|odd| name.contains(odd)));
+        let plain = bundle.info("CFBundleDisplayName").filter(|name| !["Extension", "Settings", "Preferences", "_"].iter().any(|odd| name.contains(odd)));
         names.extend(plain.map(|name| clean(&name)));
         if !names.is_empty() {
             panes.push((names.remove(0), names, id, path.to_string_lossy().into_owned()));
@@ -412,6 +415,7 @@ pub struct Index {
     pub entries: Vec<Entry>,
     pub system: String,
     dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    spoken: Vec<String>,
     learned: Learned,
     pub taste: Arc<HashMap<String, f32>>,
     picks: Vec<(Box<[u8]>, u32, f64)>,
@@ -497,9 +501,7 @@ impl Index {
         for (name, aliases, id, path) in pages.join().unwrap_or_default() {
             entries.push(Entry::new(name, &aliases, Kind::Pane { id, path }));
         }
-        let learned = Learned::load();
-        Self::add_files(&mut entries, &learned, config.files);
-        let mut index = Index { dirs, system, learned, ..Index::with(entries) };
+        let mut index = Index { dirs, spoken, system, learned: Learned::load(), ..Index::with(entries) };
         index.tune();
         index
     }
@@ -517,7 +519,6 @@ impl Index {
                     self.learned = Learned::load();
                 }
                 self.entries.retain(|entry| !matches!(entry.kind, Kind::File(_)));
-                Self::add_files(&mut self.entries, &self.learned, config::get().files);
             }
             _ => return,
         }
@@ -526,16 +527,25 @@ impl Index {
     }
 
     // The local index can surface a learned file even without a Spotlight query.
+    // One on a server that is gone takes minutes to answer, so nothing may wait for this.
+    pub fn learned_files(&self) -> impl FnOnce() -> Vec<Entry> + Send + use<> {
+        Self::files(&self.learned, config::get().files)
+    }
+
     // Leave the ranking data intact, but don't even stat those paths when disabled.
-    fn add_files(entries: &mut Vec<Entry>, learned: &Learned, enabled: bool) {
-        if !enabled || config::preview() {
-            return;
-        }
-        for path in learned.files.keys().filter(|path| crate::access::guarded(path) || Path::new(path).exists()) {
-            if let Some(name) = Path::new(path).file_name().and_then(|name| name.to_str()) {
-                entries.push(Entry::new(name.to_string(), &[], Kind::File(path.clone())));
-            }
-        }
+    fn files(learned: &Learned, enabled: bool) -> impl FnOnce() -> Vec<Entry> + Send + use<> {
+        let paths: Vec<_> = learned.files.keys().filter(|_| enabled && !config::preview()).cloned().collect();
+        move || paths.into_iter().filter(|path| crate::access::guarded(path) || Path::new(path).exists()).filter_map(|path| {
+            let name = Path::new(&path).file_name()?.to_str()?.to_string();
+            Some(Entry::new(name, &[], Kind::File(path)))
+        }).collect()
+    }
+
+    pub fn add(&mut self, files: Vec<Entry>) {
+        let known: HashSet<String> = self.entries.iter().filter(|entry| matches!(entry.kind, Kind::File(_))).map(|entry| entry.id().to_owned()).collect();
+        self.entries.extend(files.into_iter().filter(|file| !known.contains(file.id())));
+        Self::sort(&mut self.entries);
+        self.tune();
     }
 
     fn tune(&mut self) {
@@ -564,10 +574,10 @@ impl Index {
         }
     }
 
-    // Only the directory snapshot crosses threads. Search can keep using this index.
+    // Only a snapshot crosses threads. Search can keep using this index.
     pub fn check_for_changes(&self) -> impl FnOnce() -> Option<Index> + Send + use<> {
-        let dirs = self.dirs.clone();
-        move || dirs.iter().any(|(dir, seen)| mtime(dir) != *seen).then(Index::load)
+        let (dirs, spoken) = (self.dirs.clone(), self.spoken.clone());
+        move || (spoken != lang::spoken() || dirs.iter().any(|(dir, seen)| mtime(dir) != *seen)).then(Index::load)
     }
 
     // Return the normalized key length for the launcher's file insertion threshold.
@@ -746,16 +756,31 @@ mod tests {
         let mut learned = Learned::default();
         learned.remember(true);
         learned.note("Cargo.toml", true, "shortcut", "shortcut");
-        let mut entries = vec![app("Mail")];
-        Index::add_files(&mut entries, &learned, false);
-        let mut index = Index { learned, ..Index::with(entries) };
-        index.tune();
+        let mut index = Index { learned, ..Index::with(vec![app("Mail")]) };
+        index.add(Index::files(&index.learned, false)());
         assert_eq!(first(&index, ""), Some("Mail"));
         assert_eq!(first(&index, "cargo"), None);
         assert_eq!(first(&index, "shortcut"), None);
-        Index::add_files(&mut index.entries, &index.learned, true);
-        index.tune();
+        index.add(Index::files(&index.learned, true)());
         assert_eq!(first(&index, "shortcut"), Some("Cargo.toml"));
+    }
+
+    #[test]
+    fn learned_files_arrive_once_and_only_if_they_exist() {
+        let mut learned = Learned::default();
+        for path in ["Cargo.toml", "README.md", "gone.txt"] {
+            learned.note(path, true, "", "");
+        }
+        let mut index = Index { learned, ..Index::with(vec![app("Mail")]) };
+        let find = Index::files(&index.learned, true);
+        // Opened again before the search for it came back.
+        assert!(index.opened("Cargo.toml", ""));
+        index.add(find());
+        index.add(Index::files(&index.learned, true)());
+        let mut names: Vec<_> = index.entries.iter().map(|entry| entry.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Cargo.toml", "Mail", "README.md"]);
+        assert!(index.entries[named(&index, "README.md")].usage > 0.0);
     }
 
     #[test]

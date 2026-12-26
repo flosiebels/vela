@@ -9,7 +9,11 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+unsafe extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(source: i32, kind: u32) -> f64;
+}
 
 const KEEP: usize = 200;
 const LONGEST: usize = 100_000;
@@ -380,6 +384,17 @@ fn read_text(board: &NSPasteboard, count: isize) -> Option<String> {
     capture(types, || board.changeCount() == count, read)
 }
 
+/// How long to wait before looking for another copy. macOS doesn't tell, and every look wakes the Mac.
+pub fn pause() -> Duration {
+    // SAFETY: a plain C call. 0 is the login session, and all bits any kind of input.
+    pace(unsafe { CGEventSourceSecondsSinceLastEventType(0, !0) })
+}
+
+// It takes a person to copy something. Look less often while nobody touches the Mac.
+fn pace(idle: f64) -> Duration {
+    Duration::from_millis(if idle < 30.0 { 500 } else { 2000 })
+}
+
 pub fn poll() -> Option<Change> {
     let save = {
         let config = config::get();
@@ -450,6 +465,28 @@ fn write_text(board: &NSPasteboard, text: &str) -> Option<isize> {
     (written && board.changeCount() == count).then_some(count)
 }
 
+/// The text on the clipboard, or the beginning of a very long one. macOS lets an app read it without asking
+/// only for ⌘V, so this can't wait for another thread. Ask for nothing but text: an image takes long to load.
+pub fn paste() -> Option<String> {
+    let board = NSPasteboard::generalPasteboard();
+    // SAFETY: the type constant is valid for the process lifetime, and the bytes as long as the data they belong to.
+    unsafe {
+        let data: Option<Retained<AnyObject>> = msg_send![&board, dataForType: NSPasteboardTypeString];
+        let data = data?;
+        let (start, length): (*const u8, usize) = (msg_send![&data, bytes], msg_send![&data, length]);
+        (!start.is_null()).then(|| beginning(std::slice::from_raw_parts(start, length)))
+    }
+}
+
+fn beginning(text: &[u8]) -> String {
+    let mut start = String::from_utf8_lossy(&text[..text.len().min(LONGEST)]).into_owned();
+    // The cut can go through a character.
+    if text.len() > LONGEST && start.ends_with('\u{fffd}') {
+        start.pop();
+    }
+    start
+}
+
 pub fn copy(text: &str) -> Option<isize> {
     if config::preview() {
         return None;
@@ -503,6 +540,23 @@ mod tests {
             // SAFETY: this test owns a uniquely named board, never the general one.
             let _: () = unsafe { objc2::msg_send![&board, releaseGlobally] };
         });
+    }
+
+    #[test]
+    fn copies_are_noticed_at_once_while_someone_is_there() {
+        assert_eq!(pace(0.0), Duration::from_millis(500));
+        assert_eq!(pace(29.9), Duration::from_millis(500));
+        assert_eq!(pace(3600.0), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pasting_stops_between_characters() {
+        assert_eq!(beginning("två\nrader".as_bytes()), "två\nrader");
+        assert_eq!(beginning(&[]), "");
+        for text in ["a".repeat(LONGEST), "é".repeat(LONGEST), format!("a{}", "é".repeat(LONGEST)), "😀".repeat(LONGEST)] {
+            let start = beginning(text.as_bytes());
+            assert!(text.starts_with(&start) && start.len() > LONGEST - 4 && start.len() <= LONGEST);
+        }
     }
 
     #[test]

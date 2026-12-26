@@ -3,7 +3,7 @@
 use crate::index::{Entry, Index, Kind, Setting};
 use crate::{clipboard, ui};
 use gpui::AsyncApp;
-use objc2::{MainThreadMarker, class, msg_send, runtime::AnyObject};
+use objc2::{MainThreadMarker, class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL};
@@ -52,29 +52,29 @@ fn clipboard_search() -> Vec<Duration> {
     times
 }
 
-struct Keyboard(Vec<(String, u16, bool)>);
+pub struct Keyboard(Vec<(String, u16, bool)>);
 
 impl Keyboard {
-    fn new() -> Keyboard {
+    pub fn new() -> Keyboard {
         Keyboard((0..51).flat_map(|code| [false, true].map(|shift| (crate::hotkey::typed(code, shift), code, shift))).collect())
     }
 
-    fn press(&self, character: char) -> bool {
+    fn key(&self, character: char) -> Option<(String, u16, NSEventModifierFlags)> {
         let text = character.to_string();
-        let named = [('↑', 126, "\u{f700}"), ('↓', 125, "\u{f701}"), ('←', 123, "\u{f702}"), ('→', 124, "\u{f703}"), ('⌫', 51, "\u{7f}"), ('↵', 36, "\r")];
+        let named = [('↑', 126, "\u{f700}"), ('↓', 125, "\u{f701}"), ('←', 123, "\u{f702}"), ('→', 124, "\u{f703}"), ('⌫', 51, "\u{7f}"), ('↵', 36, "\r"), (' ', 49, " ")];
         if let Some((_, code, characters)) = named.iter().find(|key| key.0 == character) {
-            ui::press(characters, *code, NSEventModifierFlags::empty());
-            return true;
+            return Some((characters.to_string(), *code, NSEventModifierFlags::empty()));
         }
-        let (code, flags) = match character {
-            ' ' => (49, NSEventModifierFlags::empty()),
-            _ => match self.0.iter().find(|key| key.0 == text) {
-                Some((_, code, shift)) => (*code, if *shift { NSEventModifierFlags::Shift } else { NSEventModifierFlags::empty() }),
-                None => return false,
-            },
-        };
-        ui::press(&text, code, flags);
-        true
+        let (_, code, shift) = self.0.iter().find(|key| key.0 == text)?;
+        Some((text, *code, if *shift { NSEventModifierFlags::Shift } else { NSEventModifierFlags::empty() }))
+    }
+
+    fn press(&self, character: char) -> bool {
+        self.key(character).map(|(text, code, flags)| ui::press(&text, code, flags)).is_some()
+    }
+
+    pub fn event(&self, character: char, window: isize) -> Option<Retained<NSEvent>> {
+        self.key(character).and_then(|(text, code, flags)| ui::key_event(&text, code, flags, window))
     }
 
     fn command(&self, character: char, shift: bool) {
@@ -257,7 +257,7 @@ fn click(window: isize, x: f64, y: f64) {
     let at = NSPoint::new(x, window.frame().size.height - y);
     for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
         // SAFETY: NSEvent's constructor for mouse events, with the argument types of its declaration.
-        let event: Option<objc2::rc::Retained<NSEvent>> = unsafe {
+        let event: Option<Retained<NSEvent>> = unsafe {
             msg_send![class!(NSEvent), mouseEventWithType: kind, location: at, modifierFlags: 0usize, timestamp: 0.0f64, windowNumber: window.windowNumber(),
                 context: std::ptr::null::<AnyObject>(), eventNumber: 0isize, clickCount: 1isize, pressure: 1.0f32]
         };

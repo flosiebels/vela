@@ -6,13 +6,16 @@ use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+    fn AXUIElementCreateSystemWide() -> *mut c_void;
     fn AXUIElementCopyAttributeValue(element: *mut c_void, attribute: &NSString, value: *mut *mut c_void) -> i32;
     fn AXUIElementSetAttributeValue(element: *mut c_void, attribute: &NSString, value: *const c_void) -> i32;
     fn AXUIElementPerformAction(element: *mut c_void, action: &NSString) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: *mut c_void, seconds: f32) -> i32;
     fn AXValueCreate(kind: u32, value: *const c_void) -> *mut c_void;
     fn AXValueGetValue(value: *mut c_void, kind: u32, out: *mut c_void) -> bool;
     fn AXValueGetTypeID() -> usize;
@@ -302,6 +305,9 @@ impl Layout {
     }
 }
 
+// Give up on an app that hangs, and on what was asked of it while it did. Six seconds are the default for each call.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 fn front(pid: i32) -> Option<Element> {
     // SAFETY: creates an element for any process id; one that no app has answers nothing later.
     let app = Element::of(unsafe { AXUIElementCreateApplication(pid) })?;
@@ -324,7 +330,7 @@ fn resize(window: &Element, now: [f64; 4], [x, y]: [f64; 2], wanted: [f64; 2], m
     if moving {
         // Give AppKit time to update the window's screen before it constrains
         // the new size to the old display's bounds. This runs on the AX worker.
-        std::thread::sleep(std::time::Duration::from_millis(35));
+        std::thread::sleep(Duration::from_millis(35));
     }
     window.put("AXSize", SIZE, wanted);
     window.pair("AXSize", SIZE).unwrap_or(wanted)
@@ -382,18 +388,43 @@ pub fn act(at: usize) {
     }
     let Some(pid) = native::front_pid() else { return };
     if pid != std::process::id() as i32 {
-        let _ = worker().send((control.kind, pid, screens(mtm)));
+        let _ = worker().send(Task { kind: control.kind, pid, screens: screens(mtm), asked: Instant::now() });
+    }
+}
+
+struct Task {
+    kind: Kind,
+    pid: i32,
+    screens: Vec<Screen>,
+    asked: Instant,
+}
+
+impl Task {
+    // Some apps take a tenth of a second to move a window. When shortcuts come faster than that, skip a place that
+    // the next one replaces no matter what. Centering keeps the size a window has, and closing is meant for one each.
+    fn overtaken(&self, next: Option<&Task>) -> bool {
+        next.is_some_and(|next| self.pid == next.pid && self.kind as usize <= Kind::Center as usize && next.kind as usize <= Kind::Maximize as usize)
     }
 }
 
 // Serialize AX calls to keep window changes and undo history in sync.
-fn worker() -> &'static Sender<(Kind, i32, Vec<Screen>)> {
-    static WORKER: OnceLock<Sender<(Kind, i32, Vec<Screen>)>> = OnceLock::new();
+fn worker() -> &'static Sender<Task> {
+    static WORKER: OnceLock<Sender<Task>> = OnceLock::new();
     WORKER.get_or_init(|| {
-        let (hand_in, asked) = channel::<(Kind, i32, Vec<Screen>)>();
+        let (hand_in, asked) = channel::<Task>();
+        // SAFETY: the element that stands for all of them sets the time limit for this process.
+        unsafe {
+            if let Some(all) = Element::of(AXUIElementCreateSystemWide()) {
+                AXUIElementSetMessagingTimeout(all.0, PATIENCE.as_secs_f32());
+            }
+        }
         std::thread::spawn(move || {
-            for (kind, pid, screens) in asked {
-                apply(kind, pid, &screens);
+            let mut tasks = std::collections::VecDeque::new();
+            while let Some(task) = tasks.pop_front().or_else(|| asked.recv().ok()) {
+                tasks.extend(asked.try_iter());
+                if task.asked.elapsed() < 2 * PATIENCE && !task.overtaken(tasks.front()) {
+                    apply(task.kind, task.pid, &task.screens);
+                }
             }
         });
         hand_in
@@ -412,7 +443,7 @@ pub fn try_out(control: Option<&str>, pid: Option<i32>) {
     match control.map(|id| CONTROLS.iter().find(|control| control.id == id)) {
         Some(Some(control)) => {
             apply(control.kind, pid, &screens);
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(400));
             println!("{:<9} {:?}", control.id, front(pid).as_ref().and_then(frame));
         }
         Some(None) => println!("controls: {}", CONTROLS.map(|control| control.id).join(", ")),
@@ -447,6 +478,18 @@ mod tests {
         assert_eq!(placed(Kind::Maximize, window), [0.0, 25.0, 1440.0, 805.0]);
         assert_eq!(placed(Kind::Center, window), [320.0, 128.0, 800.0, 600.0]);
         assert_eq!(placed(Kind::Center, [0.0, 0.0, 2000.0, 600.0]), [0.0, 128.0, 1440.0, 600.0]);
+    }
+
+    #[test]
+    fn mashed_shortcuts_skip_places_a_window_would_only_pass_through() {
+        let task = |kind, pid| Task { kind, pid, screens: vec![], asked: Instant::now() };
+        assert!(task(Kind::Left, 1).overtaken(Some(&task(Kind::Right, 1))));
+        assert!(task(Kind::Center, 1).overtaken(Some(&task(Kind::Maximize, 1))));
+        assert!(!task(Kind::Left, 1).overtaken(None) && !task(Kind::Left, 1).overtaken(Some(&task(Kind::Center, 1))));
+        assert!(!task(Kind::Left, 1).overtaken(Some(&task(Kind::Right, 2))));
+        for kind in [Kind::Back, Kind::FullScreen, Kind::Minimize, Kind::Close, Kind::PreviousDisplay, Kind::NextDisplay] {
+            assert!(!task(kind, 1).overtaken(Some(&task(Kind::Left, 1))) && !task(Kind::Left, 1).overtaken(Some(&task(kind, 1))));
+        }
     }
 
     #[test]

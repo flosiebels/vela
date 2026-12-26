@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -18,6 +19,7 @@ unsafe extern "C" {
     fn MDQueryCreate(allocator: *const c_void, query: *const c_void, values: *const c_void, sorting: *const c_void) -> *mut c_void;
     fn MDQuerySetMaxCount(query: *mut c_void, count: isize);
     fn MDQueryExecute(query: *mut c_void, options: usize) -> u8;
+    fn MDQueryStop(query: *mut c_void);
     fn MDQueryGetResultCount(query: *mut c_void) -> isize;
     fn MDQueryGetAttributeValueOfResultAtIndex(query: *mut c_void, name: *const c_void, index: isize) -> *const c_void;
     fn CFDateGetAbsoluteTime(date: *const c_void) -> f64;
@@ -28,6 +30,7 @@ unsafe extern "C" {
 const SHOWN: usize = 30;
 const QUICK: isize = 40;
 const WEIGHED: usize = 600;
+const LONGEST_NAME: usize = 255; // What a file system allows, in bytes.
 
 // Run First and Quick together, then Recent or Full after a pause.
 #[derive(Clone, Copy, PartialEq)]
@@ -311,7 +314,18 @@ impl Query {
     // Keep broad one-letter searches off Spotlight, but allow a name like
     // "x" when the first pass can also constrain the type.
     fn searchable(&self, pass: Pass) -> bool {
-        !self.words.is_empty() && (self.name.len() >= 2 || pass == Pass::First && self.hinted())
+        !self.words.is_empty() && self.name.len() <= LONGEST_NAME && (self.name.len() >= 2 || pass == Pass::First && self.hinted())
+    }
+
+    // How long to wait for another letter before the last pass. It keeps Spotlight busy
+    // for seconds when the name is short, usually for a search that the next letter replaces.
+    pub fn patience(&self, found: bool) -> Duration {
+        Duration::from_millis(match self.name.chars().count() {
+            _ if !found => 60,
+            ..=2 => 400,
+            3 => 250,
+            _ => 150,
+        })
     }
 
     // Only the first pass can use a prediction. Keep literal filename
@@ -425,6 +439,29 @@ pub fn folder(path: &str) -> String {
 
 // Blocks until Spotlight answers. The flag indicates a truncated result set.
 pub fn search(request: &Query, pass: Pass, taste: &HashMap<String, f32>) -> (Vec<Found>, bool) {
+    gather(request, pass, taste, None)
+}
+
+struct Search(*mut c_void);
+
+// SAFETY: any thread may stop a search. Only the one that runs it does anything else with it.
+unsafe impl Send for Search {}
+
+static ASKED: AtomicU64 = AtomicU64::new(0);
+static RUNNING: Mutex<Vec<(u64, Search)>> = Mutex::new(Vec::new());
+
+/// From now on only `asked` matters. Spotlight drops the other searches within a millisecond or two,
+/// where it would otherwise go on for seconds to answer a question nobody is asking any more.
+pub fn supersede(asked: u64) {
+    ASKED.store(asked, Ordering::Relaxed);
+    for (_, search) in crate::lock(&RUNNING).iter().filter(|running| running.0 != asked) {
+        // SAFETY: a search leaves the list before it is released.
+        unsafe { MDQueryStop(search.0) };
+    }
+}
+
+fn gather(request: &Query, pass: Pass, taste: &HashMap<String, f32>, asked: Option<u64>) -> (Vec<Found>, bool) {
+    let current = || asked.is_none_or(|asked| asked == ASKED.load(Ordering::Relaxed));
     if !request.searchable(pass) {
         return (Vec::new(), false);
     }
@@ -444,7 +481,15 @@ pub fn search(request: &Query, pass: Pass, taste: &HashMap<String, f32>) -> (Vec
             return (found, more);
         }
         MDQuerySetMaxCount(search, most);
-        if MDQueryExecute(search, 1) != 0 {
+        // List it first and look at ASKED second: supersede() does the opposite, so one of the two notices.
+        if let Some(asked) = asked {
+            crate::lock(&RUNNING).push((asked, Search(search)));
+        }
+        let answered = current() && MDQueryExecute(search, 1) != 0;
+        if asked.is_some() {
+            crate::lock(&RUNNING).retain(|running| running.1.0 != search);
+        }
+        if answered && current() {
             let gathered = MDQueryGetResultCount(search);
             more = gathered >= most;
             let mut candidates = Vec::with_capacity(gathered as usize);
@@ -458,7 +503,7 @@ pub fn search(request: &Query, pass: Pass, taste: &HashMap<String, f32>) -> (Vec
             }
             candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(b.2.total_cmp(&a.2)));
             // Path lookups require a separate call per file. Rank candidates first.
-            for (rank, points, used, index) in candidates.into_iter().take(WEIGHED) {
+            for (rank, points, used, index) in candidates.into_iter().take(WEIGHED).take_while(|_| current()) {
                 let Some(path) = Retained::from_raw(MDItemCopyAttribute(MDQueryGetResultAtIndex(search, index), kMDItemPath).cast::<NSString>()) else { continue };
                 let path = path.to_string();
                 let name = path.rsplit_once('/').map_or(path.as_str(), |split| split.1).to_string();
@@ -478,9 +523,8 @@ pub fn warm() {
     search(&Query::new("warm up"), Pass::First, &HashMap::new());
 }
 
-pub static ASKED: AtomicU64 = AtomicU64::new(0);
-
-const ASKING: usize = 12;
+// Two passes at a time, and room for two more that are still being stopped.
+const ASKING: usize = 4;
 
 type Slot = (Option<(Vec<Found>, bool)>, Option<Waker>);
 
@@ -505,7 +549,7 @@ pub fn ask(query: Arc<Query>, pass: Pass, taste: Arc<HashMap<String, f32>>, aske
                         WAITING.1.wait_while(queue, |q| q.is_empty()).unwrap().pop_front().unwrap()
                     };
                     let wanted = question.asked == ASKED.load(Ordering::Relaxed);
-                    let found = if wanted { objc2::rc::autoreleasepool(|_| search(&question.query, question.pass, &question.taste)) } else { (Vec::new(), false) };
+                    let found = if wanted { objc2::rc::autoreleasepool(|_| gather(&question.query, question.pass, &question.taste, Some(question.asked))) } else { (Vec::new(), false) };
                     let waker = {
                         let mut slot = question.answer.lock().unwrap();
                         slot.0 = Some(found);
@@ -846,6 +890,27 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(answers.is_empty());
+    }
+
+    #[test]
+    fn a_superseded_search_ends_at_once() {
+        // Without Spotlight, as on some build machines, the search ends by itself.
+        ASKED.store(1000, Ordering::Relaxed);
+        let search = std::thread::spawn(|| gather(&Query::new("no"), Pass::Recent, &HashMap::new(), Some(1000)));
+        std::thread::sleep(Duration::from_millis(20));
+        let began = std::time::Instant::now();
+        supersede(1001);
+        search.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        assert!(crate::lock(&RUNNING).iter().all(|running| running.0 != 1000));
+    }
+
+    #[test]
+    fn no_name_is_longer_than_a_file_system_allows() {
+        assert!(Query::new(&"a".repeat(LONGEST_NAME)).searchable(Pass::First));
+        for text in ["a".repeat(LONGEST_NAME + 1), "word ".repeat(60)] {
+            assert!([Pass::First, Pass::Quick, Pass::Full, Pass::Recent].into_iter().all(|pass| !Query::new(&text).searchable(pass)));
+        }
     }
 
     #[test]
